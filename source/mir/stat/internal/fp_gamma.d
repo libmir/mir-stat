@@ -221,7 +221,7 @@ private enum gammaTermLimit = 32768;
 
 // Regularized incomplete gamma for a positive shape. Work on normalized
 // ratios so x/scale can cross either end of the public exponent range.
-private struct GammaIntegral(uint bits)
+package(mir.stat) struct GammaIntegral(uint bits)
 {
     alias D = GammaDensity!bits;
     alias B = D.B;

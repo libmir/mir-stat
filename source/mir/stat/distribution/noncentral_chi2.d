@@ -332,6 +332,68 @@ version(mir_stat_test_noncentral_chi2)
 }
 
 /++
+Computes the lower-tail probability for extended-precision inputs.
+
+Params:
+    T = $(D Fp) argument and result type with a supported width through 512 bits
+    I = integral degrees-of-freedom type
+    x = nonnegative observation, including positive infinity
+    k = positive integral degrees of freedom through $(D uint.max)
+    lambda = finite, nonnegative noncentrality
+
+Returns:
+    The probability $(D P(X <= x)) as $(D T), zero at zero and one at infinity.
+    An unresolved numerical evaluation returns NaN.
++/
+@safe pure nothrow @nogc
+T noncentralChi2CDF(T, I)(const T x, const I k, const T lambda)
+    if (is(T == Fp!bits, size_t bits) && __traits(isIntegral, I))
+    in (!x.isNaN && (!x.sign || (!x.coefficient && !x.isInfinity)), "x must be nonnegative")
+    in (k > 0 && k <= uint.max, "degrees of freedom must be in [1, uint.max]")
+    in (lambda.exponent != long.max && (!lambda.sign || !lambda.coefficient),
+        "noncentrality must be finite and nonnegative")
+{
+    import mir.stat.internal.fp_noncentral_chi2: NoncentralChi2;
+    if (!lambda.coefficient) return chi2CDF(x, k);
+    return NoncentralChi2!T.tail!false(x, cast(uint)k, lambda);
+}
+
+///
+version(mir_stat_test_noncentral_chi2)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fp: Fp;
+    alias T = Fp!64;
+    assert(noncentralChi2CDF(T(0), 2, T(2)) == T(0));
+}
+
+version(mir_stat_test_noncentral_chi2)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fixed: UInt;
+    alias T = Fp!64;
+    alias U = UInt!64;
+    // Folded normal and its three-degree correction, evaluated at 205
+    // decimal digits. Check both sides at the same represented x.
+    assert(noncentralChi2CDF(T(4), 1, T(1)) == T(false, -64, U(0xd709e7012085124aUL)));
+    assert(noncentralChi2CDF(T(4), 3, T(1)) == T(false, -64, U(0x9a3a8df8b7ce0bf2UL)));
+    assert(noncentralChi2CDF(T(4), 1, T(1600)) == T(false, -1112, U(0xdec8ee0bbe09b652UL)));
+    // In units of 2^^long.min the leading term is 2^^29 * exp(-7).
+    // Higher powers of x cannot affect its rounding to the nearest integer.
+    assert(noncentralChi2CDF(T(false, long.min, U(1) << 30), 2, T(14)) ==
+        T(false, long.min, U(489563)));
+    // At x=lambda=1/4 the exact probability is Phi(1)-1/2.
+    assert(noncentralChi2CDF(T(0.25), 1, T(0.25)) == T(false, -65, U(0xaec4bd120d37d349UL)));
+    const small = T(false, -1000, U(1));
+    // The leading normal mass is 2*sqrt(x)*phi(sqrt(lambda)).
+    assert(noncentralChi2CDF(small, 1, small) == T(false, -564, U(0xcc42299ea1b28468UL)));
+    assert(noncentralChi2CDF(T(false, -400, U(1)), 1, T(1)) ==
+        T(false, -265, U(0xf7c72c7198b9bb86UL)));
+    // Even the largest central component underflows at the exponent floor.
+    assert(noncentralChi2CDF(T(false, long.min, U(1)), 100, T(2)) == T(0));
+}
+
+/++
 Computes the upper tail of the noncentral chi-squared distribution.
 
 Params:
@@ -362,6 +424,76 @@ version(mir_stat_test_noncentral_chi2)
     // A direct upper tail retains the probability outside the interval.
     assert(approxEqual(noncentralChi2CCDF(144.0, 1, 1.0),
         1.91065957455985e-28, 2e-14, 0.0));
+}
+
+/++
+Computes the strict upper-tail probability for extended-precision inputs.
+
+Params:
+    T = $(D Fp) argument and result type with a supported width through 512 bits
+    I = integral degrees-of-freedom type
+    x = nonnegative observation, including positive infinity
+    k = positive integral degrees of freedom through $(D uint.max)
+    lambda = finite, nonnegative noncentrality
+
+Returns:
+    The probability $(D P(X > x)) as $(D T), one at zero and zero at infinity.
+    An unresolved numerical evaluation returns NaN.
++/
+@safe pure nothrow @nogc
+T noncentralChi2CCDF(T, I)(const T x, const I k, const T lambda)
+    if (is(T == Fp!bits, size_t bits) && __traits(isIntegral, I))
+    in (!x.isNaN && (!x.sign || (!x.coefficient && !x.isInfinity)), "x must be nonnegative")
+    in (k > 0 && k <= uint.max, "degrees of freedom must be in [1, uint.max]")
+    in (lambda.exponent != long.max && (!lambda.sign || !lambda.coefficient),
+        "noncentrality must be finite and nonnegative")
+{
+    import mir.stat.internal.fp_noncentral_chi2: NoncentralChi2;
+    if (!lambda.coefficient) return chi2CCDF(x, k);
+    return NoncentralChi2!T.tail!true(x, cast(uint)k, lambda);
+}
+
+///
+version(mir_stat_test_noncentral_chi2)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fp: Fp;
+    alias T = Fp!64;
+    assert(noncentralChi2CCDF(T(0), 2, T(2)) == T(1));
+}
+
+version(mir_stat_test_noncentral_chi2)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fixed: UInt;
+    alias T = Fp!64;
+    alias U = UInt!64;
+    // Independent normal-tail formulas for k=1 and k=3. The third
+    // observation is the next represented input after four.
+    assert(noncentralChi2CCDF(T(65536), 1, T(1)) == T(false, -46978, U(0x85310d6ecc222673UL)));
+    assert(noncentralChi2CCDF(T(4), 1, T(1)) == T(false, -66, U(0xa3d863fb7debb6d9UL)));
+    assert(noncentralChi2CCDF(T(false, -61, U(0x8000000000000001UL)), 1, T(1)) ==
+        T(false, -66, U(0xa3d863fb7debb6d7UL)));
+    assert(noncentralChi2CCDF(T(4), 3, T(1)) == T(false, -65, U(0xcb8ae40e9063e81dUL)));
+    const large = T(false, 34, U(1));
+    assert(noncentralChi2CCDF(large, 1, large) == T(0.5));
+    // k > 1 needs a Poisson anchor representable by the mixture index.
+    assert(noncentralChi2CCDF(large, 3, large).isNaN);
+    assert(noncentralChi2CCDF(T(false, 70, U(1)), 3, T(1)) == T(0));
+    assert(noncentralChi2PDF(large, 3, large).isNaN);
+}
+
+version(mir_stat_test_slow_numerics)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fixed: UInt;
+    alias T = Fp!64;
+    alias U = UInt!64;
+    // Opposite directions in the mixture have growing gamma factors.
+    assert(noncentralChi2CCDF(T(524288), 3, T(1)) ==
+        T(false, -377215, U(0xd42496d82d5114d8UL)));
+    assert(noncentralChi2CDF(T(4), 3, T(1600)) ==
+        T(false, -1116, U(0xafe2d36e6c6261c9UL)));
 }
 
 // Keep tiny gamma components on the inverse comparison scale. Applying

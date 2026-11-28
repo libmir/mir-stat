@@ -6,6 +6,7 @@ module mir.stat.internal.fp_noncentral_chi2;
 
 import mir.bignum.fixed: UInt;
 import mir.bignum.fp: Fp;
+import mir.stat.internal.fp_erf: erfPositive, erfcxPositive;
 import mir.stat.internal.fp_location_scale: addOffset;
 import mir.stat.internal.fp_pi: guardedPi;
 import mir.stat.internal.fp_scaled_probability: exponentBias, scaledDecay, scaledSqrt;
@@ -57,12 +58,65 @@ package(mir.stat) struct NoncentralChi2(T : Fp!bits, uint bits)
         return scaledSqrt(v, false);
     }
 
+    // Q(t), or the displacement Phi(t)-1/2, for positive t.
+    static Term normalPart(S t, bool displacement)
+    {
+        const middle = positive(half(number(1)));
+        if (t.exponent <= exponentBias)
+        {
+            S d;
+            if (t.exponent + B.work < exponentBias)
+                d = t.divide(rootTwoPi());
+            else
+            {
+                const arg = scaledSqrt(half(t.multiply(t)), false);
+                d = half(S.from(erfPositive(working(arg))));
+            }
+            return displacement ? positive(d) : minus(middle, positive(d));
+        }
+        const q = half(t.multiply(t));
+        auto tail = decay(q);
+        if (tail.present)
+        {
+            const arg = working(scaledSqrt(q, false));
+            tail.value = half(tail.value.multiply(S.from(erfcxPositive(arg))));
+        }
+        return displacement ? minus(middle, tail) : tail;
+    }
+
     static void roots(S x, S lambda, out S r, out S total, out Term delta)
     {
         r = scaledSqrt(x, false);
         total = r.add(scaledSqrt(lambda, false));
         delta = minus(positive(x), positive(lambda));
         if (delta.present) delta.value = delta.value.divide(total);
+    }
+
+    static bool foldedTail(S x, S lambda, bool upper, out Term result)
+    {
+        S r, total;
+        Term delta;
+        roots(x, lambda, r, total, delta);
+        const middle = positive(half(number(1)));
+        if (!upper && !delta.negative)
+        {
+            result = normalPart(total, true);
+            if (delta.present) result = B.combine(result, normalPart(delta.value, true));
+            return true;
+        }
+        if (!upper && r.multiply(scaledSqrt(lambda, false)).exponent + bits + 64 < exponentBias)
+        {
+            // Integrate the shifted normal on [-r,r]. Over this interval
+            // the density relative to its center is exp(O(r*sqrt(lambda))).
+            result = product(decay(half(lambda)), r.divide(half(rootTwoPi())));
+            return true;
+        }
+        Term near = delta.present ? normalPart(delta.value, false) : middle;
+        const far = normalPart(total, false);
+        if (upper && delta.negative) near = minus(positive(number(1)), near);
+        result = upper ? B.combine(near, far) : minus(near, far);
+        return upper || !near.present || (result.present && !result.negative &&
+            result.value.exponent + B.work - bits - 64 >= near.value.exponent);
     }
 
     static Term foldedDensity(bool logarithmic)(S x, S lambda)
@@ -224,5 +278,137 @@ package(mir.stat) struct NoncentralChi2(T : Fp!bits, uint bits)
             if (!value.present || !value.negative) return T(false, long.max, UInt!bits(1));
             return finish(decay(value.value));
         }
+    }
+
+    static bool component()(S z, ulong h2, bool upper, out Term result)
+    {
+        import mir.stat.internal.fp_gamma: GammaIntegral;
+        auto integral = GammaIntegral!n(half(number(h2)).finish!n);
+        bool directUpper;
+        if (!integral.evaluate(z, directUpper, result)) return false;
+        if (upper != directUpper) result = minus(positive(number(1)), result);
+        return !result.present || !result.negative;
+    }
+
+    // d(h) = exp(-z)*z^h/Gamma(h+1) advances Q upward or P downward
+    // by addition. The reverse recurrence periodically needs a fresh anchor.
+    static Term increment(S z, ulong h2)
+    {
+        auto power = product(logTerm(z), half(number(h2)));
+        const logStep = minus(minus(power, positive(z)), logGamma(h2 + 2));
+        return logStep.present ? decay(logStep.value) : positive(number(1));
+    }
+
+    static bool probability()(S x, uint k, S lambda, bool upper, out Term result)
+    {
+        if (k == 1) return foldedTail(x, lambda, upper, result);
+        const one = number(1);
+        const mean = half(lambda);
+        const z = half(x);
+        // Chernoff at t=1/4: Q <= exp(-x/4 + lambda/2 + k*log(2)/2).
+        // This also settles far-away inverse trials beyond the Fp range.
+        S cutoff = one;
+        cutoff.exponent += 64;
+        if (below(mean.add(number(k)).add(cutoff), half(z)))
+        {
+            result = upper ? Term.init : positive(one);
+            return true;
+        }
+        if (!below(mean, number(uint.max))) return false;
+        const mode = mean.exponent <= exponentBias ? 0u :
+            cast(uint)(mean.fraction.coefficient >> (B.work -
+                cast(uint)(mean.exponent - exponentBias)));
+        Term anchor;
+        if (!component(z, k + 2UL*mode, upper, anchor)) return false;
+        // Normalize weights to one at the mode. Multiply by its Poisson
+        // probability only after both tails satisfy their truncation bound.
+        if (!upper && !anchor.present)
+        {
+            Term largest;
+            if (!component(z, k, false, largest)) return false;
+            if (!largest.present) return true;
+        }
+        result = anchor;
+        foreach (up; [false, true])
+        {
+            auto c = anchor;
+            Term step;
+            if (up || mode)
+                step = increment(z, k + 2UL*mode - (up ? 0 : 2));
+            auto reference = c;
+            S weight = one;
+            uint j = mode;
+            for (uint count = 0; up || j; ++count)
+            {
+                const h = half(number(k + 2UL*j));
+                const ratio = up ? mean.divide(number(j + 1UL)) : number(j).divide(mean);
+                if (result.present)
+                {
+                    if (up != upper && !c.present) break;
+                    const bound = up == upper ? weight : weight.multiply(c.value);
+                    if (negligible(bound, ratio, result.value)) break;
+                    if (up == upper && c.present)
+                    {
+                        // Q(h+1)/Q(h) <= 1+z/h for h >= 1.
+                        // P(h-1)/P(h) <= 1+h/z. Each bound decreases
+                        // as we continue in its respective direction.
+                        const joint = ratio.multiply(one.add(up ? z.divide(h) : h.divide(z)));
+                        if (negligible(weight.multiply(c.value), joint, result.value)) break;
+                    }
+                }
+                if (count == limit || (up && j == uint.max-1)) return false;
+                j = up ? j + 1 : j - 1;
+                weight = weight.multiply(ratio);
+                if (up == upper)
+                    c = B.combine(c, step);
+                else
+                {
+                    c = minus(c, step);
+                    // Subtraction carries absolute error from the original
+                    // anchor. Re-anchor before losing 16 bits cumulatively.
+                    if (!c.present || c.negative || (reference.present &&
+                        c.value.exponent + 16 < reference.value.exponent))
+                    {
+                        if (!component(z, k + 2UL*j, upper, c)) return false;
+                        reference = c;
+                    }
+                }
+                const newShape = half(number(k + 2UL*j));
+                const stepRatio = up ? z.divide(newShape) : newShape.divide(z);
+                if (!step.present && (up || j) && below(one, stepRatio))
+                {
+                    // A discarded exponential can re-enter range after one
+                    // recurrence when z is close to the Fp exponent floor.
+                    step = increment(z, k + 2UL*j - (up ? 0 : 2));
+                }
+                else step = product(step, stepRatio);
+                result = B.combine(result, product(c, weight));
+            }
+        }
+        const logw = logWeight(mean, mode);
+        if (logw.present)
+        {
+            if (!logw.negative) return false;
+            result = product(result, scaledDecay(logw.value));
+        }
+        return true;
+    }
+
+    static T tail(bool upper)(T x, uint k, T lambda)
+    {
+        if (x.isInfinity) return T(upper ? 0 : 1);
+        if (!x.coefficient) return T(upper ? 1 : 0);
+        Term result;
+        if (!probability(S.from(x), k, S.from(lambda), upper, result))
+            return T(false, long.max, UInt!bits(1));
+        return finish(result);
+    }
+
+    // Arguments to erf/erfcx here have bounded binary exponents.
+    static W working(S x)
+    {
+        auto value = x.fraction;
+        value.exponent += cast(long)cast(ulong)(x.exponent - exponentBias);
+        return value;
     }
 }
