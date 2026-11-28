@@ -23,8 +23,8 @@ The extended-precision overloads use guarded significand arithmetic and
 separate binary exponents. One degree of freedom uses the shifted normal.
 The general mixture bounds both omitted series relative to the retained
 sum, with at most 16,384 updates in each direction. These truncation
-bounds do not establish correct rounding. An unsupported mixture index
-or exhausted summation returns NaN.
+bounds do not establish correct rounding. An unsupported mixture index,
+exhausted summation, or unresolved inverse midpoint returns NaN.
 
 License: $(HTTP www.apache.org/licenses/LICENSE-2.0, Apache-2.0)
 +/
@@ -33,6 +33,7 @@ module mir.stat.distribution.noncentral_chi2;
 import mir.internal.utility: isFloatingPoint;
 private import mir.stat.distribution.chi2;
 private import mir.bignum.fp: Fp;
+private import mir.stat.internal.fp_probability: fpProbabilityValid;
 
 version(mir_stat_test) version = mir_stat_test_noncentral_chi2;
 
@@ -708,6 +709,99 @@ version(mir_stat_test_noncentral_chi2)
     import mir.math.common: approxEqual;
     const radiusSquared = noncentralChi2InvCDF(0.95, 2, 1.0);
     assert(approxEqual(radiusSquared, 8.642203870045899));
+}
+
+/++
+Computes the quantile for extended-precision inputs.
+
+Params:
+    T = $(D Fp) argument and result type with a supported width through 512 bits
+    I = integral degrees-of-freedom type
+    p = probability in the closed unit interval
+    k = positive integral degrees of freedom through $(D uint.max)
+    lambda = finite, nonnegative noncentrality
+
+Returns:
+    The quantile as $(D T), zero at probability zero and positive infinity at one.
+    An unresolved numerical evaluation returns NaN.
++/
+@safe pure nothrow @nogc
+T noncentralChi2InvCDF(T, I)(const T p, const I k, const T lambda)
+    if (is(T == Fp!bits, size_t bits) && __traits(isIntegral, I))
+    in (fpProbabilityValid(p), "p must be in [0, 1]")
+    in (k > 0 && k <= uint.max, "degrees of freedom must be in [1, uint.max]")
+    in (lambda.exponent != long.max && (!lambda.sign || !lambda.coefficient),
+        "noncentrality must be finite and nonnegative")
+{
+    import mir.stat.internal.fp_noncentral_chi2: NoncentralChi2;
+    if (!lambda.coefficient) return chi2InvCDF(p, k);
+    return NoncentralChi2!T.quantile(p, cast(uint)k, lambda);
+}
+
+///
+version(mir_stat_test_noncentral_chi2)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fp: Fp;
+    alias T = Fp!64;
+    assert(noncentralChi2InvCDF(T(1), 2, T(2)).isInfinity);
+}
+
+version(mir_stat_test_noncentral_chi2)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fixed: UInt;
+    alias T = Fp!64;
+    alias U = UInt!64;
+    // Independent folded-normal median.
+    assert(noncentralChi2InvCDF(T(0.5), 1, T(1)) == T(false, -63, U(0x8d442f1c51fcca51UL)));
+    assert(noncentralChi2InvCDF(T(0.75), 3, T(false, 34, U(1))).isNaN);
+    // At p=2^-63 the p^2 term in -2*log(1-p) lands on a midpoint.
+    // The remaining terms and this small noncentrality are below the comparison guard.
+    assert(noncentralChi2InvCDF(T(false, -63, U(1)), 2, T(false, -200, U(1))).isNaN);
+}
+
+version(mir_stat_test_slow_numerics)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fixed: UInt;
+    alias T = Fp!64;
+    alias U = UInt!64;
+    // Independently bisect the three-degree tail.
+    assert(noncentralChi2InvCDF(T(0.5), 3, T(1)) == T(false, -62, U(0xcda1eea5c6048bd7UL)));
+    // At this endpoint the inverse starts with 2*e*p, which rounds to
+    // five subnormal units. Its quadratic correction is below one ulp.
+    assert(noncentralChi2InvCDF(T(false, long.min, U(1)), 2, T(2)) ==
+        T(false, long.min, U(5)));
+}
+
+version(mir_stat_test_slow_numerics)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fixed: UInt;
+    alias T = Fp!128;
+    alias U = UInt!128;
+    enum coefficient = U.fromHexString("afda2610de59dd3c6b1cab5f87d3a08f");
+    // Invert the three-degree upper tail at the represented 3/4 input.
+    assert(noncentralChi2InvCDF(T(0.75), 3, T(1)) ==
+        T(false, -125, coefficient));
+}
+
+version(mir_stat_test_noncentral_chi2)
+@safe pure nothrow @nogc unittest
+{
+    import mir.math.common: approxEqual;
+    alias T = Fp!64;
+    // Both APIs see exactly 4, 3 and 1. The independent coefficient
+    // regressions above check the precision beyond double.
+    assert(approxEqual(noncentralChi2CCDF(4.0, 3, 1.0),
+        cast(double)noncentralChi2CCDF(T(4), 3, T(1))));
+    const zero = T(0);
+    assert(noncentralChi2PDF(T(4), 2, zero) == chi2PDF(T(4), 2));
+    assert(noncentralChi2LPDF(T(4), 2, zero) == chi2LPDF(T(4), 2));
+    assert(noncentralChi2CDF(T(4), 2, zero) == chi2CDF(T(4), 2));
+    assert(noncentralChi2CCDF(T(4), 2, zero) == chi2CCDF(T(4), 2));
+    assert(noncentralChi2InvCDF(T(0.5), 2, zero) == chi2InvCDF(T(0.5), 2));
 }
 
 version(mir_stat_test_noncentral_chi2)

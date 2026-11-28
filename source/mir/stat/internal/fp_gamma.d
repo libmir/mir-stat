@@ -524,7 +524,7 @@ version(mir_stat_test)
 // Consecutive ranks enumerate positive dyadics on the output grid, with
 // the first binade sharing the subnormal grid. Include one virtual point
 // past the largest finite value to locate the overflow rounding midpoint.
-private struct GammaGrid(uint bits)
+package(mir.stat) struct GammaGrid(uint bits)
 {
     alias S = GammaIntegral!bits.S;
     alias Rank = UInt!(bits + 128);

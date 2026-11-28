@@ -404,6 +404,61 @@ package(mir.stat) struct NoncentralChi2(T : Fp!bits, uint bits)
         return finish(result);
     }
 
+    static T quantile()(T p, uint k, T lambda)
+    {
+        import mir.stat.internal.fp_gamma: GammaGrid;
+        import mir.stat.internal.fp_location_scale: position;
+        alias Grid = GammaGrid!bits;
+        alias Rank = Grid.Rank;
+        const infinity = T(false, long.max, UInt!bits(0));
+        if (!p.coefficient) return T(0);
+        if (position(p, T(1)) == 0) return infinity;
+        const upper = position(p, T(false, -1, UInt!bits(1))) > 0;
+        auto goal = positive(S.from(p));
+        if (upper) goal = minus(positive(number(1)), goal);
+        const noncentrality = S.from(lambda);
+        const end = (Rank(ulong.max) + 1) << (bits - 1);
+        Rank lo, hi = end;
+        // Start near the mean and expand in binades until the bracket
+        // straddles the quantile. Ordinary probabilities stay near it.
+        const center = noncentrality.add(number(k));
+        auto rank = (center.exponent - exponentBias + (1UL << 63) - bits + 1)
+            .toSize!(bits + 128) << (bits - 1);
+        if (rank >= end) rank = end - 1;
+        Rank stride = Grid.block;
+        bool haveLow, haveHigh;
+        while (lo < hi)
+        {
+            auto point = Grid.value(rank + 1);
+            if (rank) point = point.add(Grid.value(rank));
+            auto midpoint = S.from(point.fraction);
+            midpoint.exponent += point.exponent - exponentBias - 1;
+            Term value;
+            if (!probability(midpoint, k, noncentrality, upper, value))
+                return T(false, long.max, UInt!bits(1));
+            const difference = minus(value, goal);
+            if (!difference.present || difference.value.exponent + bits + 32 < goal.value.exponent)
+                return T(false, long.max, UInt!bits(1));
+            if (difference.negative != upper)
+            {
+                lo = rank + 1;
+                haveLow = true;
+            }
+            else
+            {
+                hi = rank;
+                haveHigh = true;
+            }
+            if (haveLow && haveHigh) rank = (lo + hi) >> 1;
+            else if (haveLow) rank = stride >= end - lo ? end - 1 : lo + stride;
+            else rank = stride >= hi ? Rank(0) : hi - stride;
+            if (!haveLow || !haveHigh) stride <<= 1;
+        }
+        if (!lo) return T(0);
+        if (lo == end) return infinity;
+        return addOffset!bits(T(0), Grid.value(lo), false);
+    }
+
     // Arguments to erf/erfcx here have bounded binary exponents.
     static W working(S x)
     {
@@ -411,4 +466,19 @@ package(mir.stat) struct NoncentralChi2(T : Fp!bits, uint bits)
         value.exponent += cast(long)cast(ulong)(x.exponent - exponentBias);
         return value;
     }
+}
+
+version(mir_stat_test)
+static if (size_t.sizeof == 4)
+@safe pure nothrow @nogc unittest
+{
+    alias T = Fp!32;
+    alias U = UInt!32;
+    alias C = NoncentralChi2!T;
+    // Exact dyadics rounded independently from the shifted-normal formulas.
+    assert(C.density!false(T(4), 1, T(1)) == T(false, -36, U(0xfc50f4c2)));
+    assert(C.density!true(T(2), 2, T(2)) == T(true, -31, U(0xef406d2c)));
+    assert(C.tail!true(T(4), 3, T(1)) == T(false, -33, U(0xcb8ae40f)));
+    assert(C.tail!false(T(4), 3, T(1)) == T(false, -32, U(0x9a3a8df9)));
+    assert(C.quantile(T(false, -2, U(3)), 3, T(1)) == T(false, -29, U(0xafda2611)));
 }
