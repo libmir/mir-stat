@@ -6,18 +6,25 @@ covariance, its squared Mahalanobis distance from a fixed target has this
 distribution when $(D lambda) is the squared Mahalanobis distance between
 the mean and the target.
 
-The functions accept built-in floating-point types and positive integer
+The functions accept built-in and extended-precision floating-point types and positive integer
 degrees of freedom. Zero noncentrality gives the central chi-squared law.
 $(D noncentralChi2CDF) gives the probability inside a covariance-shaped
 ellipsoid when $(D x) is its squared radius. $(D noncentralChi2CCDF) gives
 the probability outside. $(D noncentralChi2InvCDF) returns the squared
 radius for a specified enclosed probability.
 
-The Poisson mixture uses $(D real) intermediates. Its starting index must
+The built-in Poisson mixture uses $(D real) intermediates. Its starting index must
 be smaller than $(D uint.max), and each direction of summation allows
 16,384 updates. An unresolved evaluation returns NaN, including during
 quantile inversion. Accuracy also depends on the underlying gamma and
 Poisson routines. The work per call can grow with noncentrality.
+
+The extended-precision overloads use guarded significand arithmetic and
+separate binary exponents. One degree of freedom uses the shifted normal.
+The general mixture bounds both omitted series relative to the retained
+sum, with at most 16,384 updates in each direction. These truncation
+bounds do not establish correct rounding. An unsupported mixture index
+or exhausted summation returns NaN.
 
 License: $(HTTP www.apache.org/licenses/LICENSE-2.0, Apache-2.0)
 +/
@@ -25,6 +32,7 @@ module mir.stat.distribution.noncentral_chi2;
 
 import mir.internal.utility: isFloatingPoint;
 private import mir.stat.distribution.chi2;
+private import mir.bignum.fp: Fp;
 
 version(mir_stat_test) version = mir_stat_test_noncentral_chi2;
 
@@ -60,6 +68,56 @@ version(mir_stat_test_noncentral_chi2)
 {
     import mir.math.common: approxEqual, log;
     assert(approxEqual(noncentralChi2LPDF(0.0, 2, 4.0), -log(2.0) - 2));
+}
+
+/++
+Computes the natural logarithm of the density for extended-precision inputs.
+
+Params:
+    T = $(D Fp) argument and result type with a supported width through 512 bits
+    I = integral degrees-of-freedom type
+    x = nonnegative observation, including positive infinity
+    k = positive integral degrees of freedom through $(D uint.max)
+    lambda = finite, nonnegative noncentrality
+
+Returns:
+    The log density as $(D T). At zero it is positive infinity for one degree
+    of freedom, $(D -log(2) - lambda / 2) for two, and negative infinity
+    otherwise. At positive infinity it is negative infinity.
+    An unresolved numerical evaluation returns NaN.
++/
+@safe pure nothrow @nogc
+T noncentralChi2LPDF(T, I)(const T x, const I k, const T lambda)
+    if (is(T == Fp!bits, size_t bits) && __traits(isIntegral, I))
+    in (!x.isNaN && (!x.sign || (!x.coefficient && !x.isInfinity)), "x must be nonnegative")
+    in (k > 0 && k <= uint.max, "degrees of freedom must be in [1, uint.max]")
+    in (lambda.exponent != long.max && (!lambda.sign || !lambda.coefficient),
+        "noncentrality must be finite and nonnegative")
+{
+    import mir.stat.internal.fp_noncentral_chi2: NoncentralChi2;
+    if (!lambda.coefficient) return chi2LPDF(x, k);
+    return NoncentralChi2!T.logDensity(x, cast(uint)k, lambda);
+}
+
+///
+version(mir_stat_test_noncentral_chi2)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fp: Fp;
+    alias T = Fp!64;
+    assert(noncentralChi2LPDF(T(0), 1, T(2)).isInfinity);
+}
+
+version(mir_stat_test_noncentral_chi2)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fixed: UInt;
+    alias T = Fp!64;
+    alias U = UInt!64;
+    assert(noncentralChi2LPDF(T(2), 2, T(2)) == T(true, -63, U(0xef406d2b847cb2ceUL)));
+    assert(noncentralChi2LPDF(T(4), 1, T(1)) == T(true, -62, U(0xb25f913bfd29c0e7UL)));
+    // At zero with k=2 the log density is -1-log(2).
+    assert(noncentralChi2LPDF(T(0), 2, T(2)) == T(true, -63, U(0xd8b90bfbe8e7bcd6UL)));
 }
 
 /++
