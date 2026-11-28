@@ -96,7 +96,7 @@ T noncentralChi2LPDF(T, I)(const T x, const I k, const T lambda)
 {
     import mir.stat.internal.fp_noncentral_chi2: NoncentralChi2;
     if (!lambda.coefficient) return chi2LPDF(x, k);
-    return NoncentralChi2!T.logDensity(x, cast(uint)k, lambda);
+    return NoncentralChi2!T.density!true(x, cast(uint)k, lambda);
 }
 
 ///
@@ -151,6 +151,64 @@ version(mir_stat_test_noncentral_chi2)
 {
     import mir.math.common: approxEqual;
     assert(approxEqual(noncentralChi2PDF(2.0, 2, 2.0), 0.15425416127683552));
+}
+
+/++
+Computes the density for extended-precision inputs.
+
+Params:
+    T = $(D Fp) argument and result type with a supported width through 512 bits
+    I = integral degrees-of-freedom type
+    x = nonnegative observation, including positive infinity
+    k = positive integral degrees of freedom through $(D uint.max)
+    lambda = finite, nonnegative noncentrality
+
+Returns:
+    The density as $(D T). At zero it is positive infinity for one degree of
+    freedom, $(D exp(-lambda / 2) / 2) for two, and zero otherwise.
+    At positive infinity it is zero.
+    An unresolved numerical evaluation returns NaN.
++/
+@safe pure nothrow @nogc
+T noncentralChi2PDF(T, I)(const T x, const I k, const T lambda)
+    if (is(T == Fp!bits, size_t bits) && __traits(isIntegral, I))
+    in (!x.isNaN && (!x.sign || (!x.coefficient && !x.isInfinity)), "x must be nonnegative")
+    in (k > 0 && k <= uint.max, "degrees of freedom must be in [1, uint.max]")
+    in (lambda.exponent != long.max && (!lambda.sign || !lambda.coefficient),
+        "noncentrality must be finite and nonnegative")
+{
+    import mir.stat.internal.fp_noncentral_chi2: NoncentralChi2;
+    if (!lambda.coefficient) return chi2PDF(x, k);
+    return NoncentralChi2!T.density!false(x, cast(uint)k, lambda);
+}
+
+///
+version(mir_stat_test_noncentral_chi2)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fp: Fp;
+    alias T = Fp!64;
+    assert(noncentralChi2PDF(T(0), 4, T(2)) == T(0));
+}
+
+version(mir_stat_test_noncentral_chi2)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fixed: UInt;
+    alias T = Fp!64;
+    alias U = UInt!64;
+    // exp(-2)*I0(2)/2, evaluated by the positive Bessel series.
+    assert(noncentralChi2PDF(T(2), 2, T(2)) == T(false, -66, U(0x9df4cd87d2dc35c7UL)));
+    assert(noncentralChi2PDF(T(4), 1, T(1)) == T(false, -68, U(0xfc50f4c18e975dacUL)));
+    // At x=lambda=1 both normal roots contribute, with zero near-root distance.
+    assert(noncentralChi2PDF(T(1), 1, T(1)) == T(false, -66, U(0xe7e6ddd589ed58d7UL)));
+    assert(noncentralChi2PDF(T(0), 2, T(2)) == T(false, -66, U(0xbc5ab1b16779be35UL)));
+    // In subnormal units x/4 crosses 3.5 at x = 14. The positive
+    // noncentrality puts the density strictly below that midpoint.
+    const least = T(false, long.min, U(1));
+    foreach (i; 13u .. 16u)
+        assert(noncentralChi2PDF(T(false, long.min, U(i)), 4, least) ==
+            T(false, long.min, U(i == 15 ? 4u : 3u)));
 }
 
 private @safe pure nothrow @nogc

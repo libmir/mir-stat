@@ -65,7 +65,7 @@ package(mir.stat) struct NoncentralChi2(T : Fp!bits, uint bits)
         if (delta.present) delta.value = delta.value.divide(total);
     }
 
-    static Term foldedLogDensity(S x, S lambda)
+    static Term foldedDensity(bool logarithmic)(S x, S lambda)
     {
         S r, total;
         Term delta;
@@ -77,9 +77,10 @@ package(mir.stat) struct NoncentralChi2(T : Fp!bits, uint bits)
         const factor = B.combine(positive(number(1)), decay(cross)).value;
         const prefactor = factor.divide(denom);
         if (!delta.present)
-            return logTerm(prefactor);
+            return logarithmic ? logTerm(prefactor) : positive(prefactor);
         const q = half(delta.value.multiply(delta.value));
-        return minus(logTerm(prefactor), positive(q));
+        static if (logarithmic) return minus(logTerm(prefactor), positive(q));
+        else return product(decay(q), prefactor);
     }
 
     enum limit = 16_384;
@@ -158,30 +159,70 @@ package(mir.stat) struct NoncentralChi2(T : Fp!bits, uint bits)
         return true;
     }
 
-    static T logDensity(T x, uint k, T lambda)
+    static T finishFoldedLogDensity(Term value)
+    {
+        // Cancellation against the normalizing factor costs relative accuracy
+        // near zero. Its logarithm is at most O(2^64) before subtraction.
+        if (!value.present || value.value.exponent + B.work - bits - 80 < exponentBias)
+            return T(false, long.max, UInt!bits(1));
+        return finish(value);
+    }
+
+    version(mir_stat_test)
+    static if (bits == 64)
+    @safe pure nothrow @nogc unittest
+    {
+        // Exercise the guarded residual directly on each side of its cutoff.
+        auto residual = number(1);
+        residual.exponent = exponentBias - (B.work - bits - 80);
+        const resolved = positive(residual);
+        assert(finishFoldedLogDensity(resolved) == finish(resolved));
+        residual.exponent -= 1;
+        assert(finishFoldedLogDensity(positive(residual)).isNaN);
+        assert(finishFoldedLogDensity(Term.init).isNaN);
+    }
+
+    static T density(bool logarithmic)(T x, uint k, T lambda)
     {
         const infinity = T(false, long.max, UInt!bits(0));
         const negInfinity = T(true, long.max, UInt!bits(0));
-        if (x.isInfinity) return negInfinity;
+        if (x.isInfinity) return logarithmic ? negInfinity : T(0);
         const m = half(S.from(lambda));
         Term value;
         if (!x.coefficient)
         {
             if (k == 1) return infinity;
-            if (k != 2) return negInfinity;
-            return finish(minus(logTerm(half(number(1))), positive(m)));
+            if (k != 2) return logarithmic ? negInfinity : T(0);
+            static if (logarithmic) return finish(minus(logTerm(half(number(1))), positive(m)));
+            else return finish(product(decay(m), half(number(1))));
         }
         if (k == 1)
         {
-            value = foldedLogDensity(S.from(x), S.from(lambda));
-            // A finite log density near zero loses relative accuracy
-            // in the cancellation against the normalizing factor.
-            // Its logarithm is at most O(2^64) before subtraction.
-            if (!value.present || value.value.exponent + B.work - bits - 80 < exponentBias)
-                return T(false, long.max, UInt!bits(1));
-            return finish(value);
+            value = foldedDensity!logarithmic(S.from(x), S.from(lambda));
+            static if (logarithmic) return finishFoldedLogDensity(value);
+            else return finish(value);
+        }
+        static if (!logarithmic)
+        {
+            if (k == 4)
+            {
+                const z = half(S.from(x));
+                // Relative to x/4 the density lies between exp(-m-z) and
+                // exp(-m-z+m*z/2): the jth series coefficient is
+                // 1/(j!*(j+1)!) <= 1/(j!*2^^j). For tiny m+z the
+                // correction is strictly downward and smaller than half
+                // a significand ulp. Only an exact midpoint can change sides.
+                if (m.add(z).exponent + bits + 3 <= exponentBias)
+                    return finish(positive(B.withCorrection(half(z), false)));
+            }
         }
         if (!densityLog(S.from(x), k, m, value)) return T(false, long.max, UInt!bits(1));
-        return finish(value);
+        static if (logarithmic) return finish(value);
+        else
+        {
+            // For k >= 2 every central component density is at most 1/2.
+            if (!value.present || !value.negative) return T(false, long.max, UInt!bits(1));
+            return finish(decay(value.value));
+        }
     }
 }
