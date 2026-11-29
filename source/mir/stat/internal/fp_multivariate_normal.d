@@ -347,15 +347,91 @@ private struct GuardedEntry(uint bits)
     }
 }
 
+private struct RawFactor(uint bits)
+{
+    GuardedEntry!(bits)[][] columns;
+    ShapeTransform!(bits).S determinant;
+    ShapeTransform!(bits).Term logError;
+    size_t failedPivot;
+    bool unresolved;
+}
+
+package(mir.stat) auto factorRawMetric(M)(scope auto ref M metric)
+{
+    import std.traits: TemplateArgsOf;
+    auto matrix = metric.storage.asView;
+    alias T = Element!(typeof(matrix));
+    enum bits = TemplateArgsOf!T[0];
+    alias E = GuardedEntry!bits;
+    alias B = E.B;
+    alias S = B.S;
+    alias Term = E.Term;
+    const n = matrix.length!0;
+    RawFactor!bits result;
+    // Column i stores D[i] followed by the multipliers L[j,i]. In the
+    // trailing columns, keep the Schur complement at working precision.
+    result.columns = new E[][n];
+    // A nonfinite entry at (i,j) excludes the leading minor of order
+    // j+1. Earlier leading minors still need their positivity checks.
+    size_t leading = n;
+    for (size_t i = 0; i < leading; ++i)
+    {
+        result.columns[i] = new E[leading - i];
+        foreach (j; i .. leading)
+        {
+            static if (M.triangle == TrianglePolicy.lower) const a = matrix[j, i];
+            else const a = matrix[i, j];
+            if (a.isSpecial)
+            {
+                leading = j;
+                break;
+            }
+            result.columns[i][j - i] = E.exact(a);
+        }
+    }
+    result.determinant = S.from(T(1));
+    foreach (i, col; result.columns[0 .. leading])
+    {
+        const pivot = col[0];
+        const lower = pivot.pivotLowerBound;
+        if (!lower.present)
+        {
+            result.failedPivot = i + 1;
+            // If even the upper endpoint is nonpositive, the covariance
+            // is invalid. An interval spanning zero is inconclusive.
+            const upper = B.combine(pivot.value, pivot.error);
+            result.unresolved = upper.present && !upper.negative;
+            return result;
+        }
+        result.determinant = result.determinant.multiply(pivot.value.value);
+        if (pivot.error.present)
+        {
+            // Bound the log determinant contribution by integrating
+            // 1/(2x) down to the positive lower endpoint.
+            auto relative = pivot.error.value.divide(lower.value);
+            relative.exponent -= 1;
+            result.logError = E.boundSum(result.logError, E.outward(Term(relative, false, true)));
+        }
+        foreach (j; i + 1 .. leading)
+        {
+            const multiplier = col[j - i].divide(pivot, lower);
+            foreach (k; j .. leading)
+                result.columns[j][k - j] = result.columns[j][k - j].add(multiplier.multiply(col[k - i]), true);
+            col[j - i] = multiplier;
+        }
+    }
+
+    if (leading < n) result.failedPivot = leading + 1;
+
+    return result;
+}
+
 package(mir.stat) auto rawDensity(bool logarithmic, bool batch = false, X, C, M)(scope X x, scope C mean, scope auto ref M metric, out size_t failedPivot)
 {
     import std.traits: TemplateArgsOf;
     alias T = Element!X;
     enum bits = TemplateArgsOf!T[0];
     alias E = GuardedEntry!bits;
-    alias B = E.B;
-    alias S = B.S;
-    alias Term = E.Term;
     enum precision = M.form == CovarianceRepresentation.inverseCovariance;
     auto matrix = metric.storage.asView;
     const n = mean.length;
@@ -372,74 +448,23 @@ package(mir.stat) auto rawDensity(bool logarithmic, bool batch = false, X, C, M)
         else return T(logarithmic ? 0 : 1);
     }
 
-    // Column i stores D[i] followed by the multipliers L[j,i]. In the
-    // trailing columns, keep the Schur complement at working precision.
-    auto columns = new E[][n];
-    // A nonfinite entry at (i,j) excludes the leading minor of order
-    // j+1. Earlier leading minors still need their positivity checks.
-    size_t leading = n;
-    for (size_t i = 0; i < leading; ++i)
+    auto factor = factorRawMetric(metric);
+    failedPivot = factor.failedPivot;
+    if (failedPivot)
     {
-        columns[i] = new E[leading - i];
-        foreach (j; i .. leading)
-        {
-            static if (M.triangle == TrianglePolicy.lower) const a = matrix[j, i];
-            else const a = matrix[i, j];
-            if (a.isSpecial)
-            {
-                leading = j;
-                break;
-            }
-            columns[i][j - i] = E.exact(a);
-        }
-    }
-    auto determinant = S.from(T(1));
-    Term logError;
-    foreach (i, col; columns[0 .. leading])
-    {
-        const pivot = col[0];
-        const lower = pivot.pivotLowerBound;
-        if (!lower.present)
-        {
-            failedPivot = i + 1;
-            static if (batch) return (T[]).init;
-            else return T(false, long.max, UInt!bits(1));
-        }
-        determinant = determinant.multiply(pivot.value.value);
-        if (pivot.error.present)
-        {
-            // Bound the log determinant contribution by integrating
-            // 1/(2x) down to the positive lower endpoint.
-            auto relative = pivot.error.value.divide(lower.value);
-            relative.exponent -= 1;
-            logError = E.boundSum(logError, E.outward(Term(relative, false, true)));
-        }
-        foreach (j; i + 1 .. leading)
-        {
-            const multiplier = col[j - i].divide(pivot, lower);
-            foreach (k; j .. leading)
-                columns[j][k - j] = columns[j][k - j].add(multiplier.multiply(col[k - i]), true);
-            col[j - i] = multiplier;
-        }
-    }
-
-    if (leading < n)
-    {
-        failedPivot = leading + 1;
         static if (batch) return (T[]).init;
         else return T(false, long.max, UInt!bits(1));
     }
-
-    const peak = densityPeak!(precision, bits)(n, scaledSqrt(determinant, false));
+    const peak = densityPeak!(precision, bits)(n, scaledSqrt(factor.determinant, false));
     auto z = new E[n];
     static if (batch)
     {
         auto values = new T[x.length!1];
         foreach (j, ref v; values)
-            v = rawObservation!(logarithmic, precision, bits)(x[0 .. $, j], mean, columns, peak, logError, z);
+            v = rawObservation!(logarithmic, precision, bits)(x[0 .. $, j], mean, factor.columns, peak, factor.logError, z);
         return values;
     }
-    else return rawObservation!(logarithmic, precision, bits)(x, mean, columns, peak, logError, z);
+    else return rawObservation!(logarithmic, precision, bits)(x, mean, factor.columns, peak, factor.logError, z);
 }
 
 private Fp!bits rawObservation(bool logarithmic, bool precision, uint bits, X, C)(scope X x, scope C mean,
