@@ -16,6 +16,7 @@ import mir.stat.distribution.hypergeometric;
 import mir.stat.distribution.laplace;
 import mir.stat.distribution.logistic;
 import mir.stat.distribution.negative_binomial;
+import mir.stat.distribution.noncentral_chi2;
 import mir.stat.distribution.poisson;
 import mir.stat.distribution.rayleigh;
 import mir.stat.distribution.students_t;

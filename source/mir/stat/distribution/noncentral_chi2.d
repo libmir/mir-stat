@@ -6,18 +6,25 @@ covariance, its squared Mahalanobis distance from a fixed target has this
 distribution when $(D lambda) is the squared Mahalanobis distance between
 the mean and the target.
 
-The functions accept built-in floating-point types and positive integer
+The functions accept built-in and extended-precision floating-point types and positive integer
 degrees of freedom. Zero noncentrality gives the central chi-squared law.
 $(D noncentralChi2CDF) gives the probability inside a covariance-shaped
 ellipsoid when $(D x) is its squared radius. $(D noncentralChi2CCDF) gives
 the probability outside. $(D noncentralChi2InvCDF) returns the squared
 radius for a specified enclosed probability.
 
-The Poisson mixture uses $(D real) intermediates. Its starting index must
+The built-in Poisson mixture uses $(D real) intermediates. Its starting index must
 be smaller than $(D uint.max), and each direction of summation allows
 16,384 updates. An unresolved evaluation returns NaN, including during
 quantile inversion. Accuracy also depends on the underlying gamma and
 Poisson routines. The work per call can grow with noncentrality.
+
+The extended-precision overloads use guarded significand arithmetic and
+separate binary exponents. One degree of freedom uses the shifted normal.
+The general mixture bounds both omitted series relative to the retained
+sum, with at most 16,384 updates in each direction. These truncation
+bounds do not establish correct rounding. An unsupported mixture index,
+exhausted summation, or unresolved inverse midpoint returns NaN.
 
 License: $(HTTP www.apache.org/licenses/LICENSE-2.0, Apache-2.0)
 +/
@@ -25,6 +32,8 @@ module mir.stat.distribution.noncentral_chi2;
 
 import mir.internal.utility: isFloatingPoint;
 private import mir.stat.distribution.chi2;
+private import mir.bignum.fp: Fp;
+private import mir.stat.internal.fp_probability: fpProbabilityValid;
 
 version(mir_stat_test) version = mir_stat_test_noncentral_chi2;
 
@@ -63,6 +72,56 @@ version(mir_stat_test_noncentral_chi2)
 }
 
 /++
+Computes the natural logarithm of the density for extended-precision inputs.
+
+Params:
+    T = $(D Fp) argument and result type with a supported width through 512 bits
+    I = integral degrees-of-freedom type
+    x = nonnegative observation, including positive infinity
+    k = positive integral degrees of freedom through $(D uint.max)
+    lambda = finite, nonnegative noncentrality
+
+Returns:
+    The log density as $(D T). At zero it is positive infinity for one degree
+    of freedom, $(D -log(2) - lambda / 2) for two, and negative infinity
+    otherwise. At positive infinity it is negative infinity.
+    An unresolved numerical evaluation returns NaN.
++/
+@safe pure nothrow @nogc
+T noncentralChi2LPDF(T, I)(const T x, const I k, const T lambda)
+    if (is(T == Fp!bits, size_t bits) && __traits(isIntegral, I))
+    in (!x.isNaN && (!x.sign || (!x.coefficient && !x.isInfinity)), "x must be nonnegative")
+    in (k > 0 && k <= uint.max, "degrees of freedom must be in [1, uint.max]")
+    in (lambda.exponent != long.max && (!lambda.sign || !lambda.coefficient),
+        "noncentrality must be finite and nonnegative")
+{
+    import mir.stat.internal.fp_noncentral_chi2: NoncentralChi2;
+    if (!lambda.coefficient) return chi2LPDF(x, k);
+    return NoncentralChi2!T.density!true(x, cast(uint)k, lambda);
+}
+
+///
+version(mir_stat_test_noncentral_chi2)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fp: Fp;
+    alias T = Fp!64;
+    assert(noncentralChi2LPDF(T(0), 1, T(2)).isInfinity);
+}
+
+version(mir_stat_test_noncentral_chi2)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fixed: UInt;
+    alias T = Fp!64;
+    alias U = UInt!64;
+    assert(noncentralChi2LPDF(T(2), 2, T(2)) == T(true, -63, U(0xef406d2b847cb2ceUL)));
+    assert(noncentralChi2LPDF(T(4), 1, T(1)) == T(true, -62, U(0xb25f913bfd29c0e7UL)));
+    // At zero with k=2 the log density is -1-log(2).
+    assert(noncentralChi2LPDF(T(0), 2, T(2)) == T(true, -63, U(0xd8b90bfbe8e7bcd6UL)));
+}
+
+/++
 Computes the noncentral chi-squared density.
 
 Params:
@@ -93,6 +152,64 @@ version(mir_stat_test_noncentral_chi2)
 {
     import mir.math.common: approxEqual;
     assert(approxEqual(noncentralChi2PDF(2.0, 2, 2.0), 0.15425416127683552));
+}
+
+/++
+Computes the density for extended-precision inputs.
+
+Params:
+    T = $(D Fp) argument and result type with a supported width through 512 bits
+    I = integral degrees-of-freedom type
+    x = nonnegative observation, including positive infinity
+    k = positive integral degrees of freedom through $(D uint.max)
+    lambda = finite, nonnegative noncentrality
+
+Returns:
+    The density as $(D T). At zero it is positive infinity for one degree of
+    freedom, $(D exp(-lambda / 2) / 2) for two, and zero otherwise.
+    At positive infinity it is zero.
+    An unresolved numerical evaluation returns NaN.
++/
+@safe pure nothrow @nogc
+T noncentralChi2PDF(T, I)(const T x, const I k, const T lambda)
+    if (is(T == Fp!bits, size_t bits) && __traits(isIntegral, I))
+    in (!x.isNaN && (!x.sign || (!x.coefficient && !x.isInfinity)), "x must be nonnegative")
+    in (k > 0 && k <= uint.max, "degrees of freedom must be in [1, uint.max]")
+    in (lambda.exponent != long.max && (!lambda.sign || !lambda.coefficient),
+        "noncentrality must be finite and nonnegative")
+{
+    import mir.stat.internal.fp_noncentral_chi2: NoncentralChi2;
+    if (!lambda.coefficient) return chi2PDF(x, k);
+    return NoncentralChi2!T.density!false(x, cast(uint)k, lambda);
+}
+
+///
+version(mir_stat_test_noncentral_chi2)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fp: Fp;
+    alias T = Fp!64;
+    assert(noncentralChi2PDF(T(0), 4, T(2)) == T(0));
+}
+
+version(mir_stat_test_noncentral_chi2)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fixed: UInt;
+    alias T = Fp!64;
+    alias U = UInt!64;
+    // exp(-2)*I0(2)/2, evaluated by the positive Bessel series.
+    assert(noncentralChi2PDF(T(2), 2, T(2)) == T(false, -66, U(0x9df4cd87d2dc35c7UL)));
+    assert(noncentralChi2PDF(T(4), 1, T(1)) == T(false, -68, U(0xfc50f4c18e975dacUL)));
+    // At x=lambda=1 both normal roots contribute, with zero near-root distance.
+    assert(noncentralChi2PDF(T(1), 1, T(1)) == T(false, -66, U(0xe7e6ddd589ed58d7UL)));
+    assert(noncentralChi2PDF(T(0), 2, T(2)) == T(false, -66, U(0xbc5ab1b16779be35UL)));
+    // In subnormal units x/4 crosses 3.5 at x = 14. The positive
+    // noncentrality puts the density strictly below that midpoint.
+    const least = T(false, long.min, U(1));
+    foreach (i; 13u .. 16u)
+        assert(noncentralChi2PDF(T(false, long.min, U(i)), 4, least) ==
+            T(false, long.min, U(i == 15 ? 4u : 3u)));
 }
 
 private @safe pure nothrow @nogc
@@ -216,6 +333,68 @@ version(mir_stat_test_noncentral_chi2)
 }
 
 /++
+Computes the lower-tail probability for extended-precision inputs.
+
+Params:
+    T = $(D Fp) argument and result type with a supported width through 512 bits
+    I = integral degrees-of-freedom type
+    x = nonnegative observation, including positive infinity
+    k = positive integral degrees of freedom through $(D uint.max)
+    lambda = finite, nonnegative noncentrality
+
+Returns:
+    The probability $(D P(X <= x)) as $(D T), zero at zero and one at infinity.
+    An unresolved numerical evaluation returns NaN.
++/
+@safe pure nothrow @nogc
+T noncentralChi2CDF(T, I)(const T x, const I k, const T lambda)
+    if (is(T == Fp!bits, size_t bits) && __traits(isIntegral, I))
+    in (!x.isNaN && (!x.sign || (!x.coefficient && !x.isInfinity)), "x must be nonnegative")
+    in (k > 0 && k <= uint.max, "degrees of freedom must be in [1, uint.max]")
+    in (lambda.exponent != long.max && (!lambda.sign || !lambda.coefficient),
+        "noncentrality must be finite and nonnegative")
+{
+    import mir.stat.internal.fp_noncentral_chi2: NoncentralChi2;
+    if (!lambda.coefficient) return chi2CDF(x, k);
+    return NoncentralChi2!T.tail!false(x, cast(uint)k, lambda);
+}
+
+///
+version(mir_stat_test_noncentral_chi2)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fp: Fp;
+    alias T = Fp!64;
+    assert(noncentralChi2CDF(T(0), 2, T(2)) == T(0));
+}
+
+version(mir_stat_test_noncentral_chi2)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fixed: UInt;
+    alias T = Fp!64;
+    alias U = UInt!64;
+    // Folded normal and its three-degree correction, evaluated at 205
+    // decimal digits. Check both sides at the same represented x.
+    assert(noncentralChi2CDF(T(4), 1, T(1)) == T(false, -64, U(0xd709e7012085124aUL)));
+    assert(noncentralChi2CDF(T(4), 3, T(1)) == T(false, -64, U(0x9a3a8df8b7ce0bf2UL)));
+    assert(noncentralChi2CDF(T(4), 1, T(1600)) == T(false, -1112, U(0xdec8ee0bbe09b652UL)));
+    // In units of 2^^long.min the leading term is 2^^29 * exp(-7).
+    // Higher powers of x cannot affect its rounding to the nearest integer.
+    assert(noncentralChi2CDF(T(false, long.min, U(1) << 30), 2, T(14)) ==
+        T(false, long.min, U(489563)));
+    // At x=lambda=1/4 the exact probability is Phi(1)-1/2.
+    assert(noncentralChi2CDF(T(0.25), 1, T(0.25)) == T(false, -65, U(0xaec4bd120d37d349UL)));
+    const small = T(false, -1000, U(1));
+    // The leading normal mass is 2*sqrt(x)*phi(sqrt(lambda)).
+    assert(noncentralChi2CDF(small, 1, small) == T(false, -564, U(0xcc42299ea1b28468UL)));
+    assert(noncentralChi2CDF(T(false, -400, U(1)), 1, T(1)) ==
+        T(false, -265, U(0xf7c72c7198b9bb86UL)));
+    // Even the largest central component underflows at the exponent floor.
+    assert(noncentralChi2CDF(T(false, long.min, U(1)), 100, T(2)) == T(0));
+}
+
+/++
 Computes the upper tail of the noncentral chi-squared distribution.
 
 Params:
@@ -246,6 +425,76 @@ version(mir_stat_test_noncentral_chi2)
     // A direct upper tail retains the probability outside the interval.
     assert(approxEqual(noncentralChi2CCDF(144.0, 1, 1.0),
         1.91065957455985e-28, 2e-14, 0.0));
+}
+
+/++
+Computes the strict upper-tail probability for extended-precision inputs.
+
+Params:
+    T = $(D Fp) argument and result type with a supported width through 512 bits
+    I = integral degrees-of-freedom type
+    x = nonnegative observation, including positive infinity
+    k = positive integral degrees of freedom through $(D uint.max)
+    lambda = finite, nonnegative noncentrality
+
+Returns:
+    The probability $(D P(X > x)) as $(D T), one at zero and zero at infinity.
+    An unresolved numerical evaluation returns NaN.
++/
+@safe pure nothrow @nogc
+T noncentralChi2CCDF(T, I)(const T x, const I k, const T lambda)
+    if (is(T == Fp!bits, size_t bits) && __traits(isIntegral, I))
+    in (!x.isNaN && (!x.sign || (!x.coefficient && !x.isInfinity)), "x must be nonnegative")
+    in (k > 0 && k <= uint.max, "degrees of freedom must be in [1, uint.max]")
+    in (lambda.exponent != long.max && (!lambda.sign || !lambda.coefficient),
+        "noncentrality must be finite and nonnegative")
+{
+    import mir.stat.internal.fp_noncentral_chi2: NoncentralChi2;
+    if (!lambda.coefficient) return chi2CCDF(x, k);
+    return NoncentralChi2!T.tail!true(x, cast(uint)k, lambda);
+}
+
+///
+version(mir_stat_test_noncentral_chi2)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fp: Fp;
+    alias T = Fp!64;
+    assert(noncentralChi2CCDF(T(0), 2, T(2)) == T(1));
+}
+
+version(mir_stat_test_noncentral_chi2)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fixed: UInt;
+    alias T = Fp!64;
+    alias U = UInt!64;
+    // Independent normal-tail formulas for k=1 and k=3. The third
+    // observation is the next represented input after four.
+    assert(noncentralChi2CCDF(T(65536), 1, T(1)) == T(false, -46978, U(0x85310d6ecc222673UL)));
+    assert(noncentralChi2CCDF(T(4), 1, T(1)) == T(false, -66, U(0xa3d863fb7debb6d9UL)));
+    assert(noncentralChi2CCDF(T(false, -61, U(0x8000000000000001UL)), 1, T(1)) ==
+        T(false, -66, U(0xa3d863fb7debb6d7UL)));
+    assert(noncentralChi2CCDF(T(4), 3, T(1)) == T(false, -65, U(0xcb8ae40e9063e81dUL)));
+    const large = T(false, 34, U(1));
+    assert(noncentralChi2CCDF(large, 1, large) == T(0.5));
+    // k > 1 needs a Poisson anchor representable by the mixture index.
+    assert(noncentralChi2CCDF(large, 3, large).isNaN);
+    assert(noncentralChi2CCDF(T(false, 70, U(1)), 3, T(1)) == T(0));
+    assert(noncentralChi2PDF(large, 3, large).isNaN);
+}
+
+version(mir_stat_test_slow_numerics)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fixed: UInt;
+    alias T = Fp!64;
+    alias U = UInt!64;
+    // Opposite directions in the mixture have growing gamma factors.
+    assert(noncentralChi2CCDF(T(524288), 3, T(1)) ==
+        T(false, -377215, U(0xd42496d82d5114d8UL)));
+    assert(noncentralChi2CDF(T(4), 3, T(1600)) ==
+        T(false, -1116, U(0xafe2d36e6c6261c9UL)));
 }
 
 // Keep tiny gamma components on the inverse comparison scale. Applying
@@ -460,6 +709,99 @@ version(mir_stat_test_noncentral_chi2)
     import mir.math.common: approxEqual;
     const radiusSquared = noncentralChi2InvCDF(0.95, 2, 1.0);
     assert(approxEqual(radiusSquared, 8.642203870045899));
+}
+
+/++
+Computes the quantile for extended-precision inputs.
+
+Params:
+    T = $(D Fp) argument and result type with a supported width through 512 bits
+    I = integral degrees-of-freedom type
+    p = probability in the closed unit interval
+    k = positive integral degrees of freedom through $(D uint.max)
+    lambda = finite, nonnegative noncentrality
+
+Returns:
+    The quantile as $(D T), zero at probability zero and positive infinity at one.
+    An unresolved numerical evaluation returns NaN.
++/
+@safe pure nothrow @nogc
+T noncentralChi2InvCDF(T, I)(const T p, const I k, const T lambda)
+    if (is(T == Fp!bits, size_t bits) && __traits(isIntegral, I))
+    in (fpProbabilityValid(p), "p must be in [0, 1]")
+    in (k > 0 && k <= uint.max, "degrees of freedom must be in [1, uint.max]")
+    in (lambda.exponent != long.max && (!lambda.sign || !lambda.coefficient),
+        "noncentrality must be finite and nonnegative")
+{
+    import mir.stat.internal.fp_noncentral_chi2: NoncentralChi2;
+    if (!lambda.coefficient) return chi2InvCDF(p, k);
+    return NoncentralChi2!T.quantile(p, cast(uint)k, lambda);
+}
+
+///
+version(mir_stat_test_noncentral_chi2)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fp: Fp;
+    alias T = Fp!64;
+    assert(noncentralChi2InvCDF(T(1), 2, T(2)).isInfinity);
+}
+
+version(mir_stat_test_noncentral_chi2)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fixed: UInt;
+    alias T = Fp!64;
+    alias U = UInt!64;
+    // Independent folded-normal median.
+    assert(noncentralChi2InvCDF(T(0.5), 1, T(1)) == T(false, -63, U(0x8d442f1c51fcca51UL)));
+    assert(noncentralChi2InvCDF(T(0.75), 3, T(false, 34, U(1))).isNaN);
+    // At p=2^-63 the p^2 term in -2*log(1-p) lands on a midpoint.
+    // The remaining terms and this small noncentrality are below the comparison guard.
+    assert(noncentralChi2InvCDF(T(false, -63, U(1)), 2, T(false, -200, U(1))).isNaN);
+}
+
+version(mir_stat_test_slow_numerics)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fixed: UInt;
+    alias T = Fp!64;
+    alias U = UInt!64;
+    // Independently bisect the three-degree tail.
+    assert(noncentralChi2InvCDF(T(0.5), 3, T(1)) == T(false, -62, U(0xcda1eea5c6048bd7UL)));
+    // At this endpoint the inverse starts with 2*e*p, which rounds to
+    // five subnormal units. Its quadratic correction is below one ulp.
+    assert(noncentralChi2InvCDF(T(false, long.min, U(1)), 2, T(2)) ==
+        T(false, long.min, U(5)));
+}
+
+version(mir_stat_test_slow_numerics)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fixed: UInt;
+    alias T = Fp!128;
+    alias U = UInt!128;
+    enum coefficient = U.fromHexString("afda2610de59dd3c6b1cab5f87d3a08f");
+    // Invert the three-degree upper tail at the represented 3/4 input.
+    assert(noncentralChi2InvCDF(T(0.75), 3, T(1)) ==
+        T(false, -125, coefficient));
+}
+
+version(mir_stat_test_noncentral_chi2)
+@safe pure nothrow @nogc unittest
+{
+    import mir.math.common: approxEqual;
+    alias T = Fp!64;
+    // Both APIs see exactly 4, 3 and 1. The independent coefficient
+    // regressions above check the precision beyond double.
+    assert(approxEqual(noncentralChi2CCDF(4.0, 3, 1.0),
+        cast(double)noncentralChi2CCDF(T(4), 3, T(1))));
+    const zero = T(0);
+    assert(noncentralChi2PDF(T(4), 2, zero) == chi2PDF(T(4), 2));
+    assert(noncentralChi2LPDF(T(4), 2, zero) == chi2LPDF(T(4), 2));
+    assert(noncentralChi2CDF(T(4), 2, zero) == chi2CDF(T(4), 2));
+    assert(noncentralChi2CCDF(T(4), 2, zero) == chi2CCDF(T(4), 2));
+    assert(noncentralChi2InvCDF(T(0.5), 2, zero) == chi2InvCDF(T(0.5), 2));
 }
 
 version(mir_stat_test_noncentral_chi2)
