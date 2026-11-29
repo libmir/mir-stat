@@ -23,7 +23,11 @@ package(mir.stat) struct RectangleEstimate(T)
 
 // Scale each factor by 2^256 so even the smallest representable joint mass
 // has room for panel subdivision and summation before rounding.
-private enum factorScale = 0x1p256;
+package(mir.stat) enum factorScale = 0x1p256;
+// At double precision the rotated rule starts with at most 16 panels:
+// two endpoints, zero, ten power-of-two cuts and four rectangle corners.
+// Each initial panel costs three eight-point rules.
+package(mir.stat) enum rectanglePairStartBudget = 16 * 24;
 private enum tailThreshold(T) = T.max_exp <= 1024 ? 26 : 104;
 
 private T scaledGaussian(T)(const T x)
@@ -97,6 +101,14 @@ package(mir.stat) T normalIntervalMass(bool scaled = false, T)(const T lo, const
     }
     return lo >= 0 ? marginalCDF!scaled(-lo) - marginalCDF!scaled(-hi) :
         marginalCDF!scaled(hi) - marginalCDF!scaled(lo);
+}
+
+// For a subnormal standardized width, the density is constant across the
+// interval to double precision wherever the mass can round to a nonzero
+// double. Scale the original width before division to retain its low bits.
+package(mir.stat) double scaledSubnormalIntervalMass(double lo, double originalWidth, double sd)
+{
+    return (originalWidth * factorScale / sd) * density!false(lo);
 }
 
 private RectangleEstimate!T integrate(alias f, T)(scope const(T)[] cuts, T absoluteTolerance,
@@ -263,13 +275,15 @@ private RectangleEstimate!T rectangleEstimate(T)(Interval!T x, Interval!T y, T r
     return unscaleRectangleEstimate(result);
 }
 
-private RectangleEstimate!T unscaleRectangleEstimate(T)(RectangleEstimate!T result)
+private RectangleEstimate!T unscaleRectangleEstimate(bool keepFactorScale = false, T)(RectangleEstimate!T result)
 {
     import std.math : isFinite;
     if (!isFinite(result.probability) || (result.evaluations && !isFinite(result.estimatedError)))
         return RectangleEstimate!T(T.nan, false, T.nan, result.evaluations);
-    result.probability = min(T(1), result.probability * T(1 / (factorScale * factorScale)));
-    result.estimatedError *= T(1 / (factorScale * factorScale));
+    enum unit = keepFactorScale ? factorScale : 1.0;
+    enum multiplier = unit / (factorScale * factorScale);
+    result.probability = min(T(unit), result.probability * T(multiplier));
+    result.estimatedError *= T(multiplier);
     return result;
 }
 
@@ -362,7 +376,7 @@ package(mir.stat) RectangleCorrelation rectangleCorrelation(double xx, double xy
 // Bounds and widths are independently standardized in the original units.
 // Reuse the rotated quadrature with B = sqrt(1-rho^2)/(2*A), avoiding
 // subtraction of nearly equal numbers when forming the rotation.
-package(mir.stat) RectangleEstimate!double covarianceRectangleEstimate(
+package(mir.stat) RectangleEstimate!double covarianceRectangleEstimate(bool keepFactorScale = false)(
     double[2] lo, double[2] hi, double[2] width, RectangleCorrelation correlation,
     double absoluteTolerance, double relativeTolerance, size_t maxEvaluations)
 {
@@ -377,18 +391,19 @@ package(mir.stat) RectangleEstimate!double covarianceRectangleEstimate(
     if (x.width > y.width) swap(x, y);
     if (correlation.rho < 0) y = y.reflected;
     if (x.lower == -double.infinity && x.upper == double.infinity)
-        return RectangleEstimate!double(y.mass);
+        return RectangleEstimate!double(y.mass!keepFactorScale);
     if (y.lower == -double.infinity && y.upper == double.infinity)
-        return RectangleEstimate!double(x.mass);
+        return RectangleEstimate!double(x.mass!keepFactorScale);
     if (correlation.rho == 0)
-        return RectangleEstimate!double((x.mass!true * y.mass!true) / (factorScale * factorScale));
+        return RectangleEstimate!double((x.mass!true * y.mass!true) /
+            (keepFactorScale ? factorScale : factorScale * factorScale));
 
     const r = fabs(correlation.rho);
     const B = correlation.residual / sqrt(2 * (1 + r));
     enum scale = factorScale * factorScale;
     auto result = quadrature!true(x, y, r, correlation.residual, B, absoluteTolerance * scale,
         relativeTolerance, maxEvaluations);
-    return unscaleRectangleEstimate(result);
+    return unscaleRectangleEstimate!keepFactorScale(result);
 }
 
 version (mir_stat_test) version = mir_stat_test_rectangle_dispatch;
