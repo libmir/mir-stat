@@ -91,11 +91,11 @@ package(mir.stat) template ObservationDescriptor(A)
 
 /// A rectangular one-dimensional collection of real observation vectors.
 /// alongDim/byDim produce this structure; arbitrary arrays of vectors do not.
-package(mir.stat) enum isObservationSelection(A) = isSlice!A && A.N == 1 &&
+package(mir.stat) enum isObservationSelection(A, bool allowFp = false) = isSlice!A && A.N == 1 &&
     __traits(compiles, ObservationDescriptor!A.init.unpack) &&
     isSlice!(typeof(A.init[0])) && typeof(A.init[0]).N == 1 &&
-    numericSlice!(typeof(ObservationDescriptor!A.init.unpack)) &&
-    isFloatingPoint!(Scalar!(typeof(ObservationDescriptor!A.init.unpack)));
+    (matrix!(typeof(ObservationDescriptor!A.init.unpack)) ||
+     (allowFp && fpArray!(typeof(ObservationDescriptor!A.init.unpack), 2)));
 
 /// Matrix descriptor with coordinates first and selected observations second.
 package(mir.stat) alias ObservationColumns(A) = typeof(ObservationDescriptor!A.init.unpack.universal.transposed);
@@ -103,7 +103,7 @@ package(mir.stat) alias ObservationColumns(A) = typeof(ObservationDescriptor!A.i
 /// Recover a column-observation matrix without copying or dropping ownership.
 /// Selection order, lengths, and strides are preserved, including empty selections.
 package(mir.stat) ObservationColumns!A observationColumns(A)(return scope A selection)
-    if (isObservationSelection!A)
+    if (isObservationSelection!(A, true))
 {
     static if (isMutable!A) return selection.unpack.universal.transposed;
     else return selection.lightConst.unpack.universal.transposed;

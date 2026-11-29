@@ -12,12 +12,13 @@ For caller-owned buffers, use $(LREF multivariateNormalPDFBatchWithWorkspace) wi
 a prepared factor or $(LREF tryMultivariateNormalPDFBatchWithWorkspace) with an
 unfactored matrix and factor scratch. A failed pivot leaves the result buffer untouched.
 
-For $(D Fp) vectors, the single-observation PDF and LPDF accept a supplied
-covariance or precision Cholesky factor. Use a labeled factor or its named
-factor-specific function. The triangular calculation and normalization retain
-separate exponents and extra coefficient bits through the final result. Severe
-cancellation can exhaust the working precision and yield NaN. Universal correct
-rounding is unproven.
+For $(D Fp) observations, the GC-managed scalar and batch PDF and LPDF accept a labeled
+covariance or precision matrix or a Cholesky factor of either. The corresponding
+named functions also accept these inputs. A raw matrix is factored as $(D_INLINECODE L * D * L.transpose) with guarded arithmetic.
+Factorization throws if a pivot cannot be resolved as positive.
+The density calculation retains separate exponents and extra coefficient bits.
+Severe cancellation in the density can yield NaN. Universal correct rounding
+is unproven.
 
 For repeated evaluations with the same parameters, $(LREF multivariateNormal)
 captures the mean and factor and computes the normalization once. Use the
@@ -54,7 +55,7 @@ and this module.
 
 $(H4 Factor reuse and failure)
 
-A call with an unfactored covariance or precision matrix computes its Cholesky
+A built-in floating-point call with an unfactored covariance or precision matrix computes its Cholesky
 factor once, even for a whole batch. Reusing the view in another call reuses
 the matrix entries. To reuse the factorization as well, pass a view of the
 prepared factor. Each batch computes the log determinant once.
@@ -171,10 +172,10 @@ public import mir.stat.covariance_views: CovarianceMetric, CovarianceRepresentat
 private import mir.stat.covariance_views: isCovarianceMetric, labelCovariance;
 private import mir.stat.internal.linearAlgebra.types: isObservationSelection, ObservationColumns, observationColumns,
     asView, compatible, fpArray, matrix, vector, Element;
-private import mir.stat.internal.fp_multivariate_normal: factorDensity;
+private import mir.stat.internal.fp_multivariate_normal: factorDensity, rawDensity;
 
-private enum fpFactorInputs(X, C, M) = isCovarianceMetric!M && prepared!(M.form) &&
-    fpArray!(X, 1) && fpArray!(C, 1) && is(Element!X == Element!C) &&
+private enum fpDensityInputs(X, C, M, size_t rank = 1) = isCovarianceMetric!M &&
+    fpArray!(X, rank) && fpArray!(C, 1) && is(Element!X == Element!C) &&
     is(Element!X == Element!(typeof(M.init.storage)));
 
 private import mir.stat.distance: mahalanobisWithWorkspace;
@@ -1459,6 +1460,49 @@ version(mir_stat_test_multivariate_normal)
 }
 
 /++
+Evaluate the log density for one extended-precision observation using a raw covariance or precision matrix.
+
+Params:
+    X = Observation vector type with native-word $(D Fp) coefficient width through 512 bits.
+    C = Mean vector type with the same element type as X.
+    M = Labeled upper or lower covariance or precision matrix type.
+    x = Vector of k coordinates.
+    mean = Vector of k means.
+    metric = Dense k-by-k positive-definite matrix. Only the selected triangle is read.
+
+Returns:
+    The log density in the observation element type, or zero in dimension zero.
+    Nonfinite coordinates or unresolved density cancellation give NaN.
+    Evaluation uses O(k^2) GC scratch and guarded arithmetic.
+
+Throws:
+    Exception if the selected triangle contains a nonfinite entry or the
+    factorization cannot resolve a positive pivot.
++/
+Element!X multivariateNormalLPDF(X, C, M)(
+    scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
+    if (fpDensityInputs!(X, C, M) && !prepared!(M.form))
+{
+    import mir.exception: enforce;
+    auto result = tryMultivariateNormalLPDF(x, mean, metric);
+    enforce!"Cholesky factorization failed"(result.failedPivot == 0);
+    return result.logDensity;
+}
+
+/// Evaluate one observation using the selected triangle of a raw matrix.
+version(mir_stat_test_multivariate_normal)
+@safe pure unittest
+{
+    import mir.bignum.fp: Fp;
+    import mir.ndslice.slice: sliced;
+    alias T = Fp!64;
+    T[2] x = [T(3), T(1)], mean = [T(1), T(0)];
+    T[4] raw = [T(4), T(2), T(0), T(5)], lower = [T(2), T(0), T(1), T(2)];
+    assert(multivariateNormalLPDFFromCovariance(x[], mean[], raw[].sliced(2, 2)) ==
+        multivariateNormalLPDFFromCovarianceCholesky!(TrianglePolicy.lower)(x[], mean[], lower[].sliced(2, 2)));
+}
+
+/++
 Evaluate the log density for one extended-precision observation using a supplied Cholesky factor.
 
 Params:
@@ -1476,7 +1520,7 @@ Returns:
 +/
 Element!X multivariateNormalLPDF(X, C, M)(
     scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
-    if (fpFactorInputs!(X, C, M))
+    if (fpDensityInputs!(X, C, M) && prepared!(M.form))
 {
     return factorDensity!true(x.asView, mean.asView, metric);
 }
@@ -1564,7 +1608,7 @@ Throws:
 AllocatedSlice!(Allocation.gc, Element!(ObservationColumns!X), 1)
 multivariateNormalLPDF(X, C, M)(
     scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
-    if (isCovarianceMetric!M && isObservationSelection!X && __traits(compiles,
+    if (isCovarianceMetric!M && isObservationSelection!(X, true) && __traits(compiles,
         multivariateNormalLPDFBatch(ObservationColumns!X.init, mean, metric)))
 {
     auto columns = observationColumns(x);
@@ -1590,7 +1634,7 @@ version(mir_stat_test_multivariate_normal)
 
 // Diagnose a missing label only for otherwise supported arguments.
 auto multivariateNormalLPDF(X, C, M)(scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
-    if (matrix!M && __traits(compiles, multivariateNormalLPDF(x, mean, covarianceView(metric))))
+    if ((matrix!M || fpArray!(M, 2)) && __traits(compiles, multivariateNormalLPDF(x, mean, covarianceView(metric))))
 {
     static assert(0, "Specify the matrix representation. For covariance, pass covarianceView(metric) " ~
         "or call multivariateNormalLPDFFromCovariance(x, mean, metric).");
@@ -1612,11 +1656,12 @@ Returns:
     log densities in selection order. Zero-dimensional observations have log density zero.
 
 Throws:
-    Exception if Cholesky factorization fails, including for an empty batch.
+    Exception if matrix factorization fails. For built-in types the matrix is checked even for an empty batch.
+    For $(D Fp), failure includes a pivot whose positivity cannot be resolved.
 +/
 auto multivariateNormalLPDFFromCovariance(TrianglePolicy triangle = TrianglePolicy.upper, X, C, M)(
     scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
-    if (matrix!M && __traits(compiles, multivariateNormalLPDF(x, mean, covarianceView!triangle(metric))))
+    if ((matrix!M || fpArray!(M, 2)) && __traits(compiles, multivariateNormalLPDF(x, mean, covarianceView!triangle(metric))))
 {
     return multivariateNormalLPDF(x, mean, covarianceView!triangle(metric));
 }
@@ -1661,11 +1706,12 @@ Returns:
     log densities in selection order. Zero-dimensional observations have log density zero.
 
 Throws:
-    Exception if Cholesky factorization fails, including for an empty batch.
+    Exception if matrix factorization fails. For built-in types the matrix is checked even for an empty batch.
+    For $(D Fp), failure includes a pivot whose positivity cannot be resolved.
 +/
 auto multivariateNormalLPDFFromPrecision(TrianglePolicy triangle = TrianglePolicy.upper, X, C, M)(
     scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
-    if (matrix!M && __traits(compiles, multivariateNormalLPDF(x, mean, precisionView!triangle(metric))))
+    if ((matrix!M || fpArray!(M, 2)) && __traits(compiles, multivariateNormalLPDF(x, mean, precisionView!triangle(metric))))
 {
     return multivariateNormalLPDF(x, mean, precisionView!triangle(metric));
 }
@@ -2422,10 +2468,27 @@ Throws:
 AllocatedSlice!(Allocation.gc, Element!X, 1)
 multivariateNormalLPDFBatch(X, C, M)(
     scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
-    if (isCovarianceMetric!M && batchInputs!(X, C, typeof(metric.storage)))
+    if (isCovarianceMetric!M &&
+        (batchInputs!(X, C, typeof(metric.storage)) || fpDensityInputs!(X, C, M, 2)))
 {
-    int allocator;
-    return evaluateBatch!(Allocation.gc)(allocator, x.asView, mean.asView, metric);
+    static if (fpDensityInputs!(X, C, M, 2))
+    {
+        import mir.ndslice.slice: sliced;
+        static if (prepared!(M.form))
+            return factorDensity!(true, true)(x.asView, mean.asView, metric).sliced;
+        else
+        {
+            import mir.exception: enforce;
+            auto result = tryMultivariateNormalLPDFBatch(x, mean, metric);
+            enforce!"Cholesky factorization failed"(result.failedPivot == 0);
+            return result.logDensities;
+        }
+    }
+    else
+    {
+        int allocator;
+        return evaluateBatch!(Allocation.gc)(allocator, x.asView, mean.asView, metric);
+    }
 }
 
 /// Evaluate two columns with a shared raw precision.
@@ -2443,6 +2506,14 @@ version(mir_stat_test_multivariate_normal)
     assert(values.length == 2);
     foreach (j; 0 .. values.length)
         assert(fabs(values[j] - normalLPDF(readings[j], 10.0, 2.0)) < 1e-14);
+}
+
+// Diagnose a missing label only for otherwise supported batch arguments.
+auto multivariateNormalLPDFBatch(X, C, M)(scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
+    if ((matrix!M || fpArray!(M, 2)) && __traits(compiles, multivariateNormalLPDFBatch(x, mean, covarianceView(metric))))
+{
+    static assert(0, "Specify the matrix representation. For covariance, call " ~
+        "multivariateNormalLPDFBatch(x, mean, covarianceView(metric)).");
 }
 
 /++
@@ -2604,10 +2675,22 @@ Returns:
 MultivariateNormalLPDFBatchResult!(AllocatedSlice!(Allocation.gc, Element!X, 1))
 tryMultivariateNormalLPDFBatch(X, C, M)(
     scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
-    if (isCovarianceMetric!M && !prepared!(M.form) && batchInputs!(X, C, typeof(metric.storage)))
+    if (isCovarianceMetric!M && !prepared!(M.form) &&
+        (batchInputs!(X, C, typeof(metric.storage)) || fpDensityInputs!(X, C, M, 2)))
 {
-    int allocator;
-    return evaluateBatch!(Allocation.gc, true)(allocator, x.asView, mean.asView, metric);
+    static if (fpDensityInputs!(X, C, M, 2))
+    {
+        import mir.ndslice.slice: sliced;
+        typeof(return) result;
+        auto values = rawDensity!(true, true)(x.asView, mean.asView, metric, result.failedPivot);
+        result.logDensities = values.sliced;
+        return result;
+    }
+    else
+    {
+        int allocator;
+        return evaluateBatch!(Allocation.gc, true)(allocator, x.asView, mean.asView, metric);
+    }
 }
 
 /// A singular covariance has no batch log densities. The pivot identifies the failed step.
@@ -3052,10 +3135,19 @@ Returns:
 +/
 MultivariateNormalLPDFResult!(Element!X) tryMultivariateNormalLPDF(X, C, M)(
     scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
-    if (isCovarianceMetric!M && !prepared!(M.form) && compatible!(X, C, typeof(metric.storage)))
+    if (isCovarianceMetric!M && !prepared!(M.form) && (compatible!(X, C, typeof(metric.storage)) || fpDensityInputs!(X, C, M)))
 {
-    int allocator;
-    return evaluate!(Allocation.gc, true)(allocator, x.asView, mean.asView, metric);
+    static if (fpDensityInputs!(X, C, M))
+    {
+        typeof(return) result;
+        result.logDensity = rawDensity!true(x.asView, mean.asView, metric, result.failedPivot);
+        return result;
+    }
+    else
+    {
+        int allocator;
+        return evaluate!(Allocation.gc, true)(allocator, x.asView, mean.asView, metric);
+    }
 }
 
 /// The first diagonal gives a factor entry of 2. The second pivot is 1 - (2/2) * (2/2) = 0.
@@ -3068,6 +3160,34 @@ version(mir_stat_test_multivariate_normal)
     double[4] covariance = [4, 2, double.nan, 1];
     const result = tryMultivariateNormalLPDF(x[], mean[], covarianceView(covariance[].sliced(2, 2)));
     assert(result.failedPivot == 2 && isNaN(result.logDensity));
+}
+
+version(mir_stat_test_multivariate_normal)
+@safe pure nothrow unittest
+{
+    import mir.bignum.fp: Fp;
+    import mir.bignum.fixed: UInt;
+    import mir.ndslice.slice: sliced;
+    alias T = Fp!64;
+    T[2] x = [T(1), T(2)], mean = [T(0), T(0)];
+    T[4] a = [T(4), T(2), T(0), T(1)];
+    auto metric = covarianceView(a[].sliced(2, 2));
+    auto result = tryMultivariateNormalLPDF(x, mean, metric);
+    assert(result.failedPivot == 2 && result.logDensity.isNaN);
+    T[3] z = [T(0), T(0), T(0)];
+    const nan = T(false, long.max, UInt!64(1));
+    // The second Schur pivot is zero before the nonfinite third row.
+    T[9] lower = [T(4), T(0), T(0), T(2), T(1), T(0), nan, T(0), T(1)];
+    auto mixed = covarianceView!(TrianglePolicy.lower)(lower[].sliced(3, 3));
+    assert(tryMultivariateNormalLPDF(z, z, mixed).failedPivot == 2);
+    lower[4] = T(2);
+    assert(tryMultivariateNormalLPDF(z, z, mixed).failedPivot == 3);
+    lower[4] = nan;
+    assert(tryMultivariateNormalLPDF(z, z, mixed).failedPivot == 2);
+    a[3] = T(5);
+    x[0] = T(false, long.max, UInt!64(1));
+    result = tryMultivariateNormalLPDF(x, mean, metric);
+    assert(result.failedPivot == 0 && result.logDensity.isNaN);
 }
 
 /++
@@ -3091,7 +3211,7 @@ Returns:
 MultivariateNormalLPDFBatchResult!(AllocatedSlice!(Allocation.gc, Element!(ObservationColumns!X), 1))
 tryMultivariateNormalLPDF(X, C, M)(
     scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
-    if (isCovarianceMetric!M && isObservationSelection!X && __traits(compiles,
+    if (isCovarianceMetric!M && isObservationSelection!(X, true) && __traits(compiles,
         tryMultivariateNormalLPDFBatch(ObservationColumns!X.init, mean, metric)))
 {
     auto columns = observationColumns(x);
@@ -3371,6 +3491,152 @@ version(mir_stat_test_multivariate_normal)
 }
 
 /++
+Evaluate the density for one extended-precision observation using a raw covariance or precision matrix.
+
+Params:
+    X = Observation vector type with native-word $(D Fp) coefficient width through 512 bits.
+    C = Mean vector type with the same element type as X.
+    M = Labeled upper or lower covariance or precision matrix type.
+    x = Vector of k coordinates.
+    mean = Vector of k means.
+    metric = Dense k-by-k positive-definite matrix. Only the selected triangle is read.
+
+Returns:
+    The density in the observation element type, or one in dimension zero.
+    Underflow can give zero and overflow can give positive infinity.
+    Nonfinite coordinates or unresolved density cancellation give NaN.
+    Evaluation uses O(k^2) GC scratch and guarded arithmetic.
+
+Throws:
+    Exception if the selected triangle contains a nonfinite entry or the
+    factorization cannot resolve a positive pivot.
++/
+Element!X multivariateNormalPDF(X, C, M)(
+    scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
+    if (fpDensityInputs!(X, C, M) && !prepared!(M.form))
+{
+    import mir.exception: enforce;
+    auto result = tryMultivariateNormalPDF(x, mean, metric);
+    enforce!"Cholesky factorization failed"(result.failedPivot == 0);
+    return result.density;
+}
+
+/// Evaluate one observation using the selected triangle of a raw matrix.
+version(mir_stat_test_multivariate_normal)
+@safe pure unittest
+{
+    import mir.bignum.fp: Fp;
+    import mir.ndslice.slice: sliced;
+    alias T = Fp!64;
+    T[2] x = [T(3), T(1)], mean = [T(1), T(0)];
+    T[4] raw = [T(4), T(2), T(0), T(5)], lower = [T(2), T(0), T(1), T(2)];
+    assert(multivariateNormalPDFFromCovariance(x[], mean[], raw[].sliced(2, 2)) ==
+        multivariateNormalPDFFromCovarianceCholesky!(TrianglePolicy.lower)(x[], mean[], lower[].sliced(2, 2)));
+}
+
+version(mir_stat_test_multivariate_normal)
+@safe pure unittest
+{
+    import mir.bignum.fixed: UInt;
+    import mir.bignum.fp: Fp;
+    import mir.ndslice.slice: sliced;
+    import std.exception: assertThrown;
+    alias T = Fp!64;
+    alias U = UInt!64;
+    T[2] x = [T(5), T(21)], mean = [T(0), T(0)];
+    T[4] entries = [T(25), T(105), T(false, long.max, U(1)), T(441)];
+    auto matrix = entries[].sliced(2, 2);
+    // det = 0 exactly. A rounded LDL pivot alone can have positive sign.
+    assertThrown!Exception(multivariateNormalLPDF(x[], mean[], covarianceView(matrix)));
+    entries[3].coefficient -= 1;
+    assertThrown!Exception(multivariateNormalPDF(x[], mean[], precisionView(matrix)));
+    entries[3].coefficient += 2;
+    // One ulp above 441, det = 25 * 2^-55. At (5,21) the covariance
+    // quadratic is 1 and the precision quadratic is 466^2 + 441 * 2^-55.
+    assert(multivariateNormalLPDFFromCovariance(x[], mean[], matrix) == T(false, -60, U(0xf1d3e5719e50b10eUL)));
+    assert(multivariateNormalPDFFromCovariance(x[], mean[], matrix) == T(false, -42, U(0xdfab8828fa24fffdUL)));
+    assert(multivariateNormalLPDFFromPrecision(x[], mean[], matrix) == T(true, -47, U(0xd41aa51e48133e72UL)));
+    assert(multivariateNormalPDFFromPrecision(x[], mean[], matrix) == T(false, -156736, U(0x95f1b9ebc74f6b4cUL)));
+}
+
+version(mir_stat_test_multivariate_normal)
+@safe pure unittest
+{
+    import mir.bignum.fp: Fp;
+    import mir.ndslice.slice: sliced;
+    import std.exception: assertThrown;
+    import std.math: fabs;
+    alias T = Fp!64;
+    double[2] x = [3, -1], m = [1, 0];
+    double[4] a = [25, 105, 0, 442];
+    T[2] fx, fm;
+    T[4] fa;
+    foreach (i; 0 .. x.length) { fx[i] = T(x[i]); fm[i] = T(m[i]); }
+    foreach (i; 0 .. a.length) fa[i] = T(a[i]);
+    auto raw = covarianceView(a[].sliced(2, 2));
+    auto fp = covarianceView(fa[].sliced(2, 2));
+    assert(fabs(multivariateNormalLPDF(x, m, raw) - cast(double)multivariateNormalLPDF(fx, fm, fp)) < 1e-12);
+    a[3] = 441;
+    fa[3] = T(441);
+    assertThrown!Exception(multivariateNormalPDF(x, m, raw));
+    assertThrown!Exception(multivariateNormalPDF(fx, fm, fp));
+
+    // This tridiagonal matrix has determinant one (it is the Gram matrix
+    // of a unit bidiagonal factor). The last LDL pivot is below 2^-540.
+    // Its positivity is beyond the working precision of this elimination.
+    enum n = 10;
+    T[n * n] entries;
+    T[n] zero;
+    zero[] = T(0);
+    entries[] = T(0);
+    foreach (i; 0 .. n - 1)
+    {
+        entries[n*i + i] = T((1UL << 60) + 1);
+        entries[n*i + i + 1] = T(1UL << 30);
+    }
+    entries[$ - 1] = T(1);
+    assertThrown!Exception(multivariateNormalLPDFFromPrecision(zero, zero, entries[].sliced(n, n)));
+}
+
+version(mir_stat_test_multivariate_normal)
+@safe pure unittest
+{
+    import mir.bignum.fixed: UInt;
+    import mir.bignum.fp: Fp;
+    import mir.ndslice.slice: sliced;
+    import std.exception: assertThrown;
+    alias T = Fp!128;
+    alias U = UInt!128;
+    T[3] x = [T(3), T(-2), T(1)], mean = [T(0), T(0), T(0)];
+    T[9] a = [T(4), T(0), T(0), T(2), T(10), T(0), T(-2), T(5), T(6)];
+    // Congruence by a diagonal with unit determinant preserves the two
+    // densities when x is scaled forward (covariance) or backward (precision).
+    int[3] shift = [20000, -20000, 0];
+    foreach (i; 0 .. 3)
+    {
+        x[i].exponent += shift[i];
+        foreach (j; 0 .. i + 1)
+            a[3*i + j].exponent += shift[i] + shift[j];
+    }
+    auto matrix = a[].sliced(3, 3);
+    auto covariance = covarianceView!(TrianglePolicy.lower)(matrix);
+    assert(multivariateNormalLPDF(x, mean, covariance) == T(true, -123, U.fromHexString("9047098c442d41798f9a7b15bf8f5cd7")));
+    assert(multivariateNormalPDF(x, mean, covariance) == T(false, -154, U.fromHexString("fcbaa2e7014bd80fdee32c4c89754fe6")));
+    foreach (i; 0 .. 3) x[i].exponent -= 2 * shift[i];
+    auto precision = precisionView!(TrianglePolicy.lower)(matrix);
+    assert(multivariateNormalLPDF(x, mean, precision) == T(true, -124, U.fromHexString("df70deb26cfe0cc7b50386f16c31ced0")));
+    assert(multivariateNormalPDF(x, mean, precision) == T(false, -148, U.fromHexString("e726493c9ac79304a8e12034d9b88367")));
+    auto empty = a[0 .. 0];
+    auto zero = covarianceView(empty.sliced(0, 0));
+    assert(multivariateNormalPDF(empty, empty, zero) == T(1));
+    assert(multivariateNormalLPDF(empty, empty, zero) == T(0));
+    x[0] = T(false, long.max, U(1));
+    assert(multivariateNormalLPDF(x, mean, precision).isNaN);
+    a[3] = x[0];
+    assertThrown!Exception(multivariateNormalPDF(x, mean, precision));
+}
+
+/++
 Evaluate the density for one extended-precision observation using a supplied Cholesky factor.
 
 Params:
@@ -3389,7 +3655,7 @@ Returns:
 +/
 Element!X multivariateNormalPDF(X, C, M)(
     scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
-    if (fpFactorInputs!(X, C, M))
+    if (fpDensityInputs!(X, C, M) && prepared!(M.form))
 {
     return factorDensity!false(x.asView, mean.asView, metric);
 }
@@ -3561,6 +3827,22 @@ static if (size_t.sizeof == 4)
     assert(multivariateNormalPDF(x, mean, precision) == T(false, -33, UInt!32(0xc5b2c10c)));
 }
 
+version(mir_stat_test_fp_multivariate_normal)
+static if (size_t.sizeof == 4)
+@safe pure unittest
+{
+    import mir.ndslice.slice: sliced;
+    import mir.bignum.fixed: UInt;
+    import mir.bignum.fp: Fp;
+    alias T = Fp!32;
+    T[2] x = [T(1), T(5)], mean = [T(0), T(0)];
+    T[4] a = [T(1), T(3), T(0), T(25)];
+    auto matrix = a[].sliced(2, 2);
+    assert(multivariateNormalLPDFFromCovariance(x, mean, matrix) == T(true, -30, UInt!32(0xf658d31d)));
+    x[1] = T(0);
+    assert(multivariateNormalPDFFromPrecision(x, mean, matrix) == T(false, -33, UInt!32(0xc5b2c10c)));
+}
+
 version(mir_stat_test_slow_numerics)
 @safe pure nothrow unittest
 {
@@ -3606,7 +3888,7 @@ Throws:
 AllocatedSlice!(Allocation.gc, Element!(ObservationColumns!X), 1)
 multivariateNormalPDF(X, C, M)(
     scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
-    if (isCovarianceMetric!M && isObservationSelection!X && __traits(compiles,
+    if (isCovarianceMetric!M && isObservationSelection!(X, true) && __traits(compiles,
         multivariateNormalPDFBatch(ObservationColumns!X.init, mean, metric)))
 {
     auto columns = observationColumns(x);
@@ -3632,7 +3914,7 @@ version(mir_stat_test_multivariate_normal)
 
 // Diagnose a missing label only for otherwise supported arguments.
 auto multivariateNormalPDF(X, C, M)(scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
-    if (matrix!M && __traits(compiles, multivariateNormalPDF(x, mean, covarianceView(metric))))
+    if ((matrix!M || fpArray!(M, 2)) && __traits(compiles, multivariateNormalPDF(x, mean, covarianceView(metric))))
 {
     static assert(0, "Specify the matrix representation. For covariance, pass covarianceView(metric) " ~
         "or call multivariateNormalPDFFromCovariance(x, mean, metric).");
@@ -3654,11 +3936,12 @@ Returns:
     densities in selection order. Zero-dimensional observations have density one.
 
 Throws:
-    Exception if Cholesky factorization fails, including for an empty batch.
+    Exception if matrix factorization fails. For built-in types the matrix is checked even for an empty batch.
+    For $(D Fp), failure includes a pivot whose positivity cannot be resolved.
 +/
 auto multivariateNormalPDFFromCovariance(TrianglePolicy triangle = TrianglePolicy.upper, X, C, M)(
     scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
-    if (matrix!M && __traits(compiles, multivariateNormalPDF(x, mean, covarianceView!triangle(metric))))
+    if ((matrix!M || fpArray!(M, 2)) && __traits(compiles, multivariateNormalPDF(x, mean, covarianceView!triangle(metric))))
 {
     return multivariateNormalPDF(x, mean, covarianceView!triangle(metric));
 }
@@ -3703,11 +3986,12 @@ Returns:
     densities in selection order. Zero-dimensional observations have density one.
 
 Throws:
-    Exception if Cholesky factorization fails, including for an empty batch.
+    Exception if matrix factorization fails. For built-in types the matrix is checked even for an empty batch.
+    For $(D Fp), failure includes a pivot whose positivity cannot be resolved.
 +/
 auto multivariateNormalPDFFromPrecision(TrianglePolicy triangle = TrianglePolicy.upper, X, C, M)(
     scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
-    if (matrix!M && __traits(compiles, multivariateNormalPDF(x, mean, precisionView!triangle(metric))))
+    if ((matrix!M || fpArray!(M, 2)) && __traits(compiles, multivariateNormalPDF(x, mean, precisionView!triangle(metric))))
 {
     return multivariateNormalPDF(x, mean, precisionView!triangle(metric));
 }
@@ -4373,11 +4657,28 @@ Throws:
 AllocatedSlice!(Allocation.gc, Element!X, 1)
 multivariateNormalPDFBatch(X, C, M)(
     scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
-    if (isCovarianceMetric!M && batchInputs!(X, C, typeof(metric.storage)))
+    if (isCovarianceMetric!M &&
+        (batchInputs!(X, C, typeof(metric.storage)) || fpDensityInputs!(X, C, M, 2)))
 {
-    auto values = multivariateNormalLPDFBatch(x, mean, metric);
-    exponentiateLogDensities(values);
-    return values;
+    static if (fpDensityInputs!(X, C, M, 2))
+    {
+        import mir.ndslice.slice: sliced;
+        static if (prepared!(M.form))
+            return factorDensity!(false, true)(x.asView, mean.asView, metric).sliced;
+        else
+        {
+            import mir.exception: enforce;
+            auto result = tryMultivariateNormalPDFBatch(x, mean, metric);
+            enforce!"Cholesky factorization failed"(result.failedPivot == 0);
+            return result.densities;
+        }
+    }
+    else
+    {
+        auto values = multivariateNormalLPDFBatch(x, mean, metric);
+        exponentiateLogDensities(values);
+        return values;
+    }
 }
 
 /// Evaluate two columns with a shared raw precision.
@@ -4399,7 +4700,7 @@ version(mir_stat_test_multivariate_normal)
 
 // Diagnose a missing label only for otherwise supported batch arguments.
 auto multivariateNormalPDFBatch(X, C, M)(scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
-    if (matrix!M && __traits(compiles, multivariateNormalPDFBatch(x, mean, covarianceView(metric))))
+    if ((matrix!M || fpArray!(M, 2)) && __traits(compiles, multivariateNormalPDFBatch(x, mean, covarianceView(metric))))
 {
     static assert(0, "Specify the matrix representation. For covariance, call " ~
         "multivariateNormalPDFBatch(x, mean, covarianceView(metric)).");
@@ -4416,6 +4717,59 @@ version(mir_stat_test_multivariate_normal)
     auto metric = storage[].sliced(1, 1);
     static assert(!__traits(compiles, multivariateNormalPDFBatch(columns, mean[], metric)));
     static assert(__traits(compiles, multivariateNormalPDFBatch(columns, mean[], covarianceView(metric))));
+}
+
+version(mir_stat_test_multivariate_normal)
+@safe pure unittest
+{
+    import mir.bignum.fp: Fp;
+    import mir.bignum.fixed: UInt;
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: byDim;
+    import std.exception: assertThrown;
+    alias T = Fp!64;
+    T[4] x = [T(5), T(21), T(0), T(0)], a = [T(25), T(105), T(0), T(441)];
+    T[2] m = [T(0), T(0)];
+    auto rows = x[].sliced(2, 2);
+    auto matrix = a[].sliced(2, 2);
+    auto raw = precisionView(matrix);
+    auto empty = x[0 .. 0].sliced(2, 0);
+    assert(tryMultivariateNormalPDFBatch(empty, m, raw).failedPivot == 2);
+    assertThrown!Exception(multivariateNormalLPDFBatch(empty, m, raw));
+    a[3].coefficient += 1;
+    auto p = tryMultivariateNormalPDF(rows.byDim!0, m, raw);
+    assert(p.failedPivot == 0 && p.densities.length == 2);
+    assert(p.densities[0] == T(false, -156736, UInt!64(0x95f1b9ebc74f6b4cUL)));
+    auto lp = multivariateNormalLPDF(rows.byDim!0, m, raw);
+    foreach (i; 0 .. rows.length)
+        assert(lp[i] == multivariateNormalLPDF(rows[i], m, raw));
+    auto factor = covarianceCholeskyView(matrix);
+    auto dens = multivariateNormalPDFBatch(rows, m, factor);
+    foreach (j; 0 .. dens.length)
+        assert(dens[j] == multivariateNormalPDF(rows[0 .. $, j], m, factor));
+    auto logs = multivariateNormalLPDFBatch(rows, m, precisionCholeskyView(matrix));
+    assert(logs[1] == multivariateNormalLPDF(rows[0 .. $, 1], m, precisionCholeskyView(matrix)));
+    auto covariance = covarianceView(matrix);
+    assert(tryMultivariateNormalLPDF(rows.byDim!1, m, covariance).failedPivot == 0);
+    x[0] = T(false, long.max, UInt!64(1));
+    auto mixed = multivariateNormalPDF(rows.byDim!0, m, covariance);
+    assert(mixed[0].isNaN && mixed[1] == multivariateNormalPDF(rows[1], m, covariance));
+    auto zero = covarianceView(x[0 .. 0].sliced(0, 0));
+    auto units = multivariateNormalPDFBatch(x[0 .. 0].sliced(0, 2), m[0 .. 0], zero);
+    assert(units.length == 2 && units[0] == T(1) && units[1] == T(1));
+    auto identity = precisionCholeskyView(x[0 .. 0].sliced(0, 0));
+    auto zeroLogs = multivariateNormalLPDFBatch(x[0 .. 0].sliced(0, 2), m[0 .. 0], identity);
+    assert(zeroLogs.length == 2 && zeroLogs[1] == T(0));
+    a[0] = T(0);
+    auto invalid = multivariateNormalPDFBatch(rows, m, factor);
+    assert(invalid[0].isNaN && invalid[1].isNaN);
+    a[0] = T(1);
+    a[1] = T(false, long.max, UInt!64(1));
+    auto bad = tryMultivariateNormalLPDFBatch(rows, m, covariance);
+    assert(bad.failedPivot == 2 && bad.logDensities.length == 0);
+    a[0] = T(-1);
+    auto earlier = tryMultivariateNormalPDFBatch(empty, m, raw);
+    assert(earlier.failedPivot == 1 && earlier.densities.length == 0);
 }
 
 /++
@@ -4563,10 +4917,22 @@ Returns:
 MultivariateNormalPDFBatchResult!(AllocatedSlice!(Allocation.gc, Element!X, 1))
 tryMultivariateNormalPDFBatch(X, C, M)(
     scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
-    if (isCovarianceMetric!M && !prepared!(M.form) && batchInputs!(X, C, typeof(metric.storage)))
+    if (isCovarianceMetric!M && !prepared!(M.form) &&
+        (batchInputs!(X, C, typeof(metric.storage)) || fpDensityInputs!(X, C, M, 2)))
 {
-    auto outcome = tryMultivariateNormalLPDFBatch(x, mean, metric);
-    return densityBatchResult(outcome);
+    static if (fpDensityInputs!(X, C, M, 2))
+    {
+        import mir.ndslice.slice: sliced;
+        typeof(return) result;
+        auto values = rawDensity!(false, true)(x.asView, mean.asView, metric, result.failedPivot);
+        result.densities = values.sliced;
+        return result;
+    }
+    else
+    {
+        auto outcome = tryMultivariateNormalLPDFBatch(x, mean, metric);
+        return densityBatchResult(outcome);
+    }
 }
 
 /// A singular covariance has no batch densities. The pivot identifies the failed step.
@@ -4710,9 +5076,18 @@ Returns:
 +/
 MultivariateNormalPDFResult!(Element!X) tryMultivariateNormalPDF(X, C, M)(
     scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
-    if (isCovarianceMetric!M && !prepared!(M.form) && compatible!(X, C, typeof(metric.storage)))
+    if (isCovarianceMetric!M && !prepared!(M.form) && (compatible!(X, C, typeof(metric.storage)) || fpDensityInputs!(X, C, M)))
 {
-    return densityResult(tryMultivariateNormalLPDF(x, mean, metric));
+    static if (fpDensityInputs!(X, C, M))
+    {
+        typeof(return) result;
+        result.density = rawDensity!false(x.asView, mean.asView, metric, result.failedPivot);
+        return result;
+    }
+    else
+    {
+        return densityResult(tryMultivariateNormalLPDF(x, mean, metric));
+    }
 }
 
 /// The first diagonal gives a factor entry of 2. The second pivot is 1 - (2/2) * (2/2) = 0.
@@ -4725,6 +5100,24 @@ version(mir_stat_test_multivariate_normal)
     double[4] covariance = [4, 2, double.nan, 1];
     const result = tryMultivariateNormalPDF(x[], mean[], covarianceView(covariance[].sliced(2, 2)));
     assert(result.failedPivot == 2 && isNaN(result.density));
+}
+
+version(mir_stat_test_multivariate_normal)
+@safe pure nothrow unittest
+{
+    import mir.bignum.fp: Fp;
+    import mir.bignum.fixed: UInt;
+    import mir.ndslice.slice: sliced;
+    alias T = Fp!64;
+    T[2] x = [T(1), T(2)], mean = [T(0), T(0)];
+    T[4] a = [T(4), T(2), T(0), T(1)];
+    auto metric = precisionView(a[].sliced(2, 2));
+    auto result = tryMultivariateNormalPDF(x, mean, metric);
+    assert(result.failedPivot == 2 && result.density.isNaN);
+    a[3] = T(5);
+    x[0] = T(false, long.max, UInt!64(1));
+    result = tryMultivariateNormalPDF(x, mean, metric);
+    assert(result.failedPivot == 0 && result.density.isNaN);
 }
 
 /++
@@ -4748,7 +5141,7 @@ Returns:
 MultivariateNormalPDFBatchResult!(AllocatedSlice!(Allocation.gc, Element!(ObservationColumns!X), 1))
 tryMultivariateNormalPDF(X, C, M)(
     scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
-    if (isCovarianceMetric!M && isObservationSelection!X && __traits(compiles,
+    if (isCovarianceMetric!M && isObservationSelection!(X, true) && __traits(compiles,
         tryMultivariateNormalPDFBatch(ObservationColumns!X.init, mean, metric)))
 {
     auto columns = observationColumns(x);

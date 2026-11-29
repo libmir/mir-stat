@@ -26,7 +26,7 @@ Params:
     A = Dense floating-point matrix descriptor.
 +/
 struct CovarianceMetric(CovarianceRepresentation representation, TrianglePolicy selectedTriangle, A)
-    if ((matrix!A || fpFactor!(representation, A)) &&
+    if ((matrix!A || fpArray!(A, 2)) &&
         (selectedTriangle == TrianglePolicy.upper || selectedTriangle == TrianglePolicy.lower) &&
         (representation == CovarianceRepresentation.covariance ||
          representation == CovarianceRepresentation.inverseCovariance ||
@@ -43,14 +43,10 @@ struct CovarianceMetric(CovarianceRepresentation representation, TrianglePolicy 
 /// Whether a matrix descriptor carries a covariance or precision representation.
 package(mir.stat) enum isCovarianceMetric(M) = is(M == CovarianceMetric!Args, Args...);
 
-private enum fpFactor(CovarianceRepresentation form, A) =
-    (form == CovarianceRepresentation.covarianceCholesky ||
-     form == CovarianceRepresentation.inverseCovarianceCholesky) && fpArray!(A, 2);
-
 // Keep the descriptor itself so reference-counted iterators retain their owner.
 package(mir.stat) auto labelCovariance(CovarianceRepresentation form, TrianglePolicy triangle, A)(
     return scope auto ref A input)
-    if (matrix!A || fpFactor!(form, A))
+    if (matrix!A || fpArray!(A, 2))
 {
     static if (isSlice!A)
         alias view = input;
@@ -73,7 +69,7 @@ Returns:
     copies the descriptor and performs no factorization or numerical validation.
 +/
 auto covarianceView(TrianglePolicy triangle = TrianglePolicy.upper, A)(return scope auto ref A input)
-    if (matrix!A)
+    if (matrix!A || fpArray!(A, 2))
 {
     return labelCovariance!(CovarianceRepresentation.covariance, triangle)(input);
 }
@@ -102,7 +98,7 @@ Returns:
     copies the descriptor and performs no factorization or numerical validation.
 +/
 auto precisionView(TrianglePolicy triangle = TrianglePolicy.upper, A)(return scope auto ref A input)
-    if (matrix!A)
+    if (matrix!A || fpArray!(A, 2))
 {
     return labelCovariance!(CovarianceRepresentation.inverseCovariance, triangle)(input);
 }
