@@ -115,8 +115,8 @@ is at most 20 on the same draw. The result includes the probability, the numeric
 status, an estimated absolute integration error when available, and the
 evaluation count. $(LREF MultivariateNormalRectangleOptions) controls the
 tolerances, budget, and seed for built-in inputs. The $(D Fp) overload returns
-$(LREF FpMultivariateNormalRectangleResult) and supports marginal intervals,
-independent bounded coordinates, and pairs of correlated bounded coordinates.
+$(LREF FpMultivariateNormalRectangleResult) and evaluates products of independent
+groups, each containing a marginal interval or a correlated coordinate pair.
 
 $(H4 Probability ellipsoids)
 
@@ -736,9 +736,10 @@ Params:
 Returns:
     An $(LREF FpMultivariateNormalRectangleResult) with the probability in the input element type.
     A zero-width interval gives zero and a fully unbounded rectangle gives one.
-    Independent bounded coordinates use a product of marginal interval probabilities.
-    Two correlated bounded coordinates use guarded bivariate evaluation with an 8192-panel budget.
-    Three or more bounded coordinates with nonzero cross-covariances give unresolved status.
+    Exact zero cross-covariances separate the bounded coordinates into independent groups.
+    Multiply marginal and bivariate group probabilities before narrowing to the result type.
+    Each correlated pair has an 8192-panel budget. A connected group of three or more
+    bounded coordinates gives unresolved status.
     An inconclusive covariance pivot or exhausted budget also gives unresolved status.
     For a nonempty rectangle a computed zero is reported as unresolved with probability zero.
     Guarded evaluation does not establish universal correct rounding.
@@ -829,26 +830,42 @@ FpMultivariateNormalRectangleResult!(Element!L) multivariateNormalRectangleProba
         return Result(p.coefficient ? Status.evaluated : Status.unresolved, p);
     }
 
-    auto marginal = F.Marginal.make();
+    // A covariance graph consists of isolated vertices and disjoint pairs
+    // exactly when each vertex has at most one neighbour.
+    size_t[rectangleMaxDimension] partner;
+    partner[] = n;
     foreach (j; 1 .. count) foreach (i; 0 .. j)
     {
         const x = active[i], y = active[j];
-        const cross = entry(x, y);
-        if (!cross.coefficient) continue;
-        if (count > 2) return Result(Status.unresolved, F.nan());
-        const ac = F.S.from(matrix[x, x]).multiply(F.S.from(matrix[y, y]));
-        const root = scaledSqrt(ac, false);
-        const r = F.pos(F.S.from(cross).divide(root));
-        const residual = scaledSqrt(determinant(x, y).value, false).divide(root);
-        auto ay = axis(y);
-        if (cross.sign) ay = ay.reflected;
-        return evaluated(F.nonsingularProbability(marginal, axis(x), ay, r, residual, 8192));
+        if (!entry(x, y).coefficient) continue;
+        if (partner[x] != n || partner[y] != n) return Result(Status.unresolved, F.nan());
+        partner[x] = y;
+        partner[y] = x;
     }
+
+    auto marginal = F.Marginal.make();
     auto product = F.pos(F.number(1));
-    foreach (i; active[0 .. count])
+    foreach (x; active[0 .. count])
     {
-        const a = axis(i);
-        const mass = marginal.mass(F.end(a.lo), F.end(a.hi), a.width);
+        const y = partner[x];
+        if (y < x) continue; // Already evaluated with its partner.
+        auto ax = axis(x);
+        F.V mass;
+        if (y == n)
+            mass = marginal.mass(F.end(ax.lo), F.end(ax.hi), ax.width);
+        else
+        {
+            const cross = entry(x, y);
+            const ac = F.S.from(matrix[x, x]).multiply(F.S.from(matrix[y, y]));
+            const root = scaledSqrt(ac, false);
+            const r = F.pos(F.S.from(cross).divide(root));
+            const residual = scaledSqrt(determinant(x, y).value, false).divide(root);
+            auto ay = axis(y);
+            if (cross.sign) ay = ay.reflected;
+            bool resolved;
+            mass = F.nonsingularMass(marginal, ax, ay, r, residual, 8192, resolved);
+            if (!resolved) return Result(Status.unresolved, F.nan());
+        }
         if (mass.negative) return Result(Status.unresolved, F.nan());
         product = F.times(product, mass);
     }
@@ -994,6 +1011,49 @@ version(mir_stat_test_multivariate_normal)
     auto zero = covarianceView(empty.sliced(0, 0));
     q = multivariateNormalRectangleProbability(empty, empty, empty, zero);
     assert(q.status == S.exact && q.probability == T(1));
+}
+
+version(mir_stat_test_multivariate_normal)
+@safe pure unittest
+{
+    import mir.bignum.fixed: UInt;
+    import mir.bignum.fp: Fp;
+    import mir.ndslice.slice: sliced;
+    alias T = Fp!64;
+    alias U = UInt!64;
+    alias S = FpMultivariateNormalRectangleStatus;
+    T[4] lo, hi, mean;
+    lo[] = T(true, long.max, U(0));
+    hi[] = mean[] = T(0);
+    T[16] entries;
+    entries[] = T(0);
+    auto matrix = entries[].sliced(4, 4);
+    foreach (i; 0 .. 4) matrix[i, i] = T(2);
+    matrix[0, 2] = matrix[1, 3] = T(1);
+    auto metric = covarianceView(matrix);
+
+    // Each interleaved pair has correlation 1/2 and orthant mass 1/3.
+    // Squaring the rounded Fp!64 third would give the next higher value.
+    auto q = multivariateNormalRectangleProbability(lo, hi, mean, metric);
+    assert(q.status == S.evaluated && q.probability == T(false, -67, U(0xe38e38e38e38e38eUL)));
+    hi[3] = T(false, long.max, U(0));
+    q = multivariateNormalRectangleProbability(lo, hi, mean, metric);
+    assert(q.status == S.evaluated && q.probability == T(false, -66, U(0xaaaaaaaaaaaaaaabUL)));
+
+    // The independent N(0,2) interval contributes its width times
+    // 1/(2*sqrt(pi)) at the exponent floor. The pair contributes 1/3.
+    lo[1] = T(0);
+    hi[1] = T(false, long.min, U(6));
+    q = multivariateNormalRectangleProbability(lo, hi, mean, metric);
+    assert(q.status == S.evaluated && q.probability == T(false, long.min, U(1)));
+    hi[1].coefficient = U(5);
+    q = multivariateNormalRectangleProbability(lo, hi, mean, metric);
+    assert(q.status == S.unresolved && q.probability == T(0));
+
+    // Even the smallest represented covariance connects the first three axes.
+    matrix[1, 2] = T(false, long.min, U(1));
+    q = multivariateNormalRectangleProbability(lo, hi, mean, metric);
+    assert(q.status == S.unresolved && q.probability.isNaN);
 }
 
 version(mir_stat_test_slow_numerics)
