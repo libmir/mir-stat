@@ -12,6 +12,13 @@ For caller-owned buffers, use $(LREF multivariateNormalPDFBatchWithWorkspace) wi
 a prepared factor or $(LREF tryMultivariateNormalPDFBatchWithWorkspace) with an
 unfactored matrix and factor scratch. A failed pivot leaves the result buffer untouched.
 
+For $(D Fp) vectors, the single-observation PDF and LPDF accept a supplied
+covariance or precision Cholesky factor. Use a labeled factor or its named
+factor-specific function. The triangular calculation and normalization retain
+separate exponents and extra coefficient bits through the final result. Severe
+cancellation can exhaust the working precision and yield NaN. Universal correct
+rounding is unproven.
+
 For repeated evaluations with the same parameters, $(LREF multivariateNormal)
 captures the mean and factor and computes the normalization once. Use the
 distribution's $(D lpdf) and $(D pdf) methods for individual observations or
@@ -163,7 +170,13 @@ public import mir.stat.covariance_views: CovarianceMetric, CovarianceRepresentat
     covarianceView, precisionView, covarianceCholeskyView, precisionCholeskyView;
 private import mir.stat.covariance_views: isCovarianceMetric, labelCovariance;
 private import mir.stat.internal.linearAlgebra.types: isObservationSelection, ObservationColumns, observationColumns,
-    asView, compatible, matrix, vector, Element;
+    asView, compatible, fpArray, matrix, vector, Element;
+private import mir.stat.internal.fp_multivariate_normal: factorDensity;
+
+private enum fpFactorInputs(X, C, M) = isCovarianceMetric!M && prepared!(M.form) &&
+    fpArray!(X, 1) && fpArray!(C, 1) && is(Element!X == Element!C) &&
+    is(Element!X == Element!(typeof(M.init.storage)));
+
 private import mir.stat.distance: mahalanobisWithWorkspace;
 private import mir.stat.internal.linearAlgebra.cholesky: tryCholeskyDecomposeInto, logDeterminantFromCholesky;
 private import mir.stat.internal.linearAlgebra.allocation: Allocation, AllocatedSlice, allocate;
@@ -1446,6 +1459,89 @@ version(mir_stat_test_multivariate_normal)
 }
 
 /++
+Evaluate the log density for one extended-precision observation using a supplied Cholesky factor.
+
+Params:
+    X = Observation vector type with native-word $(D Fp) coefficient width through 512 bits.
+    C = Mean vector type with the same element type as X.
+    M = Labeled upper or lower covariance or precision Cholesky factor type.
+    x = Vector of k coordinates.
+    mean = Vector of k means.
+    metric = Dense k-by-k factor. Only the selected triangle is read.
+
+Returns:
+    The log density in the observation element type, or zero in dimension zero.
+    Nonfinite inputs in the selected data, nonpositive diagonals, and unresolved
+    cancellation give NaN. Evaluation uses O(k) GC scratch and guarded arithmetic.
++/
+Element!X multivariateNormalLPDF(X, C, M)(
+    scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
+    if (fpFactorInputs!(X, C, M))
+{
+    return factorDensity!true(x.asView, mean.asView, metric);
+}
+
+///
+version(mir_stat_test_multivariate_normal)
+@safe pure nothrow unittest
+{
+    import mir.bignum.fp: Fp;
+    import mir.ndslice.slice: sliced;
+    import mir.stat.distribution.normal: normalLPDF;
+    alias T = Fp!64;
+    T[1] x = [T(3)], mean = [T(1)], sd = [T(2)];
+    assert(multivariateNormalLPDF(x, mean, covarianceCholeskyView(sd[].sliced(1, 1))) ==
+        normalLPDF(x[0], mean[0], sd[0]));
+}
+
+version(mir_stat_test_multivariate_normal)
+@safe pure nothrow unittest
+{
+    import mir.bignum.fixed: UInt;
+    import mir.bignum.fp: Fp;
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.dynamic: transposed;
+    alias T = Fp!64;
+    alias U = UInt!64;
+    const invalid = T(false, long.max, U(1));
+    T[3] x = [T(3), T(1), T(7)], mean = [T(1), T(-2), T(3)];
+    T[9] entries = [T(2), invalid, invalid, T(1), T(1), invalid, T(-1), T(2), T(1)];
+    auto l = entries[].sliced(3, 3);
+    // L^-1 (x-mean) = (1,2,1); L.transpose (x-mean) = (3,11,4).
+    // det(L) = 2. Round the two closed forms at 180 decimal digits.
+    const cov = T(true, -61, U(0xce66185828760d29UL));
+    const prec = T(true, -57, U(0x96209925a34022ecUL));
+    assert(multivariateNormalLPDFFromCovarianceCholesky!(TrianglePolicy.lower)(x, mean, l) == cov);
+    assert(multivariateNormalLPDFFromPrecisionCholesky!(TrianglePolicy.lower)(x, mean, l) == prec);
+    assert(multivariateNormalLPDFFromCovarianceCholesky(x, mean, l.transposed) == cov);
+    assert(multivariateNormalLPDFFromPrecisionCholesky(x, mean, precisionCholeskyView(l.transposed)) == prec);
+    auto empty = entries[0 .. 0];
+    assert(multivariateNormalLPDFFromCovarianceCholesky(empty, empty, empty.sliced(0, 0)) == T(0));
+
+    // The first row of U*(1,1,1) gives 2^^200 + 1 - 2^^200 = 1.
+    // The log density is 200*log(2) - 3/2*(log(2*pi) + 1).
+    const a = T(false, 200, U(1)), minusA = T(true, 200, U(1));
+    T[9] upper = [a, T(1), minusA, T(0), T(1), T(0), T(0), T(0), T(1)];
+    T[3] ones = [T(1), T(1), T(1)], zeros = [T(0), T(0), T(0)];
+    assert(multivariateNormalLPDFFromPrecisionCholesky(ones, zeros, upper[].sliced(3, 3)) ==
+        T(false, -56, U(0x865f640ed278361fUL)));
+
+    // A forward solve can amplify the working error in 1/3 by 2^^500.
+    // The exact second residual vanishes; its computed value is unresolved.
+    T[4] ill = [T(3), invalid, T(false, 500, U(3)), T(1)];
+    T[2] point = [T(1), T(false, 500, U(1))], zero = [T(0), T(0)];
+    assert(multivariateNormalLPDFFromCovarianceCholesky!(TrianglePolicy.lower)(
+        point, zero, ill[].sliced(2, 2)).isNaN);
+    entries[3] = invalid;
+    assert(multivariateNormalLPDFFromCovarianceCholesky!(TrianglePolicy.lower)(x, mean, l).isNaN);
+    assert(multivariateNormalLPDFFromPrecisionCholesky!(TrianglePolicy.lower)(x, mean, l).isNaN);
+    entries[0] = T(0);
+    assert(multivariateNormalLPDFFromCovarianceCholesky!(TrianglePolicy.lower)(x, mean, l).isNaN);
+    x[0] = invalid;
+    assert(multivariateNormalLPDFFromPrecisionCholesky!(TrianglePolicy.lower)(x, mean, l).isNaN);
+}
+
+/++
 Evaluate selected observation vectors with GC-managed result and scratch storage.
 The selection forwards to $(LREF multivariateNormalLPDFBatch) in one batch.
 
@@ -1621,7 +1717,7 @@ Returns:
 +/
 auto multivariateNormalLPDFFromCovarianceCholesky(TrianglePolicy triangle = TrianglePolicy.upper, X, C, M)(
     scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
-    if (matrix!M && __traits(compiles, multivariateNormalLPDF(x, mean, covarianceCholeskyView!triangle(metric))))
+    if ((matrix!M || fpArray!(M, 2)) && __traits(compiles, multivariateNormalLPDF(x, mean, covarianceCholeskyView!triangle(metric))))
 {
     return multivariateNormalLPDF(x, mean, covarianceCholeskyView!triangle(metric));
 }
@@ -1667,7 +1763,7 @@ Returns:
 +/
 auto multivariateNormalLPDFFromPrecisionCholesky(TrianglePolicy triangle = TrianglePolicy.upper, X, C, M)(
     scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
-    if (matrix!M && __traits(compiles, multivariateNormalLPDF(x, mean, precisionCholeskyView!triangle(metric))))
+    if ((matrix!M || fpArray!(M, 2)) && __traits(compiles, multivariateNormalLPDF(x, mean, precisionCholeskyView!triangle(metric))))
 {
     return multivariateNormalLPDF(x, mean, precisionCholeskyView!triangle(metric));
 }
@@ -3275,6 +3371,219 @@ version(mir_stat_test_multivariate_normal)
 }
 
 /++
+Evaluate the density for one extended-precision observation using a supplied Cholesky factor.
+
+Params:
+    X = Observation vector type with native-word $(D Fp) coefficient width through 512 bits.
+    C = Mean vector type with the same element type as X.
+    M = Labeled upper or lower covariance or precision Cholesky factor type.
+    x = Vector of k coordinates.
+    mean = Vector of k means.
+    metric = Dense k-by-k factor. Only the selected triangle is read.
+
+Returns:
+    The density in the observation element type, or one in dimension zero.
+    Underflow can give zero and overflow can give positive infinity. Nonfinite
+    inputs in the selected data, nonpositive diagonals, and unresolved cancellation
+    give NaN. Evaluation uses O(k) GC scratch and guarded arithmetic.
++/
+Element!X multivariateNormalPDF(X, C, M)(
+    scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
+    if (fpFactorInputs!(X, C, M))
+{
+    return factorDensity!false(x.asView, mean.asView, metric);
+}
+
+///
+version(mir_stat_test_multivariate_normal)
+@safe pure nothrow unittest
+{
+    import mir.bignum.fp: Fp;
+    import mir.ndslice.slice: sliced;
+    import mir.stat.distribution.normal: normalPDF;
+    alias T = Fp!64;
+    T[1] x = [T(3)], mean = [T(1)], inverseSD = [T(0.5)];
+    assert(multivariateNormalPDF(x, mean, precisionCholeskyView(inverseSD[].sliced(1, 1))) ==
+        normalPDF(x[0], mean[0], T(2)));
+}
+
+version(mir_stat_test_multivariate_normal)
+@safe pure nothrow unittest
+{
+    import mir.bignum.fixed: UInt;
+    import mir.bignum.fp: Fp;
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.dynamic: transposed;
+    alias T = Fp!64;
+    alias U = UInt!64;
+    T[3] x = [T(3), T(1), T(7)], mean = [T(1), T(-2), T(3)];
+    T[9] entries = [T(2), T(0), T(0), T(1), T(1), T(0), T(-1), T(2), T(1)];
+    auto l = entries[].sliced(3, 3);
+    // The two PDFs are exp(-3)/(2*(2*pi)^^1.5) and 2*exp(-73)/(2*pi)^^1.5.
+    assert(multivariateNormalPDFFromCovarianceCholesky(x, mean, covarianceCholeskyView(l.transposed)) ==
+        T(false, -73, U(0xcf2b7f60c99a95d6UL)));
+    assert(multivariateNormalPDFFromPrecisionCholesky!(TrianglePolicy.lower)(x, mean, l) ==
+        T(false, -172, U(0xd0ce47700ed0ee8aUL)));
+
+    // The first component of U*(1,1,1) is 2^^80 + 1 - 2^^80.
+    const large = T(false, 80, U(1));
+    entries = [large, T(1), T(true, 80, U(1)), T(0), T(1), T(0), T(0), T(0), T(1)];
+    x[] = T(1);
+    mean[] = T(0);
+    assert(multivariateNormalPDFFromPrecisionCholesky(x, mean, l) ==
+        T(false, 10, U(0xe81e2706ff9384b2UL)));
+
+    // The exact first component is A+B-A-B = 0. Losing B in A+B leaves
+    // an apparent quadratic rate above the density underflow threshold.
+    T a = T(false, 600, U(1)), b = T(false, 40, U(1));
+    T ma = a, mb = b;
+    ma.sign = mb.sign = true;
+    T[16] cancel = [a, b, ma, mb, T(0), T(1), T(0), T(0),
+        T(0), T(0), T(1), T(0), T(0), T(0), T(0), T(1)];
+    T[4] ones, zeros;
+    ones[] = T(1);
+    zeros[] = T(0);
+    assert(multivariateNormalPDFFromPrecisionCholesky(ones, zeros, cancel[].sliced(4, 4)).isNaN);
+
+    // The 2^^220 solve has an exactly vanishing second residual. Its
+    // uncertainty contributes quadratically to the rate; f = exp(-1/18)/(6*pi).
+    T[2] zero = [T(0), T(0)], point = [T(1), T(false, 220, U(1))];
+    T[4] ill = [T(3), T(0), T(false, 220, U(3)), T(1)];
+    assert(multivariateNormalPDFFromCovarianceCholesky!(TrianglePolicy.lower)(
+        point, zero, ill[].sliced(2, 2)) == T(false, -68, U(0xcd8e7b1aeb5df972UL)));
+
+    // At A=2^^200, the first component A+1-A is resolved. With middle
+    // entry 2^^32 the rate is 2^^63+1 and the PDF rounds to zero. At
+    // A=2^^420 the row error still separates log f from that boundary.
+    entries[0] = T(false, 200, U(1));
+    entries[2] = T(true, 200, U(1));
+    assert(multivariateNormalPDFFromPrecisionCholesky(x, mean, l) ==
+        T(false, 130, U(0xe81e2706ff9384b2UL)));
+    entries[1] = T(false, 32, U(1));
+    foreach (e; [200, 420])
+    {
+        entries[0] = T(false, e, U(1));
+        entries[2] = T(true, e, U(1));
+        assert(multivariateNormalPDFFromPrecisionCholesky(x, mean, l) == T(0));
+    }
+
+    // A fourth diagonal factor raises the log density above the overflow
+    // midpoint by hundreds of natural-log units. Its coordinate is zero.
+    cancel[0] = T(false, 420, U(1));
+    cancel[1] = T(1);
+    cancel[2] = T(true, 420, U(1));
+    cancel[3] = T(0);
+    cancel[15] = T(false, long.max - 1, U(1));
+    ones[3] = T(0);
+    const overflow = multivariateNormalPDFFromPrecisionCholesky(ones, zeros, cancel[].sliced(4, 4));
+    assert(overflow.isInfinity && !overflow.sign);
+    // Moving the peak close to overflow while increasing cancellation
+    // leaves the rounding boundary inside the estimated interval.
+    cancel[0] = T(false, 445, U(1));
+    cancel[2] = T(true, 445, U(1));
+    cancel[15] = T(false, long.max - 373, U(1));
+    assert(multivariateNormalPDFFromPrecisionCholesky(ones, zeros, cancel[].sliced(4, 4)).isNaN);
+
+    // Three exponent-floor scales give an unrepresentably high peak.
+    const tiny = T(false, long.min, U(1));
+    entries[] = T(0);
+    entries[0] = entries[4] = entries[8] = tiny;
+    assert(multivariateNormalPDFFromCovarianceCholesky(mean, mean, l).isInfinity);
+    assert(multivariateNormalPDFFromCovarianceCholesky(x, mean, l) == T(0));
+    auto empty = entries[0 .. 0];
+    assert(multivariateNormalPDFFromPrecisionCholesky(empty, empty, empty.sliced(0, 0)) == T(1));
+}
+
+version(mir_stat_test_multivariate_normal)
+@safe pure nothrow unittest
+{
+    import mir.bignum.fixed: UInt;
+    import mir.bignum.fp: Fp;
+    import mir.ndslice.slice: sliced;
+    import mir.stat.distribution.bivariate_normal: bivariateNormalPDF, bivariateNormalLPDF;
+    import std.math: fabs;
+    alias T = Fp!64;
+    alias U = UInt!64;
+    // L = [[1,0],[3,4]]. The shear maps (1,5) to (1,2) with unit
+    // Jacobian, leaving independent marginal standard deviations 1 and 4.
+    T[4] entries = [T(1), T(0), T(3), T(4)];
+    T[2] x = [T(1), T(5)], mean = [T(0), T(0)], point = [T(1), T(2)], scales = [T(1), T(4)];
+    auto factor = covarianceCholeskyView!(TrianglePolicy.lower)(entries[].sliced(2, 2));
+    const pdf = multivariateNormalPDF(x, mean, factor);
+    assert(pdf == bivariateNormalPDF(point, mean, scales, T(0)));
+    assert(multivariateNormalLPDF(x, mean, factor) == bivariateNormalLPDF(point, mean, scales, T(0)));
+    double[4] l = [1, 0, 3, 4];
+    double[2] xd = [1, 5], md = [0, 0];
+    assert(fabs(multivariateNormalPDFFromCovarianceCholesky!(TrianglePolicy.lower)(
+        xd, md, l[].sliced(2, 2)) - cast(double)pdf) < 8 * double.epsilon * cast(double)pdf);
+
+    // At the mean with scale 2^^(long.max-1), the density is
+    // 4/sqrt(2*pi) exponent-floor units and rounds to two.
+    entries[0] = T(false, long.max - 1, U(1));
+    auto marginal = covarianceCholeskyView(entries[0 .. 1].sliced(1, 1));
+    assert(multivariateNormalPDF(mean[0 .. 1], mean[0 .. 1], marginal) == T(false, long.min, U(2)));
+
+    // At the mean the PDF is d0*d1/(2*pi). Adjacent dyadic d1 values
+    // around pi bracket half the smallest subnormal when d0 is one unit.
+    entries[] = T(0);
+    entries[0] = T(false, long.min, U(1));
+    auto diagonal = precisionCholeskyView(entries[].sliced(2, 2));
+    entries[3] = T(false, -62, U(0xc90fdaa22168c234UL));
+    assert(multivariateNormalPDF(mean, mean, diagonal) == T(0));
+    entries[3] = T(false, -62, U(0xc90fdaa22168c235UL));
+    assert(multivariateNormalPDF(mean, mean, diagonal) == entries[0]);
+
+    // With d0 equal to the largest finite value, these adjacent d1 values
+    // put the density 0.295 and 1.568 ulps above d0, respectively.
+    entries[0] = T(false, long.max - 1, U.max);
+    entries[3] = T(false, -61, U(0xc90fdaa22168c235UL));
+    assert(multivariateNormalPDF(mean, mean, diagonal) == entries[0]);
+    entries[3] = T(false, -61, U(0xc90fdaa22168c236UL));
+    assert(multivariateNormalPDF(mean, mean, diagonal).isInfinity);
+}
+
+version(mir_stat_test_fp_multivariate_normal)
+static if (size_t.sizeof == 4)
+@safe pure nothrow unittest
+{
+    import mir.ndslice.slice: sliced;
+    import mir.bignum.fixed: UInt;
+    import mir.bignum.fp: Fp;
+    alias T = Fp!32;
+    T[2] x = [T(1), T(5)], mean = [T(0), T(0)];
+    T[4] entries = [T(1), T(0), T(3), T(4)];
+    auto factor = covarianceCholeskyView!(TrianglePolicy.lower)(entries[].sliced(2, 2));
+    assert(multivariateNormalLPDF(x, mean, factor) == T(true, -30, UInt!32(0xf658d31d)));
+    assert(multivariateNormalPDF(x, mean, factor) == T(false, -37, UInt!32(0xae77d56f)));
+    x[1] = T(0);
+    auto precision = precisionCholeskyView!(TrianglePolicy.lower)(entries[].sliced(2, 2));
+    assert(multivariateNormalLPDF(x, mean, precision) == T(true, -32, UInt!32(0xf39aec97)));
+    assert(multivariateNormalPDF(x, mean, precision) == T(false, -33, UInt!32(0xc5b2c10c)));
+}
+
+version(mir_stat_test_slow_numerics)
+@safe pure nothrow unittest
+{
+    import mir.bignum.fixed: UInt;
+    import mir.bignum.fp: Fp;
+    import mir.ndslice.slice: sliced;
+    alias T = Fp!512;
+    alias U = UInt!512;
+    auto base = U(1) << 511;
+    T[2] mean = [T(base), T(0)], x = [T(base + U(1)), T(5)];
+    T[4] l = [T(1), T(0), T(3), T(4)];
+    auto factor = covarianceCholeskyView!(TrianglePolicy.lower)(l[].sliced(2, 2));
+    // Centering adjacent observations gives (1,5). The log density is
+    // -5/8-log(8*pi); both coefficients agree at 250 and 350 decimal digits.
+    enum logC = U.fromHexString("f658d31d7be28f702f5021cca4060b698851e959c2ef20bdb469dd3764aa87c4" ~
+        "847409d026fd19abf4c00945d3a7c2664ec5acc66e427dcffb5f1405444ab30c");
+    enum pdfC = U.fromHexString("ae77d56f20ce0c0ec9f271578f7c9d3bf6345a29ea39d1aadaf567354198b1d9" ~
+        "3dee7321fac29ed3e40dba2a379de7e59ca2c5115b07008172931ecf14532de9");
+    assert(multivariateNormalLPDF(x, mean, factor) == T(true, -510, logC));
+    assert(multivariateNormalPDF(x, mean, factor) == T(false, -517, pdfC));
+}
+
+/++
 Evaluate selected observation vectors with GC-managed result and scratch storage.
 The selection forwards to $(LREF multivariateNormalPDFBatch) in one batch.
 
@@ -3450,7 +3759,7 @@ Returns:
 +/
 auto multivariateNormalPDFFromCovarianceCholesky(TrianglePolicy triangle = TrianglePolicy.upper, X, C, M)(
     scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
-    if (matrix!M && __traits(compiles, multivariateNormalPDF(x, mean, covarianceCholeskyView!triangle(metric))))
+    if ((matrix!M || fpArray!(M, 2)) && __traits(compiles, multivariateNormalPDF(x, mean, covarianceCholeskyView!triangle(metric))))
 {
     return multivariateNormalPDF(x, mean, covarianceCholeskyView!triangle(metric));
 }
@@ -3496,7 +3805,7 @@ Returns:
 +/
 auto multivariateNormalPDFFromPrecisionCholesky(TrianglePolicy triangle = TrianglePolicy.upper, X, C, M)(
     scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
-    if (matrix!M && __traits(compiles, multivariateNormalPDF(x, mean, precisionCholeskyView!triangle(metric))))
+    if ((matrix!M || fpArray!(M, 2)) && __traits(compiles, multivariateNormalPDF(x, mean, precisionCholeskyView!triangle(metric))))
 {
     return multivariateNormalPDF(x, mean, precisionCholeskyView!triangle(metric));
 }

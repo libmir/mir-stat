@@ -66,6 +66,13 @@ package(mir.stat) template Element(A)
 }
 /// Whether an input can be borrowed as a real floating-point vector.
 package(mir.stat) enum vector(A) = is(typeof(A.init.asView)) && View!A.N == 1 && isFloatingPoint!(Element!A);
+// Keep Fp factors separate from kernels restricted to hardware arithmetic.
+package(mir.stat) template fpArray(A, size_t rank)
+{
+    import mir.bignum.fp: Fp;
+    enum fpArray = !isStructuralView!A && is(typeof(A.init.asView)) && View!A.N == rank &&
+        is(Element!A == Fp!bits, uint bits) && bits <= 512;
+}
 /// Whether an input can be borrowed as a real floating-point matrix.
 package(mir.stat) enum matrix(A) = !isStructuralView!A && is(typeof(A.init.asView)) && View!A.N == 2 && isFloatingPoint!(Element!A);
 /// Whether observation, center, and metric have supported ranks and matching element types.

@@ -278,7 +278,7 @@ jobs:
         & $exe
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         $shapeExe = Join-Path $env:RUNNER_TEMP 'gamma-integer-shape-x86.exe'
-        & $env:DC -m32 -i -main -unittest --d-version=mir_stat_test_gamma_integer_shape --d-version=mir_stat_test_chi2_degrees @imports "-of=$shapeExe" source/mir/stat/distribution/gamma.d source/mir/stat/distribution/chi2.d
+        & $env:DC -m32 -i -main -unittest --d-version=mir_stat_test_gamma_integer_shape --d-version=mir_stat_test_chi2_degrees --d-version=mir_stat_test_fp_multivariate_normal @imports "-of=$shapeExe" source/mir/stat/distribution/gamma.d source/mir/stat/distribution/chi2.d source/mir/stat/distribution/multivariate_normal.d
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         & $shapeExe
         exit $LASTEXITCODE
