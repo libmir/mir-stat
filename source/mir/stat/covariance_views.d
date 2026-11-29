@@ -7,7 +7,7 @@ Copyright: 2026 Mir Stat Authors.
 module mir.stat.covariance_views;
 
 public import mir.stat.internal.linearAlgebra.types: CovarianceRepresentation, TrianglePolicy;
-private import mir.stat.internal.linearAlgebra.types: matrix;
+private import mir.stat.internal.linearAlgebra.types: fpArray, matrix;
 private import mir.ndslice.slice: isSlice, toSlice;
 
 version(mir_stat_test) version = mir_stat_test_multivariate_normal;
@@ -26,7 +26,7 @@ Params:
     A = Dense floating-point matrix descriptor.
 +/
 struct CovarianceMetric(CovarianceRepresentation representation, TrianglePolicy selectedTriangle, A)
-    if (matrix!A &&
+    if ((matrix!A || fpFactor!(representation, A)) &&
         (selectedTriangle == TrianglePolicy.upper || selectedTriangle == TrianglePolicy.lower) &&
         (representation == CovarianceRepresentation.covariance ||
          representation == CovarianceRepresentation.inverseCovariance ||
@@ -43,9 +43,14 @@ struct CovarianceMetric(CovarianceRepresentation representation, TrianglePolicy 
 /// Whether a matrix descriptor carries a covariance or precision representation.
 package(mir.stat) enum isCovarianceMetric(M) = is(M == CovarianceMetric!Args, Args...);
 
+private enum fpFactor(CovarianceRepresentation form, A) =
+    (form == CovarianceRepresentation.covarianceCholesky ||
+     form == CovarianceRepresentation.inverseCovarianceCholesky) && fpArray!(A, 2);
+
 // Keep the descriptor itself so reference-counted iterators retain their owner.
 package(mir.stat) auto labelCovariance(CovarianceRepresentation form, TrianglePolicy triangle, A)(
-    return scope auto ref A input) if (matrix!A)
+    return scope auto ref A input)
+    if (matrix!A || fpFactor!(form, A))
 {
     static if (isSlice!A)
         alias view = input;
@@ -119,14 +124,14 @@ An upper factor represents covariance as U.transpose * U. A lower factor represe
 
 Params:
     triangle = Logical triangle to read, upper by default.
-    input = Square floating-point matrix view containing the supplied entries.
+    input = Square matrix of built-in floating-point or $(D Fp) entries through 512 bits.
 
 Returns:
     A $(LREF CovarianceMetric) referencing the same entries. Construction
     copies the descriptor and performs no factorization or numerical validation.
 +/
 auto covarianceCholeskyView(TrianglePolicy triangle = TrianglePolicy.upper, A)(return scope auto ref A input)
-    if (matrix!A)
+    if (matrix!A || fpArray!(A, 2))
 {
     return labelCovariance!(CovarianceRepresentation.covarianceCholesky, triangle)(input);
 }
@@ -148,14 +153,14 @@ An upper factor represents precision as U.transpose * U. A lower factor represen
 
 Params:
     triangle = Logical triangle to read, upper by default.
-    input = Square floating-point matrix view containing the supplied entries.
+    input = Square matrix of built-in floating-point or $(D Fp) entries through 512 bits.
 
 Returns:
     A $(LREF CovarianceMetric) referencing the same entries. Construction
     copies the descriptor and performs no factorization or numerical validation.
 +/
 auto precisionCholeskyView(TrianglePolicy triangle = TrianglePolicy.upper, A)(return scope auto ref A input)
-    if (matrix!A)
+    if (matrix!A || fpArray!(A, 2))
 {
     return labelCovariance!(CovarianceRepresentation.inverseCovarianceCholesky, triangle)(input);
 }
