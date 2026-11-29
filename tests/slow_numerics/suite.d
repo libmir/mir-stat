@@ -9,6 +9,7 @@ module mir.stat.tests.slow_numerics;
 import mir.stat.distribution.beta;
 import mir.stat.distribution.beta_proportion;
 import mir.stat.distribution.binomial;
+import mir.stat.distribution.bivariate_normal;
 import mir.stat.distribution.chi2;
 import mir.stat.distribution.exponential;
 import mir.stat.distribution.f;

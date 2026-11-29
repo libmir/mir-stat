@@ -14,8 +14,12 @@ bounds for each standardized coordinate. $(LREF bivariateNormalRectangleProbabil
 accepts bounds in the original measurement units. At perfect correlation the
 distribution is supported on a line and interval probabilities reduce to univariate calculations.
 
-The $(D Fp) densities support coefficient widths through 512 bits in native-word
-increments. Unresolved cancellation in the log density gives NaN.
+The $(D Fp) overloads support coefficient widths through 512 bits in native-word
+increments. They retain the exponents of standardized coordinates and interval
+widths separately. For general correlation the probability calculation integrates
+conditional interval mass, with a limit of 8192 panels and 128 pending subdivisions.
+An unresolved integral or cancellation beyond the working precision of a log
+density gives NaN. These guarded evaluations have no universal correct-rounding guarantee.
 
 License: $(HTTP www.apache.org/licenses/LICENSE-2.0, Apache-2.0)
 Copyright: 2026 Mir Stat Authors.
@@ -316,6 +320,39 @@ version(mir_stat_test)
 }
 
 /++
+Evaluate the lower-orthant probability for standardized coordinates with guarded $(D Fp) arithmetic.
+
+Params:
+    T = Supported $(D Fp) argument and result type through 512 bits.
+    x = First standardized coordinate.
+    y = Second standardized coordinate.
+    rho = Correlation in the closed interval [-1, 1].
+
+Returns:
+    The lower-orthant probability in the argument type. A negative infinite threshold gives zero.
+    At perfect correlation the probability reduces to a univariate interval.
+    Unresolved integration returns NaN.
+    NaN coordinates propagate.
++/
+T bivariateStandardNormalCDF(T)(const T x, const T y, const T rho)
+    if (is(T == Fp!bits, size_t bits))
+    in (BivariateNormal!T.validCorrelation(rho, true))
+{
+    alias F = BivariateNormal!T;
+    alias C = F.Coordinate;
+    return F.cdf(C(x, T(0), T(1)), C(y, T(0), T(1)), rho);
+}
+
+///
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fp: Fp;
+    alias T = Fp!64;
+    assert(bivariateStandardNormalCDF(T(0), T(0), T(0)) == T(0.25));
+}
+
+/++
 Evaluate the natural log of the joint density for a bivariate normal distribution.
 The vectors may independently be D arrays or one-dimensional Mir slices,
 including strided views. Coordinate order is the same in all three vectors.
@@ -566,6 +603,47 @@ version(mir_stat_test)
 }
 
 /++
+Evaluate the lower-orthant probability in the original coordinates with guarded $(D Fp) arithmetic.
+
+Params:
+    P = Observation vector type.
+    point = Two observed coordinates.
+    M = Mean vector type.
+    S = Standard-deviation vector type.
+    mean = Two finite marginal means.
+    stdDev = Two positive finite marginal standard deviations.
+    R = Common $(D Fp) element type through 512 bits.
+    rho = Correlation in the closed interval [-1, 1].
+
+Returns:
+    The lower-orthant probability in the common element type. A negative infinite threshold gives zero.
+    At perfect correlation the probability reduces to a univariate interval.
+    Unresolved integration returns NaN.
+    NaN coordinates propagate.
++/
+Element!P bivariateNormalCDF(P, M, S, R)(scope auto ref P point, scope auto ref M mean,
+    scope auto ref S stdDev, const R rho)
+    if (fpNormalVectors!(P, M, S) && is(R == Element!P))
+    in (BivariateNormal!(Element!P).validCorrelation(rho, true))
+    in (point.length == 2 && mean.length == 2 && stdDev.length == 2)
+{
+    alias T = Element!P;
+    alias F = BivariateNormal!T;
+    const axes = fpCoordinates(point, mean, stdDev);
+    return F.cdf(axes[0], axes[1], rho);
+}
+
+///
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fp: Fp;
+    alias T = Fp!64;
+    T[2] point = [T(2), T(3)], scale = [T(1), T(1)];
+    assert(bivariateNormalCDF(point, point, scale, T(0)) == T(0.25));
+}
+
+/++
 Evaluate the probability that each standardized coordinate lies between its
 lower and upper bounds. Both vectors may be D arrays or one-dimensional Mir
 slices, including strided views. The calculation is deterministic.
@@ -701,6 +779,44 @@ version(mir_stat_test)
 }
 
 /++
+Evaluate the rectangle probability for standardized coordinates with guarded $(D Fp) arithmetic.
+
+Params:
+    L = Lower-bound vector type.
+    U = Upper-bound vector type.
+    lower = Two lower bounds.
+    upper = Two corresponding upper bounds, each at or above its lower bound.
+    R = Common $(D Fp) element type through 512 bits.
+    rho = Correlation in the closed interval [-1, 1].
+
+Returns:
+    The rectangle probability in the common element type. An empty rectangle gives zero.
+    At perfect correlation the probability reduces to a univariate interval.
+    Unresolved integration returns NaN.
+    NaN coordinates propagate.
++/
+Element!L bivariateStandardNormalRectangleProbability(L, U, R)(
+    scope auto ref L lower, scope auto ref U upper, const R rho)
+    if (fpVector!L && fpVector!U && is(Element!L == Element!U) && is(R == Element!L))
+    in (BivariateNormal!(Element!L).validCorrelation(rho, true))
+    in (lower.length == 2 && upper.length == 2)
+{
+    alias T = Element!L;
+    T[2] mean = [T(0), T(0)], scale = [T(1), T(1)];
+    return bivariateNormalRectangleProbability(lower, upper, mean, scale, rho);
+}
+
+///
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fp: Fp;
+    alias T = Fp!64;
+    T[2] lo = [T(0), T(1)], hi = [T(1), T(2)];
+    assert(bivariateStandardNormalRectangleProbability(lo, hi, T(1)) == T(0));
+}
+
+/++
 Evaluate the probability that both measurements lie within their respective
 intervals, expressed in the original measurement units. The four vectors
 may independently be D arrays or one-dimensional Mir slices, including
@@ -823,10 +939,58 @@ version(mir_stat_test)
     }
 }
 
+/++
+Evaluate the rectangle probability in the original coordinates with guarded $(D Fp) arithmetic.
+
+Params:
+    L = Lower-bound vector type.
+    U = Upper-bound vector type.
+    lower = Two lower bounds.
+    upper = Two corresponding upper bounds, each at or above its lower bound.
+    M = Mean vector type.
+    S = Standard-deviation vector type.
+    mean = Two finite marginal means.
+    stdDev = Two positive finite marginal standard deviations.
+    R = Common $(D Fp) element type through 512 bits.
+    rho = Correlation in the closed interval [-1, 1].
+
+Returns:
+    The rectangle probability in the common element type. An empty rectangle gives zero.
+    At perfect correlation the probability reduces to a univariate interval.
+    Unresolved integration returns NaN.
+    NaN coordinates propagate.
++/
+Element!L bivariateNormalRectangleProbability(L, U, M, S, R)(
+    scope auto ref L lower, scope auto ref U upper, scope auto ref M mean,
+    scope auto ref S stdDev, const R rho)
+    if (fpNormalVectors!(L, M, S) && fpVector!U && is(Element!L == Element!U) && is(R == Element!L))
+    in (BivariateNormal!(Element!L).validCorrelation(rho, true))
+    in (lower.length == 2 && upper.length == 2 && mean.length == 2 && stdDev.length == 2)
+{
+    alias T = Element!L;
+    alias F = BivariateNormal!T;
+    foreach (i; 0 .. 2) assert(orderedBounds(lower[i], upper[i]));
+    const lo = fpCoordinates(lower, mean, stdDev);
+    const hi = fpCoordinates(upper, mean, stdDev);
+    return F.probability(F.Axis(lo[0], hi[0]), F.Axis(lo[1], hi[1]), rho);
+}
+
+///
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fp: Fp;
+    alias T = Fp!64;
+    T[2] lo = [T(0), T(1)], hi = [T(1), T(2)];
+    T[2] mean = [T(0), T(0)], scale = [T(1), T(1)];
+    assert(bivariateNormalRectangleProbability(lo, hi, mean, scale, T(1)) == T(0));
+}
+
 version(mir_stat_test)
 @safe pure nothrow @nogc unittest
 {
     import mir.bignum.fixed: UInt;
+    import mir.ndslice.slice: sliced;
     alias T = Fp!64;
     alias U = UInt!64;
     const r = T(false, -64, U.max);
@@ -835,13 +999,99 @@ version(mir_stat_test)
     assert(bivariateStandardNormalPDF(T(1), nextOne, r) == T(false, -35, UInt!64(0x8bcb35199c571ffdUL)));
     assert(bivariateStandardNormalLPDF(T(1), nextOne, r) == T(false, -59, UInt!64(0x9bf856b3c028e172UL)));
 
+    // atan(sqrt((1-|rho|)/(1+|rho|)))/pi, rounded at 500 decimal digits.
+    assert(bivariateStandardNormalCDF(T(0), T(0), T(true, -64, U.max)) ==
+        T(false, -98, UInt!64(0xe67b214df33108ffUL)));
+
+    // Integrate Mehler's Hermite expansion at these exact dyadic bounds.
+    const x = 0.75, y = -0.5, corr = 0.25;
+    const expected = T(false, -65, UInt!64(0x8720d8e29672b57bUL));
+    assert(bivariateStandardNormalCDF(T(x), T(y), T(corr)) == expected);
+    assert(fabs(bivariateStandardNormalCDF(x, y, corr) - cast(double)expected) < 8 * double.epsilon);
+    const T[4] bounds = [T(-1), T(0.75), T(-0.5), T(1.25)];
+    auto axes = bounds[].sliced(2, 2);
+    assert(bivariateStandardNormalRectangleProbability(axes[0 .. 2, 0], axes[0 .. 2, 1], T(-0.625)) ==
+        T(false, -65, UInt!64(0xd30166cd0db7d9aeUL)));
+
+    // Apply distinct shifts and scales to the same Hermite reference cases.
+    T[2] location = [T(5), T(-3)], stdDev = [T(2), T(4)];
+    T[2] point = [T(6.5), T(-5)], lowerBox = [T(3), T(-5)], upperBox = [T(6.5), T(2)];
+    assert(bivariateNormalCDF(point, location, stdDev, T(corr)) == expected);
+    assert(bivariateNormalRectangleProbability(lowerBox, upperBox, location, stdDev, T(-0.625)) ==
+        T(false, -65, UInt!64(0xd30166cd0db7d9aeUL)));
+
     alias F = BivariateNormal!T;
     const inf = F.infinity(false);
     T[2] zero = [T(0), T(0)], scale = [T(false, 20000, UInt!64(1)), T(false, 20000, UInt!64(1))];
     assert(bivariateNormalPDF(zero, zero, scale, T(0.5)) == T(false, -40066, UInt!64(0xbc2fda9ee6e0d1c1UL)));
+    // P(X <= 0, Y > 32) <= P(Y > 32), far below half an ulp at 1/2.
+    assert(bivariateStandardNormalCDF(T(0), T(32), T(0.25)) == T(0.5));
+    assert(bivariateStandardNormalCDF(inf, T(0), r) == T(0.5));
+    assert(bivariateStandardNormalCDF(inf, F.infinity(true), r) == T(0));
     assert(bivariateStandardNormalPDF(inf, T(0), r) == T(0));
     assert(bivariateStandardNormalLPDF(T(0), inf, r) == F.infinity(true));
     assert(bivariateStandardNormalPDF(inf, F.nan(), r).isNaN);
+    assert(bivariateStandardNormalCDF(F.nan(), T(0), r).isNaN);
+
+    // The two standardized endpoints round to -1 on the working grid.
+    // Their distance is 2^^-1000. The mass rounds to phi(-1) * 2^^-1000.
+    T[2] lo = [T(0), F.infinity(true)], hi = [T(1), inf];
+    T[2] mean = [T(false, 1000, UInt!64(1)), T(0)];
+    scale = [mean[0], T(1)];
+    foreach (correlation; [T(-1), T(0), r, T(1)])
+        assert(bivariateNormalRectangleProbability(lo, hi, mean, scale, correlation) ==
+            T(false, -1066, UInt!64(0xf7c72c7198b9bb86UL)));
+    // Independent half-plane times the mass from zero to four exponent-floor units.
+    lo = [T(0), F.infinity(true)];
+    hi = [T(false, long.min, U(4)), T(0)];
+    assert(bivariateStandardNormalRectangleProbability(lo, hi, T(0)) == T(false, long.min, U(1)));
+    // Interchange the axes of the independently integrated remote rectangle.
+    T[2] remoteLo = [T(-64), T(64)];
+    T[2] remoteHi = [T(true, -19, U((64 << 19) - 1)), T(false, -20, U((64 << 20) + 1))];
+    assert(bivariateStandardNormalRectangleProbability(remoteLo, remoteHi, T(0.5)) ==
+        T(false, -11924, U(0xffb47115547d4bfbUL)));
+    assert(bivariateStandardNormalCDF(T(false, -1000, U(1)), inf, r) == T(0.5));
+    // A deliberately short integration budget must report an unresolved result.
+    alias C = F.Coordinate;
+    const lower = C(F.infinity(true), T(0), T(1));
+    assert(F.probability(F.Axis(lower, C(T(x), T(0), T(1))), F.Axis(lower, C(T(y), T(0), T(1))),
+        T(corr), 1).isNaN);
+    hi[0] = lo[0];
+    assert(bivariateNormalRectangleProbability(lo, hi, mean, scale, r) == T(0));
+    lo[1] = F.nan();
+    assert(bivariateNormalRectangleProbability(lo, hi, mean, scale, r).isNaN);
+}
+
+version(mir_stat_test_slow_numerics)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fixed: UInt;
+    alias F = Fp!64;
+    // At X <= -500 and rho >= 1/4 the conditional chance of Y > 0 is
+    // below the standard normal upper tail at 129. The joint probability
+    // rounds to Phi(-500), evaluated by the Mills ratio expansion.
+    const tail = F(false, -180411, UInt!64(0xe348a4251634cc17UL));
+    foreach (rho; [F(0.25), F(0.5), F(0.75)])
+    {
+        assert(bivariateStandardNormalCDF(F(-500), F(0), rho) == tail);
+        assert(bivariateStandardNormalCDF(F(0), F(-500), rho) == tail);
+    }
+
+    alias T = Fp!128;
+    // Plackett's correlation integral at the shared corner (1,1).
+    T[2] lo = [T(0), T(1)], hi = [T(1), T(2)];
+    const r = T(false, -128, UInt!128.max);
+    enum c = UInt!128.fromHexString("8bcb35199c571ffe3a358d6639e7fda3");
+    assert(bivariateStandardNormalRectangleProbability(lo, hi, r) == T(false, -194, c));
+
+    alias W = Fp!512;
+    W[2] lower = [W(64), W(-64)];
+    W[2] upper = [W(false, -20, UInt!512((64 << 20) + 1)), W(true, -19, UInt!512((64 << 19) - 1))];
+    // Integrate the bivariate density power series over this remote dyadic
+    // rectangle. The independent reference agreed at 430 and 500 digits.
+    enum wide = UInt!512.fromHexString("ffb47115547d4bfa92ae1fe4ccde1c9c5cbf1640695e5b596fdb4e2518bab053" ~
+        "b7795b2a414ae907119e4571a9cc524028135c864ae7185338e65578d8bcdbd4");
+    assert(bivariateStandardNormalRectangleProbability(lower, upper, W(0.5)) == W(false, -12372, wide));
 }
 
 private enum fpVector(A) = is(typeof(A.init.asView)) && typeof(A.init.asView).N == 1 &&
@@ -863,6 +1113,15 @@ private auto fpCoordinates(P, M, S)(scope auto ref P point, scope auto ref M mea
         result[i] = C(point[i], mean[i], stdDev[i]);
     }
     return result;
+}
+
+private bool orderedBounds(T)(T lo, T hi)
+{
+    import mir.stat.internal.fp_location_scale: position;
+    if (lo.isNaN || hi.isNaN) return true;
+    if (lo.isInfinity) return lo.sign || (hi.isInfinity && !hi.sign);
+    if (hi.isInfinity) return !hi.sign;
+    return position(lo, hi) <= 0;
 }
 
 private enum bivariateVectors(P, M, S) = vector!P && vector!M && vector!S &&
