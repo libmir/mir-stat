@@ -12,10 +12,9 @@ For caller-owned buffers, use $(LREF multivariateNormalPDFBatchWithWorkspace) wi
 a prepared factor or $(LREF tryMultivariateNormalPDFBatchWithWorkspace) with an
 unfactored matrix and factor scratch. A failed pivot leaves the result buffer untouched.
 
-For $(D Fp) vectors, the single-observation LPDF accepts a labeled
+For $(D Fp) vectors, the single-observation PDF and LPDF accept a labeled
 covariance or precision matrix or a Cholesky factor of either. The corresponding
-named functions also accept these inputs. The PDF accepts a supplied factor.
-A raw matrix is factored as $(D_INLINECODE L * D * L.transpose) with guarded arithmetic.
+named functions also accept these inputs. A raw matrix is factored as $(D_INLINECODE L * D * L.transpose) with guarded arithmetic.
 Factorization throws if a pivot cannot be resolved as positive.
 The density calculation retains separate exponents and extra coefficient bits.
 Severe cancellation in the density can yield NaN. Universal correct rounding
@@ -1498,103 +1497,6 @@ version(mir_stat_test_multivariate_normal)
     T[4] raw = [T(4), T(2), T(0), T(5)], lower = [T(2), T(0), T(1), T(2)];
     assert(multivariateNormalLPDFFromCovariance(x[], mean[], raw[].sliced(2, 2)) ==
         multivariateNormalLPDFFromCovarianceCholesky!(TrianglePolicy.lower)(x[], mean[], lower[].sliced(2, 2)));
-}
-
-version(mir_stat_test_multivariate_normal)
-@safe pure unittest
-{
-    import mir.bignum.fixed: UInt;
-    import mir.bignum.fp: Fp;
-    import mir.ndslice.slice: sliced;
-    import std.exception: assertThrown;
-    alias T = Fp!64;
-    alias U = UInt!64;
-    T[2] x = [T(5), T(21)], mean = [T(0), T(0)];
-    T[4] entries = [T(25), T(105), T(false, long.max, U(1)), T(441)];
-    auto matrix = entries[].sliced(2, 2);
-    // det = 0 exactly. A rounded LDL pivot alone can have positive sign.
-    assertThrown!Exception(multivariateNormalLPDF(x[], mean[], covarianceView(matrix)));
-    entries[3].coefficient -= 1;
-    assertThrown!Exception(multivariateNormalLPDF(x[], mean[], precisionView(matrix)));
-    entries[3].coefficient += 2;
-    // One ulp above 441, det = 25 * 2^-55. At (5,21) the covariance
-    // quadratic is 1 and the precision quadratic is 466^2 + 441 * 2^-55.
-    assert(multivariateNormalLPDFFromCovariance(x[], mean[], matrix) == T(false, -60, U(0xf1d3e5719e50b10eUL)));
-    assert(multivariateNormalLPDFFromPrecision(x[], mean[], matrix) == T(true, -47, U(0xd41aa51e48133e72UL)));
-}
-
-version(mir_stat_test_multivariate_normal)
-@safe pure unittest
-{
-    import mir.bignum.fp: Fp;
-    import mir.ndslice.slice: sliced;
-    import std.exception: assertThrown;
-    import std.math: fabs;
-    alias T = Fp!64;
-    double[2] x = [3, -1], m = [1, 0];
-    double[4] a = [25, 105, 0, 442];
-    T[2] fx, fm;
-    T[4] fa;
-    foreach (i; 0 .. x.length) { fx[i] = T(x[i]); fm[i] = T(m[i]); }
-    foreach (i; 0 .. a.length) fa[i] = T(a[i]);
-    auto raw = covarianceView(a[].sliced(2, 2));
-    auto fp = covarianceView(fa[].sliced(2, 2));
-    assert(fabs(multivariateNormalLPDF(x, m, raw) - cast(double)multivariateNormalLPDF(fx, fm, fp)) < 1e-12);
-    a[3] = 441;
-    fa[3] = T(441);
-    assertThrown!Exception(multivariateNormalLPDF(x, m, raw));
-    assertThrown!Exception(multivariateNormalLPDF(fx, fm, fp));
-
-    // This tridiagonal matrix has determinant one (it is the Gram matrix
-    // of a unit bidiagonal factor). The last LDL pivot is below 2^-540.
-    // Its positivity is beyond the working precision of this elimination.
-    enum n = 10;
-    T[n * n] entries;
-    T[n] zero;
-    zero[] = T(0);
-    entries[] = T(0);
-    foreach (i; 0 .. n - 1)
-    {
-        entries[n*i + i] = T((1UL << 60) + 1);
-        entries[n*i + i + 1] = T(1UL << 30);
-    }
-    entries[$ - 1] = T(1);
-    assertThrown!Exception(multivariateNormalLPDFFromPrecision(zero, zero, entries[].sliced(n, n)));
-}
-
-version(mir_stat_test_multivariate_normal)
-@safe pure unittest
-{
-    import mir.bignum.fixed: UInt;
-    import mir.bignum.fp: Fp;
-    import mir.ndslice.slice: sliced;
-    import std.exception: assertThrown;
-    alias T = Fp!128;
-    alias U = UInt!128;
-    T[3] x = [T(3), T(-2), T(1)], mean = [T(0), T(0), T(0)];
-    T[9] a = [T(4), T(0), T(0), T(2), T(10), T(0), T(-2), T(5), T(6)];
-    // Congruence by a diagonal with unit determinant preserves the two
-    // densities when x is scaled forward (covariance) or backward (precision).
-    int[3] shift = [20000, -20000, 0];
-    foreach (i; 0 .. 3)
-    {
-        x[i].exponent += shift[i];
-        foreach (j; 0 .. i + 1)
-            a[3*i + j].exponent += shift[i] + shift[j];
-    }
-    auto matrix = a[].sliced(3, 3);
-    auto covariance = covarianceView!(TrianglePolicy.lower)(matrix);
-    assert(multivariateNormalLPDF(x, mean, covariance) == T(true, -123, U.fromHexString("9047098c442d41798f9a7b15bf8f5cd7")));
-    foreach (i; 0 .. 3) x[i].exponent -= 2 * shift[i];
-    auto precision = precisionView!(TrianglePolicy.lower)(matrix);
-    assert(multivariateNormalLPDF(x, mean, precision) == T(true, -124, U.fromHexString("df70deb26cfe0cc7b50386f16c31ced0")));
-    auto empty = a[0 .. 0];
-    auto zero = covarianceView(empty.sliced(0, 0));
-    assert(multivariateNormalLPDF(empty, empty, zero) == T(0));
-    x[0] = T(false, long.max, U(1));
-    assert(multivariateNormalLPDF(x, mean, precision).isNaN);
-    a[3] = x[0];
-    assertThrown!Exception(multivariateNormalLPDF(x, mean, precision));
 }
 
 /++
@@ -3512,6 +3414,149 @@ version(mir_stat_test_multivariate_normal)
 }
 
 /++
+Evaluate the density for one extended-precision observation using a raw covariance or precision matrix.
+
+Params:
+    X = Observation vector type with native-word $(D Fp) coefficient width through 512 bits.
+    C = Mean vector type with the same element type as X.
+    M = Labeled upper or lower covariance or precision matrix type.
+    x = Vector of k coordinates.
+    mean = Vector of k means.
+    metric = Dense k-by-k positive-definite matrix. Only the selected triangle is read.
+
+Returns:
+    The density in the observation element type, or one in dimension zero.
+    Underflow can give zero and overflow can give positive infinity.
+    Nonfinite coordinates or unresolved density cancellation give NaN.
+    Evaluation uses O(k^2) GC scratch and guarded arithmetic.
+
+Throws:
+    Exception if the selected triangle contains a nonfinite entry or the
+    factorization cannot resolve a positive pivot.
++/
+Element!X multivariateNormalPDF(X, C, M)(
+    scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
+    if (fpDensityInputs!(X, C, M) && !prepared!(M.form))
+{
+    return rawDensity!false(x.asView, mean.asView, metric);
+}
+
+/// Evaluate one observation using the selected triangle of a raw matrix.
+version(mir_stat_test_multivariate_normal)
+@safe pure unittest
+{
+    import mir.bignum.fp: Fp;
+    import mir.ndslice.slice: sliced;
+    alias T = Fp!64;
+    T[2] x = [T(3), T(1)], mean = [T(1), T(0)];
+    T[4] raw = [T(4), T(2), T(0), T(5)], lower = [T(2), T(0), T(1), T(2)];
+    assert(multivariateNormalPDFFromCovariance(x[], mean[], raw[].sliced(2, 2)) ==
+        multivariateNormalPDFFromCovarianceCholesky!(TrianglePolicy.lower)(x[], mean[], lower[].sliced(2, 2)));
+}
+
+version(mir_stat_test_multivariate_normal)
+@safe pure unittest
+{
+    import mir.bignum.fixed: UInt;
+    import mir.bignum.fp: Fp;
+    import mir.ndslice.slice: sliced;
+    import std.exception: assertThrown;
+    alias T = Fp!64;
+    alias U = UInt!64;
+    T[2] x = [T(5), T(21)], mean = [T(0), T(0)];
+    T[4] entries = [T(25), T(105), T(false, long.max, U(1)), T(441)];
+    auto matrix = entries[].sliced(2, 2);
+    // det = 0 exactly. A rounded LDL pivot alone can have positive sign.
+    assertThrown!Exception(multivariateNormalLPDF(x[], mean[], covarianceView(matrix)));
+    entries[3].coefficient -= 1;
+    assertThrown!Exception(multivariateNormalPDF(x[], mean[], precisionView(matrix)));
+    entries[3].coefficient += 2;
+    // One ulp above 441, det = 25 * 2^-55. At (5,21) the covariance
+    // quadratic is 1 and the precision quadratic is 466^2 + 441 * 2^-55.
+    assert(multivariateNormalLPDFFromCovariance(x[], mean[], matrix) == T(false, -60, U(0xf1d3e5719e50b10eUL)));
+    assert(multivariateNormalPDFFromCovariance(x[], mean[], matrix) == T(false, -42, U(0xdfab8828fa24fffdUL)));
+    assert(multivariateNormalLPDFFromPrecision(x[], mean[], matrix) == T(true, -47, U(0xd41aa51e48133e72UL)));
+    assert(multivariateNormalPDFFromPrecision(x[], mean[], matrix) == T(false, -156736, U(0x95f1b9ebc74f6b4cUL)));
+}
+
+version(mir_stat_test_multivariate_normal)
+@safe pure unittest
+{
+    import mir.bignum.fp: Fp;
+    import mir.ndslice.slice: sliced;
+    import std.exception: assertThrown;
+    import std.math: fabs;
+    alias T = Fp!64;
+    double[2] x = [3, -1], m = [1, 0];
+    double[4] a = [25, 105, 0, 442];
+    T[2] fx, fm;
+    T[4] fa;
+    foreach (i; 0 .. x.length) { fx[i] = T(x[i]); fm[i] = T(m[i]); }
+    foreach (i; 0 .. a.length) fa[i] = T(a[i]);
+    auto raw = covarianceView(a[].sliced(2, 2));
+    auto fp = covarianceView(fa[].sliced(2, 2));
+    assert(fabs(multivariateNormalLPDF(x, m, raw) - cast(double)multivariateNormalLPDF(fx, fm, fp)) < 1e-12);
+    a[3] = 441;
+    fa[3] = T(441);
+    assertThrown!Exception(multivariateNormalPDF(x, m, raw));
+    assertThrown!Exception(multivariateNormalPDF(fx, fm, fp));
+
+    // This tridiagonal matrix has determinant one (it is the Gram matrix
+    // of a unit bidiagonal factor). The last LDL pivot is below 2^-540.
+    // Its positivity is beyond the working precision of this elimination.
+    enum n = 10;
+    T[n * n] entries;
+    T[n] zero;
+    zero[] = T(0);
+    entries[] = T(0);
+    foreach (i; 0 .. n - 1)
+    {
+        entries[n*i + i] = T((1UL << 60) + 1);
+        entries[n*i + i + 1] = T(1UL << 30);
+    }
+    entries[$ - 1] = T(1);
+    assertThrown!Exception(multivariateNormalLPDFFromPrecision(zero, zero, entries[].sliced(n, n)));
+}
+
+version(mir_stat_test_multivariate_normal)
+@safe pure unittest
+{
+    import mir.bignum.fixed: UInt;
+    import mir.bignum.fp: Fp;
+    import mir.ndslice.slice: sliced;
+    import std.exception: assertThrown;
+    alias T = Fp!128;
+    alias U = UInt!128;
+    T[3] x = [T(3), T(-2), T(1)], mean = [T(0), T(0), T(0)];
+    T[9] a = [T(4), T(0), T(0), T(2), T(10), T(0), T(-2), T(5), T(6)];
+    // Congruence by a diagonal with unit determinant preserves the two
+    // densities when x is scaled forward (covariance) or backward (precision).
+    int[3] shift = [20000, -20000, 0];
+    foreach (i; 0 .. 3)
+    {
+        x[i].exponent += shift[i];
+        foreach (j; 0 .. i + 1)
+            a[3*i + j].exponent += shift[i] + shift[j];
+    }
+    auto matrix = a[].sliced(3, 3);
+    auto covariance = covarianceView!(TrianglePolicy.lower)(matrix);
+    assert(multivariateNormalLPDF(x, mean, covariance) == T(true, -123, U.fromHexString("9047098c442d41798f9a7b15bf8f5cd7")));
+    assert(multivariateNormalPDF(x, mean, covariance) == T(false, -154, U.fromHexString("fcbaa2e7014bd80fdee32c4c89754fe6")));
+    foreach (i; 0 .. 3) x[i].exponent -= 2 * shift[i];
+    auto precision = precisionView!(TrianglePolicy.lower)(matrix);
+    assert(multivariateNormalLPDF(x, mean, precision) == T(true, -124, U.fromHexString("df70deb26cfe0cc7b50386f16c31ced0")));
+    assert(multivariateNormalPDF(x, mean, precision) == T(false, -148, U.fromHexString("e726493c9ac79304a8e12034d9b88367")));
+    auto empty = a[0 .. 0];
+    auto zero = covarianceView(empty.sliced(0, 0));
+    assert(multivariateNormalPDF(empty, empty, zero) == T(1));
+    assert(multivariateNormalLPDF(empty, empty, zero) == T(0));
+    x[0] = T(false, long.max, U(1));
+    assert(multivariateNormalLPDF(x, mean, precision).isNaN);
+    a[3] = x[0];
+    assertThrown!Exception(multivariateNormalPDF(x, mean, precision));
+}
+
+/++
 Evaluate the density for one extended-precision observation using a supplied Cholesky factor.
 
 Params:
@@ -3702,6 +3747,22 @@ static if (size_t.sizeof == 4)
     assert(multivariateNormalPDF(x, mean, precision) == T(false, -33, UInt!32(0xc5b2c10c)));
 }
 
+version(mir_stat_test_fp_multivariate_normal)
+static if (size_t.sizeof == 4)
+@safe pure unittest
+{
+    import mir.ndslice.slice: sliced;
+    import mir.bignum.fixed: UInt;
+    import mir.bignum.fp: Fp;
+    alias T = Fp!32;
+    T[2] x = [T(1), T(5)], mean = [T(0), T(0)];
+    T[4] a = [T(1), T(3), T(0), T(25)];
+    auto matrix = a[].sliced(2, 2);
+    assert(multivariateNormalLPDFFromCovariance(x, mean, matrix) == T(true, -30, UInt!32(0xf658d31d)));
+    x[1] = T(0);
+    assert(multivariateNormalPDFFromPrecision(x, mean, matrix) == T(false, -33, UInt!32(0xc5b2c10c)));
+}
+
 version(mir_stat_test_slow_numerics)
 @safe pure nothrow unittest
 {
@@ -3773,7 +3834,7 @@ version(mir_stat_test_multivariate_normal)
 
 // Diagnose a missing label only for otherwise supported arguments.
 auto multivariateNormalPDF(X, C, M)(scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
-    if (matrix!M && __traits(compiles, multivariateNormalPDF(x, mean, covarianceView(metric))))
+    if ((matrix!M || fpArray!(M, 2)) && __traits(compiles, multivariateNormalPDF(x, mean, covarianceView(metric))))
 {
     static assert(0, "Specify the matrix representation. For covariance, pass covarianceView(metric) " ~
         "or call multivariateNormalPDFFromCovariance(x, mean, metric).");
@@ -3785,7 +3846,7 @@ Evaluate the multivariate normal density from a covariance matrix.
 Params:
     triangle = Triangle of the supplied matrix to read, upper by default.
         A labeled input carries its own triangle.
-    x = One vector of k finite coordinates or a rectangular selection of n such vectors.
+    x = One vector of k finite coordinates or, for built-in types, a rectangular selection of n such vectors.
     mean = Vector of k finite means with the same floating-point element type as x.
     metric = Dense k-by-k covariance matrix or matching view from $(D covarianceView).
         The selected triangle must be finite and define a positive-definite matrix.
@@ -3795,11 +3856,12 @@ Returns:
     densities in selection order. Zero-dimensional observations have density one.
 
 Throws:
-    Exception if Cholesky factorization fails, including for an empty batch.
+    Exception if matrix factorization fails. For built-in types the matrix is checked even for an empty batch.
+    For $(D Fp), failure includes a pivot whose positivity cannot be resolved.
 +/
 auto multivariateNormalPDFFromCovariance(TrianglePolicy triangle = TrianglePolicy.upper, X, C, M)(
     scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
-    if (matrix!M && __traits(compiles, multivariateNormalPDF(x, mean, covarianceView!triangle(metric))))
+    if ((matrix!M || fpArray!(M, 2)) && __traits(compiles, multivariateNormalPDF(x, mean, covarianceView!triangle(metric))))
 {
     return multivariateNormalPDF(x, mean, covarianceView!triangle(metric));
 }
@@ -3834,7 +3896,7 @@ Evaluate the multivariate normal density from a precision matrix.
 Params:
     triangle = Triangle of the supplied matrix to read, upper by default.
         A labeled input carries its own triangle.
-    x = One vector of k finite coordinates or a rectangular selection of n such vectors.
+    x = One vector of k finite coordinates or, for built-in types, a rectangular selection of n such vectors.
     mean = Vector of k finite means with the same floating-point element type as x.
     metric = Dense k-by-k precision matrix or matching view from $(D precisionView).
         The selected triangle must be finite and define a positive-definite matrix.
@@ -3844,11 +3906,12 @@ Returns:
     densities in selection order. Zero-dimensional observations have density one.
 
 Throws:
-    Exception if Cholesky factorization fails, including for an empty batch.
+    Exception if matrix factorization fails. For built-in types the matrix is checked even for an empty batch.
+    For $(D Fp), failure includes a pivot whose positivity cannot be resolved.
 +/
 auto multivariateNormalPDFFromPrecision(TrianglePolicy triangle = TrianglePolicy.upper, X, C, M)(
     scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
-    if (matrix!M && __traits(compiles, multivariateNormalPDF(x, mean, precisionView!triangle(metric))))
+    if ((matrix!M || fpArray!(M, 2)) && __traits(compiles, multivariateNormalPDF(x, mean, precisionView!triangle(metric))))
 {
     return multivariateNormalPDF(x, mean, precisionView!triangle(metric));
 }
