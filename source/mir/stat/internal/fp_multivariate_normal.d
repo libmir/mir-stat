@@ -8,7 +8,7 @@ import mir.bignum.fixed: UInt;
 import mir.bignum.fp: Fp;
 import mir.stat.internal.fp_location_scale: addOffset, distance, position;
 import mir.stat.internal.fp_pi: guardedPi;
-import mir.stat.internal.fp_scaled_probability: exponentBias, scaledSqrt;
+import mir.stat.internal.fp_scaled_probability: exponentBias, scaledDecay, scaledSqrt;
 import mir.stat.internal.fp_shape_transform: ShapeTransform;
 import mir.stat.internal.linearAlgebra.types: asView, Element, TrianglePolicy, CovarianceRepresentation;
 
@@ -46,7 +46,7 @@ private struct Component(uint bits)
     }
 }
 
-package(mir.stat) auto factorDensity(X, C, M)(scope X x, scope C mean, scope auto ref M metric)
+package(mir.stat) auto factorDensity(bool logarithmic, X, C, M)(scope X x, scope C mean, scope auto ref M metric)
 {
     alias T = Element!X;
     import std.traits: TemplateArgsOf;
@@ -61,7 +61,7 @@ package(mir.stat) auto factorDensity(X, C, M)(scope X x, scope C mean, scope aut
     auto factor = metric.storage.asView;
     assert(mean.length == n && factor.length!0 == n && factor.length!1 == n,
         "observation, mean and factor dimensions must agree");
-    if (!n) return T(0);
+    if (!n) return T(logarithmic ? 0 : 1);
 
     const nan = T(false, long.max, UInt!bits(1));
     auto rows = new Row[n];
@@ -148,7 +148,46 @@ package(mir.stat) auto factorDensity(X, C, M)(scope X x, scope C mean, scope aut
     if (rateError.present && rateError.value.exponent > errorExponent)
         errorExponent = rateError.value.exponent;
     errorExponent += 1;
-    if (!result.present || result.value.exponent < errorExponent + bits)
-        return nan;
-    return addOffset!bits(T(0), result.value, result.negative);
+    static if (logarithmic)
+    {
+        if (!result.present || result.value.exponent < errorExponent + bits)
+            return nan;
+        return addOffset!bits(T(0), result.value, result.negative);
+    }
+    else
+    {
+        // Both rounding boundaries have log magnitude between 2^^62 and
+        // 2^^63. On approach, compare the whole guarded interval before
+        // requiring the absolute precision needed for exponentiation.
+        if (result.present && result.value.exponent >= exponentBias + 63)
+        {
+            S midpoint;
+            if (result.negative)
+            {
+                // Half the smallest positive result.
+                midpoint = S.from(T(false, long.min, UInt!bits(1)));
+                midpoint.exponent -= 1;
+            }
+            else
+            {
+                // Largest finite value plus half its ulp, on a wider grid.
+                alias I = UInt!(bits + 64);
+                const significand = (I(1) << (bits + 1)) - I(1);
+                midpoint = S.from(Fp!(bits + 64)(false, long.max - 2, significand));
+            }
+            const boundary = S.from(B.logarithm(midpoint));
+            const margin = B.combine(Term(result.value, false, true), Term(boundary, true, true));
+            // Include rounding in the boundary logarithm and the comparison.
+            const boundaryError = boundary.exponent + 8 - B.work;
+            const comparisonError = boundaryError > errorExponent ? boundaryError : errorExponent;
+            if (margin.present && !margin.negative && margin.value.exponent > comparisonError + 2)
+                return result.negative ? T(0) : T(false, long.max, UInt!bits(0));
+        }
+        if (exponentBias < errorExponent + bits)
+            return nan;
+        if (!result.present) return T(1);
+        auto magnitude = scaledDecay(result.value);
+        if (!result.negative) magnitude = S.from(T(1)).divide(magnitude);
+        return addOffset!bits(T(0), magnitude, false);
+    }
 }
