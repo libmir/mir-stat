@@ -281,12 +281,19 @@ Returns:
     zero. Covariance validation applies to these cases as well.
 
     A single bounded coordinate is evaluated directly in any dimension, using
-    its original interval width. For multiple bounded coordinates in dimensions
-    three through eight, an interval whose width loses precision during
-    centering can yield an unresolved result. Two dimensions use direct
-    marginal reductions when available and deterministic quadrature otherwise.
-    Quadrature can also stop at its internal limit of 128 panels. Dimensions three
-    through eight use seeded integration in groups of 16 evaluations. A fixed seed
+    its original interval width. When exact zero cross-covariances separate the
+    bounded coordinates into singletons and pairs, multiply their marginal and
+    bivariate probabilities. Pairs use deterministic quadrature when needed
+    and share the evaluation budget. The product error estimate includes the
+    cross-products of the individual integration errors. The stopping test
+    uses the scaled product and error. A positive product error too small to
+    report as a positive double is reported as the smallest positive double.
+    Each pair has an
+    internal limit of 128 panels.
+    Larger connected groups, or budgets too small to reserve the starting
+    panels for every pair, use seeded integration in groups of 16 evaluations.
+    On that path an interval whose width loses precision during centering
+    can yield an unresolved result. A fixed seed
     and inputs reproduce the result within the same build. The stopping test
     also uses bounds from the marginal probabilities if the group estimates
     agree to roundoff or the sampling is too coarse to resolve a narrow
@@ -304,7 +311,8 @@ MultivariateNormalRectangleResult multivariateNormalRectangleProbability(L, U, C
     import mir.math.common : sqrt;
     import mir.ndslice.slice : sliced;
     import mir.stat.internal.bivariate_normal_rectangle : normalIntervalMass, rectangleCorrelation,
-        RectangleCorrelation, covarianceRectangleEstimate;
+        RectangleCorrelation, covarianceRectangleEstimate, rectanglePairStartBudget, factorScale,
+        scaledSubnormalIntervalMass;
     import mir.stat.internal.normal_rectangle_integral : integrateNormalRectangle, rectangleMaxDimension,
         rectangleMinEvaluations, RectangleIntegralStatus;
     import mir.stat.internal.normal_rectangle_order : orderNormalRectangle, RectangleOrderStatus;
@@ -322,22 +330,23 @@ MultivariateNormalRectangleResult multivariateNormalRectangleProbability(L, U, C
     assert(options.maxEvaluations >= rectangleMinEvaluations);
 
     bool empty, missing;
-    size_t bounded, marginal;
+    size_t bounded;
+    size_t[rectangleMaxDimension] active;
+    double cross(size_t i, size_t j)
+    {
+        static if (M.triangle == TrianglePolicy.upper) return covariance.storage[i, j];
+        else return covariance.storage[j, i];
+    }
     foreach (i; 0 .. n)
     {
         assert(isFinite(m[i]) && !(u[i] < l[i]));
         empty |= l[i] == u[i];
         missing |= isNaN(l[i]) || isNaN(u[i]);
         if (l[i] != -double.infinity || u[i] != double.infinity)
-        {
-            ++bounded;
-            marginal = i;
-        }
+            active[bounded++] = i;
         foreach (j; 0 .. i + 1)
         {
-            static if (M.triangle == TrianglePolicy.upper) const entry = covariance.storage[j, i];
-            else const entry = covariance.storage[i, j];
-            if (!isFinite(entry)) return Result(S.invalidCovariance);
+            if (!isFinite(cross(j, i))) return Result(S.invalidCovariance);
         }
     }
 
@@ -345,9 +354,7 @@ MultivariateNormalRectangleResult multivariateNormalRectangleProbability(L, U, C
     if (n == 1 && !(covariance.storage[0, 0] > 0)) return Result(S.invalidCovariance);
     if (n == 2)
     {
-        static if (M.triangle == TrianglePolicy.upper) const xy = covariance.storage[0, 1];
-        else const xy = covariance.storage[1, 0];
-        correlation = rectangleCorrelation(covariance.storage[0, 0], xy, covariance.storage[1, 1]);
+        correlation = rectangleCorrelation(covariance.storage[0, 0], cross(0, 1), covariance.storage[1, 1]);
         if (!isFinite(correlation.residual)) return Result(S.invalidCovariance);
     }
     double[rectangleMaxDimension * rectangleMaxDimension] buffer = void;
@@ -362,37 +369,110 @@ MultivariateNormalRectangleResult multivariateNormalRectangleProbability(L, U, C
         return orderNormalRectangle(covariance, a[0 .. n], b[0 .. n], order[0 .. n],
             factor, typical[0 .. n]) == RectangleOrderStatus.success;
     }
+    double marginalMass(bool scaled = false)(size_t marginal)
+    {
+        const sd = sqrt(covariance.storage[marginal, marginal]);
+        const left = standardize(l[marginal], m[marginal], sd);
+        const width = standardize(u[marginal], l[marginal], sd);
+        if (width < double.min_normal)
+        {
+            const mass = scaledSubnormalIntervalMass(left, u[marginal] - l[marginal], sd);
+            return scaled ? mass : mass / factorScale;
+        }
+        return normalIntervalMass!scaled(left, standardize(u[marginal], m[marginal], sd), width);
+    }
     if (missing || empty || bounded <= 1)
     {
         if (n > 2 && !validCovariance())
             return Result(S.invalidCovariance);
         if (missing) return Result(S.unresolved);
         if (empty || bounded == 0) return Result(S.exact, empty ? 0 : 1, 0);
-        const sd = sqrt(covariance.storage[marginal, marginal]);
-        const left = standardize(l[marginal], m[marginal], sd);
-        const right = standardize(u[marginal], m[marginal], sd);
-        const width = standardize(u[marginal], l[marginal], sd);
-        const p = normalIntervalMass(left, right, width);
+        const p = marginalMass(active[0]);
         return Result(p > 0 ? S.direct : S.unresolved, p);
     }
 
-    if (n == 2)
+    auto pairEstimate(bool scaled = false)(size_t x, size_t y, RectangleCorrelation corr,
+        double absolute, double relative, size_t budget)
     {
         double[2] left, right, width;
-        foreach (i; 0 .. n)
+        foreach (k, i; [x, y])
         {
             const sd = sqrt(covariance.storage[i, i]);
-            left[i] = standardize(l[i], m[i], sd);
-            right[i] = standardize(u[i], m[i], sd);
-            width[i] = standardize(u[i], l[i], sd);
+            left[k] = standardize(l[i], m[i], sd);
+            right[k] = standardize(u[i], m[i], sd);
+            width[k] = standardize(u[i], l[i], sd);
         }
-        auto q = covarianceRectangleEstimate(left, right, width, correlation,
+        return covarianceRectangleEstimate!scaled(left, right, width, corr, absolute, relative, budget);
+    }
+    if (n == 2)
+    {
+        auto q = pairEstimate(0, 1, correlation,
             options.absoluteTolerance, options.relativeTolerance, options.maxEvaluations);
         if (!(q.probability > 0) || (q.evaluations && q.probability < double.min_normal))
             return Result(S.unresolved, q.probability, double.nan, q.evaluations);
         if (q.evaluations == 0) return Result(S.direct, q.probability);
         const status = q.budgetExhausted ? S.budgetExhausted : S.toleranceMet;
         return Result(status, q.probability, q.estimatedError, q.evaluations);
+    }
+
+    size_t[rectangleMaxDimension] partner;
+    partner[] = n;
+    size_t pairs;
+    bool independentBlocks()
+    {
+        foreach (j; 1 .. bounded) foreach (i; 0 .. j)
+        {
+            const x = active[i], y = active[j];
+            if (cross(x, y) == 0) continue;
+            if (partner[x] != n || partner[y] != n) return false;
+            partner[x] = y;
+            partner[y] = x;
+            ++pairs;
+        }
+        return pairs * rectanglePairStartBudget <= options.maxEvaluations;
+    }
+    if (independentBlocks())
+    {
+        import std.algorithm : max;
+        if (!validCovariance()) return Result(S.invalidCovariance);
+        // Keep the running product and its error scaled until the final
+        // conversion, including products near the subnormal rounding boundary.
+        double product = factorScale, error = 0;
+        size_t evaluations, remaining = pairs;
+        // Leave room for the mixed error terms when several pairs contribute.
+        // The final stopping test uses the caller's tolerances on the product.
+        const divisor = pairs > 1 ? 2 * pairs : 1;
+        foreach (x; active[0 .. bounded])
+        {
+            const y = partner[x];
+            if (y < x) continue;
+            double mass, localError = 0;
+            if (y == n)
+                mass = marginalMass!true(x);
+            else
+            {
+                const corr = rectangleCorrelation(covariance.storage[x, x], cross(x, y), covariance.storage[y, y]);
+                if (!isFinite(corr.residual)) return Result(S.invalidCovariance);
+                const budget = (options.maxEvaluations - evaluations) / remaining;
+                --remaining;
+                const q = pairEstimate!true(x, y, corr, options.absoluteTolerance / divisor,
+                    options.relativeTolerance / divisor, budget);
+                evaluations += q.evaluations;
+                mass = q.probability;
+                if (q.evaluations) localError = q.estimatedError;
+            }
+            // Expand (product + error) * (mass + localError) without
+            // subtracting two nearly equal products.
+            error = (error * mass + (product + error) * localError) / factorScale;
+            product = product * mass / factorScale;
+        }
+        const probability = product / factorScale;
+        if (!(probability > 0) || (evaluations && probability < double.min_normal))
+            return Result(S.unresolved, probability, double.nan, evaluations);
+        if (!evaluations) return Result(S.direct, probability);
+        const met = error <= max(options.absoluteTolerance * factorScale, options.relativeTolerance * product);
+        const reportedError = error > 0 ? max(0x1p-1074, error / factorScale) : error;
+        return Result(met ? S.toleranceMet : S.budgetExhausted, probability, reportedError, evaluations);
     }
 
     bool lost;
@@ -574,7 +654,8 @@ version(mir_stat_test_multivariate_normal)
         mean[0 .. 1], covarianceView(cov[0 .. 1].sliced(1, 1)));
     assert(q.status == S.direct && q.probability == marginal.probability && q.evaluations == 0);
     upper[1] = 0;
-    assert(run().status == S.unresolved);
+    q = run();
+    assert(q.status == S.direct && q.probability == marginal.probability * 0.5);
     cov[8] = -1;
     assert(run().status == S.invalidCovariance);
     cov[8] = double.nan;
@@ -715,7 +796,115 @@ version(mir_stat_test_multivariate_normal)
     const r = multivariateNormalRectangleProbability(lower[], upper[], mean[],
         covarianceView(cov[].sliced(3, 3)), options);
     assert(r.status == MultivariateNormalRectangleStatus.unresolved && r.probability == 0);
-    assert(r.evaluations == options.maxEvaluations && isNaN(r.estimatedError));
+    assert(r.evaluations == 0 && isNaN(r.estimatedError));
+}
+
+version(mir_stat_test_multivariate_normal)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice : sliced;
+    import std.math : abs, isNaN;
+
+    alias S = MultivariateNormalRectangleStatus;
+    double[4] lo = -double.infinity, hi = 0, mean = 0;
+    double[16] entries = 0;
+    auto a = entries[].sliced(4, 4);
+    foreach (i; 0 .. 4) a[i, i] = 2;
+    a[2, 0] = a[3, 1] = 1;
+    a[0, 2] = double.nan;
+    auto metric = covarianceView!(TrianglePolicy.lower)(a);
+    MultivariateNormalRectangleOptions options;
+    options.maxEvaluations = 1024;
+    auto run() { return multivariateNormalRectangleProbability(lo, hi, mean, metric, options); }
+
+    // Interleaved pairs each have orthant mass 1/3, as in the Fp regression.
+    auto two = run();
+    assert(two.status == S.toleranceMet && two.evaluations > 0 && two.evaluations < options.maxEvaluations);
+    assert(abs(two.probability - 1.0 / 9) < 1e-12 && two.estimatedError <= 0.01 * two.probability);
+    options.relativeTolerance = 0;
+    auto tight = run();
+    assert(tight.status == S.budgetExhausted && tight.evaluations <= options.maxEvaluations);
+    assert(tight.estimatedError > 0);
+    options.absoluteTolerance = 1e-8;
+    hi[3] = double.infinity;
+    auto single = run();
+    assert(single.status == S.toleranceMet && single.evaluations < two.evaluations);
+    assert(abs(single.probability - 1.0 / 6) < 1e-12 && single.estimatedError <= options.absoluteTolerance);
+    a[1, 0] = 0x1p-1074;
+    options.absoluteTolerance = 0;
+    auto connected = run();
+    assert(connected.status == S.budgetExhausted && connected.evaluations == options.maxEvaluations);
+    a[1, 0] = 0;
+    // This axis is unbounded, but its covariance still requires validation.
+    a[3, 1] = 3;
+    assert(run().status == S.invalidCovariance);
+
+    double[3] lower = -double.infinity, upper = 0, center = 0;
+    double[9] identity = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+    lower[0] = 0;
+    foreach (units; [5, 6])
+    {
+        // Two half-planes times an interval of density 1/sqrt(2*pi).
+        upper[0] = units * 0x1p-1074;
+        const r = multivariateNormalRectangleProbability(lower, upper, center,
+            covarianceView(identity[].sliced(3, 3)));
+        assert(r.status == (units == 5 ? S.unresolved : S.direct));
+        assert(r.probability == (units == 5 ? 0 : 0x1p-1074));
+        assert(r.evaluations == 0 && isNaN(r.estimatedError));
+    }
+
+    // The first standardized interval is 19/4 or 20/4 exponent-floor
+    // units wide. The other marginals contribute Phi(1/16) and 1/2,
+    // giving joint masses of about 0.49735 and 0.52353 floor units.
+    identity[0] = 16;
+    upper[1] = 0.0625;
+    foreach (units; [19, 20])
+    {
+        upper[0] = units * 0x1p-1074;
+        const r = multivariateNormalRectangleProbability(lower, upper, center,
+            covarianceView(identity[].sliced(3, 3)));
+        assert(r.status == (units == 19 ? S.unresolved : S.direct));
+        assert(r.probability == (units == 19 ? 0 : 0x1p-1074));
+    }
+
+    // The product is normal but its positive quadrature error is less
+    // than half the smallest double. Only a positive tolerance accepts it.
+    identity[0] = 1;
+    identity[5] = 0.5;
+    upper[0] = 8 * double.min_normal;
+    upper[1] = 0;
+    foreach (absoluteTolerance; [0.0, 0x1p-1074])
+    {
+        options.absoluteTolerance = absoluteTolerance;
+        const r = multivariateNormalRectangleProbability(lower, upper, center,
+            covarianceView(identity[].sliced(3, 3)), options);
+        assert(r.status == (absoluteTolerance == 0 ? S.budgetExhausted : S.toleranceMet));
+        assert(r.probability >= double.min_normal && r.estimatedError == 0x1p-1074);
+        assert(r.evaluations > 0 && r.evaluations <= options.maxEvaluations);
+    }
+}
+
+version(mir_stat_test_multivariate_normal)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice : sliced;
+    import std.math : abs;
+    alias S = MultivariateNormalRectangleStatus;
+    double[8] lo = -double.infinity, hi = 0, mean = 0;
+    double[64] entries = 0;
+    auto a = entries[].sliced(8, 8);
+    foreach (i; 0 .. 8) a[i, i] = 2;
+    foreach (i; 0 .. 4) a[i, i + 4] = 1;
+    auto metric = covarianceView(a);
+    MultivariateNormalRectangleOptions options;
+    // The minimum budget cannot reserve four worst-case starting meshes.
+    options.maxEvaluations = 1024;
+    options.relativeTolerance = 0;
+    auto q = multivariateNormalRectangleProbability(lo, hi, mean, metric, options);
+    assert(q.status == S.budgetExhausted && q.evaluations == options.maxEvaluations);
+    options = MultivariateNormalRectangleOptions.init;
+    q = multivariateNormalRectangleProbability(lo, hi, mean, metric, options);
+    assert(q.status == S.toleranceMet && abs(q.probability - 1.0 / 81) < 1e-12);
 }
 
 /++
