@@ -114,7 +114,9 @@ give the probability that the first measurement is at most 10 and the second
 is at most 20 on the same draw. The result includes the probability, the numerical
 status, an estimated absolute integration error when available, and the
 evaluation count. $(LREF MultivariateNormalRectangleOptions) controls the
-tolerances, budget, and seed.
+tolerances, budget, and seed for built-in inputs. The $(D Fp) overload returns
+$(LREF FpMultivariateNormalRectangleResult) and supports marginal intervals,
+independent bounded coordinates, and pairs of correlated bounded coordinates.
 
 $(H4 Probability ellipsoids)
 
@@ -226,6 +228,33 @@ struct MultivariateNormalRectangleResult
     /// Number of integrand evaluations, including work spent before an unresolved
     /// sample. Direct evaluations and parameter preparation do not contribute.
     size_t evaluations;
+}
+
+/// Outcome of a guarded extended-precision normal rectangle calculation.
+enum FpMultivariateNormalRectangleStatus
+{
+    /// Working precision, the integration budget, or the supported dimension was insufficient.
+    unresolved,
+    /// An empty or unbounded rectangle gave its exact probability.
+    exact,
+    /// A marginal product or bivariate calculation returned a guarded probability.
+    evaluated,
+    /// The selected covariance triangle was nonfinite or demonstrably not positive definite.
+    invalidCovariance
+}
+
+/++
+Extended-precision probability and its numerical status.
+
+Params:
+    T = Extended-precision probability type of the inputs.
++/
+struct FpMultivariateNormalRectangleResult(T)
+{
+    /// How the calculation finished.
+    FpMultivariateNormalRectangleStatus status;
+    /// Probability in the input type. NaN means no estimate is available.
+    T probability;
 }
 
 /++
@@ -687,6 +716,317 @@ version(mir_stat_test_multivariate_normal)
         covarianceView(cov[].sliced(3, 3)), options);
     assert(r.status == MultivariateNormalRectangleStatus.unresolved && r.probability == 0);
     assert(r.evaluations == options.maxEvaluations && isNaN(r.estimatedError));
+}
+
+/++
+Evaluate a normal rectangle probability from extended-precision bounds and covariance.
+Validate the entire selected covariance triangle before applying boundary or marginal reductions.
+
+Params:
+    L = Lower-bound vector type with native-word $(D Fp) coefficient width through 512 bits.
+    U = Upper-bound vector type with the same element type.
+    C = Mean vector type with the same element type.
+    M = Labeled covariance matrix type with the same element type.
+    lower = Lower bounds in the original coordinate units, possibly infinite.
+    upper = Upper bounds at least as large as the lower bounds. A NaN bound gives an unresolved result.
+    mean = Finite means for zero through eight coordinates.
+    covariance = Square positive-definite covariance with the same dimension as mean.
+        Its label selects the upper or lower triangle.
+
+Returns:
+    An $(LREF FpMultivariateNormalRectangleResult) with the probability in the input element type.
+    A zero-width interval gives zero and a fully unbounded rectangle gives one.
+    Independent bounded coordinates use a product of marginal interval probabilities.
+    Two correlated bounded coordinates use guarded bivariate evaluation with an 8192-panel budget.
+    Three or more bounded coordinates with nonzero cross-covariances give unresolved status.
+    An inconclusive covariance pivot or exhausted budget also gives unresolved status.
+    For a nonempty rectangle a computed zero is reported as unresolved with probability zero.
+    Guarded evaluation does not establish universal correct rounding.
++/
+FpMultivariateNormalRectangleResult!(Element!L) multivariateNormalRectangleProbability(L, U, C, M)(
+    scope auto ref L lower, scope auto ref U upper, scope auto ref C mean, scope auto ref M covariance)
+    if (fpArray!(U, 1) && is(Element!L == Element!U) && fpDensityInputs!(L, C, M) &&
+        M.form == CovarianceRepresentation.covariance)
+{
+    import mir.stat.internal.fp_bivariate_normal: BivariateNormal;
+    import mir.stat.internal.fp_location_scale: position;
+    import mir.stat.internal.fp_multivariate_normal: factorRawMetric;
+    import mir.stat.internal.fp_scaled_probability: scaledSqrt;
+    import mir.stat.internal.normal_rectangle_integral: rectangleMaxDimension;
+    alias T = Element!L;
+    alias F = BivariateNormal!T;
+    alias Status = FpMultivariateNormalRectangleStatus;
+    alias Result = typeof(return);
+    auto lo = lower.asView, hi = upper.asView, mu = mean.asView, matrix = covariance.storage.asView;
+    const n = mu.length;
+    assert(n <= rectangleMaxDimension && lo.length == n && hi.length == n);
+    assert(matrix.length!0 == n && matrix.length!1 == n);
+    size_t[rectangleMaxDimension] active;
+    size_t count;
+    bool empty, missing;
+    T entry(size_t i, size_t j)
+    {
+        static if (M.triangle == TrianglePolicy.lower) return matrix[j, i];
+        else return matrix[i, j];
+    }
+    foreach (i; 0 .. n)
+    {
+        const l = lo[i], u = hi[i];
+        assert(!mu[i].isSpecial);
+        if (l.isNaN || u.isNaN) missing = true;
+        else if (l.isInfinity || u.isInfinity)
+        {
+            const same = l.isInfinity && u.isInfinity && l.sign == u.sign;
+            assert(same || (l.isInfinity ? l.sign : !u.sign));
+            empty |= same;
+        }
+        else
+        {
+            const order = position(l, u);
+            assert(order <= 0);
+            empty |= order == 0;
+        }
+        if (!(l.isInfinity && l.sign && u.isInfinity && !u.sign)) active[count++] = i;
+        const d = matrix[i, i];
+        if (d.isSpecial || d.sign || !d.coefficient) return Result(Status.invalidCovariance, F.nan());
+    }
+
+    // Test every two-coordinate principal minor on the original dyadic
+    // grid. Each product is exact at working precision, including when
+    // forming the determinant requires cancellation of all its leading bits.
+    auto determinant(size_t i, size_t j)
+    {
+        auto product = F.times(F.B.term(matrix[i, i]), F.B.term(matrix[j, j]));
+        return F.sub(product, F.square(F.B.term(entry(i, j))));
+    }
+    bool correlated;
+    foreach (j; 1 .. n) foreach (i; 0 .. j)
+    {
+        const cross = entry(i, j);
+        if (cross.isSpecial) return Result(Status.invalidCovariance, F.nan());
+        if (!cross.coefficient) continue;
+        correlated = true;
+        const d = determinant(i, j);
+        if (!d.present || d.negative) return Result(Status.invalidCovariance, F.nan());
+    }
+    if (n > 2 && correlated)
+    {
+        const factor = factorRawMetric(covariance);
+        if (factor.failedPivot)
+            return Result(factor.unresolved ? Status.unresolved : Status.invalidCovariance, F.nan());
+    }
+    if (missing) return Result(Status.unresolved, F.nan());
+    if (empty || !count) return Result(Status.exact, T(empty ? 0 : 1));
+
+    F.Axis axis(size_t i)
+    {
+        const sd = scaledSqrt(F.S.from(matrix[i, i]), false);
+        return F.Axis(F.Coordinate(lo[i], mu[i], sd), F.Coordinate(hi[i], mu[i], sd));
+    }
+    Result evaluated(T p)
+    {
+        if (p.isSpecial || p.sign || position(p, T(1)) > 0) return Result(Status.unresolved, F.nan());
+        return Result(p.coefficient ? Status.evaluated : Status.unresolved, p);
+    }
+
+    auto marginal = F.Marginal.make();
+    foreach (j; 1 .. count) foreach (i; 0 .. j)
+    {
+        const x = active[i], y = active[j];
+        const cross = entry(x, y);
+        if (!cross.coefficient) continue;
+        if (count > 2) return Result(Status.unresolved, F.nan());
+        const ac = F.S.from(matrix[x, x]).multiply(F.S.from(matrix[y, y]));
+        const root = scaledSqrt(ac, false);
+        const r = F.pos(F.S.from(cross).divide(root));
+        const residual = scaledSqrt(determinant(x, y).value, false).divide(root);
+        auto ay = axis(y);
+        if (cross.sign) ay = ay.reflected;
+        return evaluated(F.nonsingularProbability(marginal, axis(x), ay, r, residual, 8192));
+    }
+    auto product = F.pos(F.number(1));
+    foreach (i; active[0 .. count])
+    {
+        const a = axis(i);
+        const mass = marginal.mass(F.end(a.lo), F.end(a.hi), a.width);
+        if (mass.negative) return Result(Status.unresolved, F.nan());
+        product = F.times(product, mass);
+    }
+    return evaluated(F.finish(product));
+}
+
+
+/// Opposite signs have positive probability even when the correlation rounds to one.
+version(mir_stat_test_multivariate_normal)
+@safe pure unittest
+{
+    import mir.bignum.fixed: UInt;
+    import mir.bignum.fp: Fp;
+    import mir.ndslice.slice: sliced;
+    alias T = Fp!64;
+    alias U = UInt!64;
+    enum n = 1UL << 31;
+    T[4] entries = [T(n * n + 1), T(n * (n + 1) + 1), T(0), T((n + 1) * (n + 1) + 1)];
+    const inf = T(false, long.max, U(0));
+    T[2] lo = [T(0), T(true, long.max, U(0))], hi = [inf, T(0)], mean = [T(0), T(0)];
+    auto metric = covarianceView(entries[].sliced(2, 2));
+    auto result = multivariateNormalRectangleProbability(lo, hi, mean, metric);
+    assert(result.status == FpMultivariateNormalRectangleStatus.evaluated);
+    assert(result.probability == T(false, -128, U(0xa2f9836d08510e4dUL)));
+}
+
+version(mir_stat_test_multivariate_normal)
+@safe pure unittest
+{
+    import mir.bignum.fixed: UInt;
+    import mir.bignum.fp: Fp;
+    import mir.math.common: fabs;
+    import mir.ndslice.slice: sliced;
+    import std.meta: AliasSeq;
+
+    // At the means the probability is 1/4 + asin(1/2)/(2*pi) = 1/3.
+    foreach (T; AliasSeq!(double, Fp!64))
+    {
+        static if (is(T == double)) const lowerBound = -double.infinity;
+        else const lowerBound = T(true, long.max, UInt!64(0));
+        T[2] lower = lowerBound, mean = [T(10), T(20)];
+        T[4] entries = [T(4), T(3), T(3), T(9)];
+        auto result = multivariateNormalRectangleProbability(lower, mean, mean,
+            covarianceView(entries[].sliced(2, 2)));
+        static if (is(T == double))
+        {
+            assert(result.status == MultivariateNormalRectangleStatus.toleranceMet);
+            assert(fabs(result.probability - 1.0 / 3) < 0.001);
+        }
+        else
+        {
+            assert(result.status == FpMultivariateNormalRectangleStatus.evaluated);
+            assert(result.probability == T(false, -65, UInt!64(0xaaaaaaaaaaaaaaabUL)));
+        }
+    }
+}
+
+version(mir_stat_test_multivariate_normal)
+@safe pure unittest
+{
+    import mir.bignum.fixed: UInt;
+    import mir.bignum.fp: Fp;
+    import mir.ndslice.slice: sliced;
+    alias T = Fp!64;
+    alias U = UInt!64;
+    alias S = FpMultivariateNormalRectangleStatus;
+    alias prob = multivariateNormalRectangleProbability;
+    const nan = T(false, long.max, U(1));
+    const inf = T(false, long.max, U(0)), ninf = T(true, long.max, U(0));
+    T[3] lo = [T(0), T(0), ninf], hi = [T(0.5), T(0.25), inf], mu = [T(0), T(0), T(0)];
+    T[9] a = [T(2), nan, nan, T(1), T(3), nan, T(1), T(0), T(2)];
+    auto metric = covarianceView!(TrianglePolicy.lower)(a[].sliced(3, 3));
+    // Integrate exp(-(3x^2-2xy+2y^2)/10)/(2*pi*sqrt(5)) over the original bounds.
+    const r = prob(lo, hi, mu, metric);
+    assert(r.status == S.evaluated && r.probability == T(false, -70, U(0x8e7df920e6b8051eUL)));
+    a[3].sign = true;
+    lo[1] = T(-0.25); hi[1] = T(0);
+    assert(prob(lo, hi, mu, metric).probability == r.probability);
+    hi[2] = T(0);
+    assert(prob(lo, hi, mu, metric).status == S.unresolved);
+    a[3] = a[6] = T(0);
+    lo[1] = lo[0] = T(0); hi[0] = hi[1] = inf;
+    assert(prob(lo, hi, mu, metric).probability == T(0.125));
+    lo[] = ninf; hi[] = inf;
+    assert(prob(lo, hi, mu, metric).status == S.exact);
+    hi[0] = ninf;
+    assert(prob(lo, hi, mu, metric).probability == T(0));
+    a[8] = T(-1);
+    assert(prob(lo, hi, mu, metric).status == S.invalidCovariance);
+    a[8] = T(2);
+    a[3] = T(3);
+    assert(prob(lo, hi, mu, metric).status == S.invalidCovariance);
+    a[3] = T(0);
+    hi[1] = nan;
+    assert(prob(lo, hi, mu, metric).status == S.unresolved);
+    // Every coordinate pair is positive definite but the full matrix
+    // has a negative eigenvalue. Even unbounded rectangles validate it.
+    a = [T(4), nan, nan, T(-3), T(4), nan, T(-3), T(-3), T(4)];
+    lo[] = ninf; hi[] = inf;
+    assert(prob(lo, hi, mu, metric).status == S.invalidCovariance);
+    a[3] = a[6] = a[7] = T(0);
+    // Both centered endpoints round to the same coordinate. Keep the width.
+    lo[0] = T(0); hi[0] = T(1); hi[1] = inf;
+    a[0] = T(false, 4000, U(1)); mu[0] = T(false, 2000, U(1));
+    assert(prob(lo, hi, mu, metric).probability == T(false, -2066, U(0xf7c72c7198b9bb86UL)));
+    // Both standardized intervals now collapse on the working grid. Their
+    // original widths still determine the area at correlation one half.
+    lo[1] = T(0); hi[1] = T(1); mu[1] = mu[0];
+    a[4] = a[0]; a[3] = T(false, 3999, U(1));
+    assert(prob(lo, hi, mu, metric).probability == T(false, -4067, U(0xc13c9dc747e7579fUL)));
+    lo[0] = T(1UL << 45); hi[0] = inf; mu[0] = T(0);
+    a[0] = T(1);
+    auto remote = prob(lo[0 .. 1], hi[0 .. 1], mu[0 .. 1], covarianceView(a[0 .. 1].sliced(1, 1)));
+    assert(remote.status == S.unresolved && remote.probability == T(0));
+}
+
+version(mir_stat_test_multivariate_normal)
+@safe pure unittest
+{
+    import mir.bignum.fixed: UInt;
+    import mir.bignum.fp: Fp;
+    import mir.ndslice.slice: sliced;
+    alias T = Fp!64;
+    alias S = FpMultivariateNormalRectangleStatus;
+    T[8] lo, hi, mean;
+    lo[] = T(true, long.max, UInt!64(0));
+    hi[] = T(false, long.max, UInt!64(0));
+    mean[] = T(0);
+    T[64] a;
+    a[] = T(0);
+    // Unit determinant, but the final pivot is about 2^-448.
+    enum ulong off = (1UL << 32) - 1;
+    foreach (i; 0 .. 7)
+    {
+        a[8 * i + i] = T(off * off + 1);
+        a[8 * i + i + 1] = T(off);
+    }
+    a[$ - 1] = T(1);
+    auto metric = covarianceView(a[].sliced(8, 8));
+    auto q = multivariateNormalRectangleProbability(lo, hi, mean, metric);
+    assert(q.status == S.unresolved && q.probability.isNaN);
+    auto empty = a[0 .. 0];
+    auto zero = covarianceView(empty.sliced(0, 0));
+    q = multivariateNormalRectangleProbability(empty, empty, empty, zero);
+    assert(q.status == S.exact && q.probability == T(1));
+}
+
+version(mir_stat_test_slow_numerics)
+@safe pure unittest
+{
+    import mir.bignum.fixed: UInt;
+    import mir.bignum.fp: Fp;
+    import mir.ndslice.slice: sliced;
+    alias T = Fp!128;
+    alias U = UInt!128;
+    auto variance = T(1);
+    variance.coefficient += 1;
+    T[4] a = [variance, T(1), T(1), variance];
+    T[2] lo = [T(1), T(0)], hi = [T(2), T(1)], mean = [T(0), T(0)];
+    // Integrate the correlation derivative of P(X > 1, Y < 1) from
+    // rho to one. The excluded finite-box tails are below the final ulp.
+    auto q = multivariateNormalRectangleProbability(lo, hi, mean, covarianceView(a[].sliced(2, 2)));
+    assert(q.probability == T(false, -194, U.fromHexString("c5b2c10c6a8a0c7b6708bb1250ad4ed7")));
+}
+
+version(mir_stat_test_fp_multivariate_normal)
+static if (size_t.sizeof == 4)
+@safe pure unittest
+{
+    import mir.bignum.fixed: UInt;
+    import mir.bignum.fp: Fp;
+    import mir.ndslice.slice: sliced;
+    alias T = Fp!32;
+    T[2] lo = [T(0), T(0)], hi = [T(false, long.max, UInt!32(0)), T(false, long.max, UInt!32(0))];
+    T[2] mean = [T(0), T(0)];
+    T[4] a = [T(1), T(0), T(0), T(1)];
+    auto q = multivariateNormalRectangleProbability(lo, hi, mean, covarianceView(a[].sliced(2, 2)));
+    assert(q.probability == T(false, -33, UInt!32(0x80000000)));
 }
 
 /// Whether the caller supplied a Cholesky factor.

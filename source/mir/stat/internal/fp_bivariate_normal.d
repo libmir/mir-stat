@@ -91,11 +91,24 @@ package(mir.stat) struct BivariateNormal(T : Fp!bits, uint bits)
 
     struct Coordinate
     {
-        T observation, mean, scale;
+        T observation, mean;
+        S scale;
+
+        this(T observation, T mean, T scale)
+        {
+            this(observation, mean, S.from(scale));
+        }
+
+        this(T observation, T mean, S scale)
+        {
+            this.observation = observation;
+            this.mean = mean;
+            this.scale = scale;
+        }
 
         V value() const
         {
-            return div(sub(B.term(observation), B.term(mean)), S.from(scale));
+            return div(sub(B.term(observation), B.term(mean)), scale);
         }
     }
 
@@ -104,7 +117,7 @@ package(mir.stat) struct BivariateNormal(T : Fp!bits, uint bits)
     // cancel, including a mean far below the working grid of its observation.
     static V linear(Coordinate x, Coordinate y, V weight, bool subtract)
     {
-        const sx = S.from(x.scale), sy = S.from(y.scale);
+        const sx = x.scale, sy = y.scale;
         V[4] terms = [mul(B.term(x.observation), sy), neg(mul(B.term(x.mean), sy)),
             times(mul(B.term(y.observation), sx), weight),
             neg(times(mul(B.term(y.mean), sx), weight))];
@@ -142,7 +155,7 @@ package(mir.stat) struct BivariateNormal(T : Fp!bits, uint bits)
         if (rate.present) rate.value.exponent -= 2;
 
         auto denom = S.from(guardedPi!(B.work)()).multiply(scaledSqrt(plus.multiply(minus), false))
-            .multiply(S.from(x.scale)).multiply(S.from(y.scale));
+            .multiply(x.scale).multiply(y.scale);
         denom.exponent += 1;
         static if (logarithmic)
         {
@@ -202,7 +215,7 @@ package(mir.stat) struct BivariateNormal(T : Fp!bits, uint bits)
         V width() const
         {
             if (lo.observation.isInfinity || hi.observation.isInfinity) return V.init;
-            return div(sub(B.term(hi.observation), B.term(lo.observation)), S.from(lo.scale));
+            return div(sub(B.term(hi.observation), B.term(lo.observation)), lo.scale);
         }
     }
 
@@ -553,13 +566,11 @@ package(mir.stat) struct BivariateNormal(T : Fp!bits, uint bits)
 
     // An origin quadrant subtends angle 2*atan(sqrt((1-|r|)/(1+|r|)))
     // or its supplement in the plane of two independent standard normals.
-    static T quadrant(T rho, bool opposite)
+    static T quadrant(S edge, bool opposite)
     {
         import mir.stat.internal.fp_cauchy: cauchyTail;
         alias G = Fp!(bits + 64);
         const one = pos(number(1));
-        const r = B.term(rho);
-        const edge = scaledSqrt(sub(one, r).value.divide(add(one, r).value), false);
         const angle = cauchyTail!true(G(1), G(0), edge.finish!(bits + 64));
         const q = pos(S.from(angle));
         return finish(opposite ? q : sub(pos(half(one.value)), q));
@@ -600,17 +611,28 @@ package(mir.stat) struct BivariateNormal(T : Fp!bits, uint bits)
         }
         auto m = Marginal.make();
         if (position(rho, T(1)) == 0) return finish(intersection(m, x, y));
+        const r = B.term(rho);
+        if (!r.present)
+            return finish(times(m.mass(end(x.lo), end(x.hi), x.width),
+                m.mass(end(y.lo), end(y.hi), y.width)));
+        const one = pos(number(1));
+        const s = scaledSqrt(sub(one, r).value.multiply(add(one, r).value), false);
+        return nonsingularProbability(m, x, y, r, s, panelBudget);
+    }
+
+    // r is the nonzero magnitude after reflection; s is the conditional standard
+    // deviation. Covariance callers supply s from the determinant so it
+    // survives even when the correlation rounds to one.
+    static T nonsingularProbability(Marginal m, Axis x, Axis y, V r, S s, uint panelBudget)
+    {
         const sides = quadrantSide(x) * quadrantSide(y);
-        if (sides && rho.coefficient) return quadrant(rho, sides < 0);
+        if (sides)
+            return quadrant(s.divide(add(pos(number(1)), r).value), sides < 0);
         const mx = m.mass(end(x.lo), end(x.hi), x.width);
         const my = m.mass(end(y.lo), end(y.hi), y.width);
         if (!mx.present || !my.present) return T(0);
-        if (!rho.coefficient) return finish(times(mx, my));
         if (x.lo.observation.isInfinity && x.hi.observation.isInfinity) return finish(my);
         if (y.lo.observation.isInfinity && y.hi.observation.isInfinity) return finish(mx);
-        const one = pos(number(1));
-        const r = B.term(rho);
-        const s = scaledSqrt(sub(one, r).value.multiply(add(one, r).value), false);
         // Use the narrower finite axis as the integration variable. Even
         // if its endpoints round together its width is available directly.
         const wx = x.width, wy = y.width;
