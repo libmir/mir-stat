@@ -124,6 +124,20 @@ package(mir.stat) auto factorDensity(bool logarithmic, X, C, M)(scope X x, scope
         }
     }
 
+    return finishDensity!(logarithmic, precision, bits)(n, determinantRoot, squares, rateError, guard);
+}
+
+// Keep the normalizer and squared distance at working precision. absoluteError
+// bounds the caller's estimated contribution to the error in the log density.
+private Fp!bits finishDensity(bool logarithmic, bool precision, uint bits)(
+    size_t n, ShapeTransform!(bits).S determinantRoot, ShapeTransform!(bits).Term squares,
+    ShapeTransform!(bits).Term absoluteError, uint guard) @safe pure nothrow @nogc
+{
+    alias T = Fp!bits;
+    alias B = ShapeTransform!bits;
+    alias S = B.S;
+    alias Term = B.Term;
+    const nan = T(false, long.max, UInt!bits(1));
     auto twicePi = S.from(guardedPi!(B.work)());
     twicePi.exponent += 1;
     auto normalizer = scaledSqrt(twicePi, false).power(n);
@@ -145,8 +159,8 @@ package(mir.stat) auto factorDensity(bool logarithmic, X, C, M)(scope X x, scope
     if (squares.present && squares.value.exponent > errorExponent) errorExponent = squares.value.exponent;
     errorExponent += guard;
     errorExponent -= B.work;
-    if (rateError.present && rateError.value.exponent > errorExponent)
-        errorExponent = rateError.value.exponent;
+    if (absoluteError.present && absoluteError.value.exponent > errorExponent)
+        errorExponent = absoluteError.value.exponent;
     errorExponent += 1;
     static if (logarithmic)
     {
@@ -190,4 +204,180 @@ package(mir.stat) auto factorDensity(bool logarithmic, X, C, M)(scope X x, scope
         if (!result.negative) magnitude = S.from(T(1)).divide(magnitude);
         return addOffset!bits(T(0), magnitude, false);
     }
+}
+
+// Absolute errors follow the scaled signed values through elimination. Each
+// elementary operation allows several working ulps for coefficient rounding.
+private struct GuardedEntry(uint bits)
+{
+    alias B = ShapeTransform!bits;
+    alias Term = B.Term;
+    Term value, error;
+
+    @safe pure nothrow @nogc:
+
+    static GuardedEntry exact(Fp!bits x)
+    {
+        return GuardedEntry(B.term(x));
+    }
+
+    static Term product(Term a, Term b)
+    {
+        return a.present && b.present ?
+            Term(a.value.multiply(b.value), a.negative ^ b.negative, true) : Term.init;
+    }
+
+    static Term magnitude(Term t)
+    {
+        t.negative = false;
+        return t;
+    }
+
+    // Round the positive radius outward. Its coefficient is normalized, so
+    // adding two units covers a rounded sum/product/quotient and the one
+    // additional rounding when converting back to working precision.
+    static Term outward(Term t)
+    {
+        if (!t.present) return t;
+        auto c = t.value.fraction.coefficient.toSize!(B.work + 64);
+        c += 2;
+        auto s = B.S.from(Fp!(B.work + 64)(c));
+        s.exponent += t.value.exponent - exponentBias - B.work;
+        return Term(s, false, true);
+    }
+
+    static Term boundSum(Term a, Term b)
+    {
+        if (!a.present) return b;
+        if (!b.present) return a;
+        return outward(B.combine(a, b));
+    }
+
+    static Term rounding(Term t)
+    {
+        if (t.present) t.value.exponent -= B.work - 4;
+        return magnitude(t);
+    }
+
+    GuardedEntry add(GuardedEntry b, bool subtract = false)
+    {
+        if (subtract) b.value.negative = !b.value.negative;
+        const v = B.combine(value, b.value);
+        return GuardedEntry(v, boundSum(boundSum(error, b.error), rounding(v)));
+    }
+
+    GuardedEntry multiply(GuardedEntry b) const
+    {
+        const v = product(value, b.value);
+        auto e = boundSum(outward(product(magnitude(value), b.error)),
+            outward(product(magnitude(b.value), error)));
+        e = boundSum(e, outward(product(error, b.error)));
+        return GuardedEntry(v, boundSum(e, rounding(v)));
+    }
+
+    // A positive lower endpoint establishes that the exact pivot is
+    // positive. Halving the computed endpoint covers its own rounding.
+    Term pivotLowerBound() const
+    {
+        if (!value.present || value.negative) return Term.init;
+        if (!error.present) return value;
+        const lower = B.combine(value, Term(error.value, true, true));
+        if (!lower.present || lower.negative) return Term.init;
+        Term bound = lower;
+        bound.value.exponent -= 1;
+        return bound;
+    }
+
+    GuardedEntry divide(GuardedEntry pivot, Term lower)
+    {
+        auto v = value;
+        if (v.present) v.value = v.value.divide(pivot.value.value);
+        // |a/b - q| <= (e_a + |q| e_b + |a - q b|) / lower.
+        auto e = boundSum(error, outward(product(magnitude(v), pivot.error)));
+        e = boundSum(e, outward(product(rounding(v), pivot.value)));
+        if (e.present) e = outward(Term(e.value.divide(lower.value), false, true));
+        return GuardedEntry(v, e);
+    }
+}
+
+package(mir.stat) auto rawDensity(bool logarithmic, X, C, M)(scope X x, scope C mean, scope auto ref M metric)
+{
+    import core.bitop: bsr;
+    import mir.exception: enforce;
+    import std.traits: TemplateArgsOf;
+    alias T = Element!X;
+    enum bits = TemplateArgsOf!T[0];
+    alias E = GuardedEntry!bits;
+    alias B = E.B;
+    alias S = B.S;
+    alias Term = E.Term;
+    enum precision = M.form == CovarianceRepresentation.inverseCovariance;
+    auto matrix = metric.storage.asView;
+    const n = x.length;
+    assert(mean.length == n && matrix.length!0 == n && matrix.length!1 == n,
+        "observation, mean and matrix dimensions must agree");
+    if (!n) return T(logarithmic ? 0 : 1);
+
+    // Column i stores D[i] followed by the multipliers L[j,i]. In the
+    // trailing columns, keep the Schur complement at working precision.
+    auto columns = new E[][n];
+    foreach (i; 0 .. n)
+    {
+        columns[i] = new E[n - i];
+        foreach (j; i .. n)
+        {
+            static if (M.triangle == TrianglePolicy.lower) const a = matrix[j, i];
+            else const a = matrix[i, j];
+            enforce!"Cholesky factorization failed"(!a.isSpecial);
+            columns[i][j - i] = E.exact(a);
+        }
+    }
+    auto determinant = S.from(T(1));
+    Term logError;
+    foreach (i, col; columns)
+    {
+        const pivot = col[0];
+        const lower = pivot.pivotLowerBound;
+        enforce!"Cholesky factorization failed"(lower.present);
+        determinant = determinant.multiply(pivot.value.value);
+        if (pivot.error.present)
+        {
+            // Bound the log determinant contribution by integrating
+            // 1/(2x) down to the positive lower endpoint.
+            auto relative = pivot.error.value.divide(lower.value);
+            relative.exponent -= 1;
+            logError = E.boundSum(logError, E.outward(Term(relative, false, true)));
+        }
+        foreach (j; i + 1 .. n)
+        {
+            const multiplier = col[j - i].divide(pivot, lower);
+            foreach (k; j .. n)
+                columns[j][k - j] = columns[j][k - j].add(multiplier.multiply(col[k - i]), true);
+            col[j - i] = multiplier;
+        }
+    }
+
+    auto z = new E[n];
+    foreach (i; 0 .. n)
+    {
+        if (x[i].isSpecial || mean[i].isSpecial) return T(false, long.max, UInt!bits(1));
+        z[i] = E.exact(x[i]).add(E.exact(mean[i]), true);
+    }
+    E squares;
+    foreach (i, col; columns)
+    {
+        auto row = z[i];
+        foreach (j; i + 1 .. n)
+        {
+            static if (precision) row = row.add(col[j - i].multiply(z[j]));
+            else z[j] = z[j].add(col[j - i].multiply(row), true);
+        }
+        auto square = row.multiply(row);
+        static if (precision) square = square.multiply(col[0]);
+        else square = square.divide(col[0], col[0].pivotLowerBound);
+        squares = squares.add(square);
+    }
+    if (squares.error.present) squares.error.value.exponent -= 1;
+    return finishDensity!(logarithmic, precision, bits)(n, scaledSqrt(determinant, false),
+        squares.value, E.boundSum(logError, squares.error), 2 * (bsr(n) + 1) + 16);
 }
