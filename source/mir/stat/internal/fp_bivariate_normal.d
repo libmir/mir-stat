@@ -566,14 +566,14 @@ package(mir.stat) struct BivariateNormal(T : Fp!bits, uint bits)
 
     // An origin quadrant subtends angle 2*atan(sqrt((1-|r|)/(1+|r|)))
     // or its supplement in the plane of two independent standard normals.
-    static T quadrant(S edge, bool opposite)
+    static V quadrant(S edge, bool opposite)
     {
         import mir.stat.internal.fp_cauchy: cauchyTail;
         alias G = Fp!(bits + 64);
         const one = pos(number(1));
         const angle = cauchyTail!true(G(1), G(0), edge.finish!(bits + 64));
         const q = pos(S.from(angle));
-        return finish(opposite ? q : sub(pos(half(one.value)), q));
+        return opposite ? q : sub(pos(half(one.value)), q);
     }
 
     static int quadrantSide(Axis a)
@@ -617,22 +617,25 @@ package(mir.stat) struct BivariateNormal(T : Fp!bits, uint bits)
                 m.mass(end(y.lo), end(y.hi), y.width)));
         const one = pos(number(1));
         const s = scaledSqrt(sub(one, r).value.multiply(add(one, r).value), false);
-        return nonsingularProbability(m, x, y, r, s, panelBudget);
+        bool resolved;
+        auto mass = nonsingularMass(m, x, y, r, s, panelBudget, resolved);
+        return resolved ? finish(mass) : nan();
     }
 
     // r is the nonzero magnitude after reflection; s is the conditional standard
     // deviation. Covariance callers supply s from the determinant so it
     // survives even when the correlation rounds to one.
-    static T nonsingularProbability(Marginal m, Axis x, Axis y, V r, S s, uint panelBudget)
+    static V nonsingularMass(Marginal m, Axis x, Axis y, V r, S s, uint panelBudget, out bool resolved)
     {
+        resolved = true;
         const sides = quadrantSide(x) * quadrantSide(y);
         if (sides)
             return quadrant(s.divide(add(pos(number(1)), r).value), sides < 0);
         const mx = m.mass(end(x.lo), end(x.hi), x.width);
         const my = m.mass(end(y.lo), end(y.hi), y.width);
-        if (!mx.present || !my.present) return T(0);
-        if (x.lo.observation.isInfinity && x.hi.observation.isInfinity) return finish(my);
-        if (y.lo.observation.isInfinity && y.hi.observation.isInfinity) return finish(mx);
+        if (!mx.present || !my.present) return V.init;
+        if (x.lo.observation.isInfinity && x.hi.observation.isInfinity) return my;
+        if (y.lo.observation.isInfinity && y.hi.observation.isInfinity) return mx;
         // Use the narrower finite axis as the integration variable. Even
         // if its endpoints round together its width is available directly.
         const wx = x.width, wy = y.width;
@@ -661,15 +664,19 @@ package(mir.stat) struct BivariateNormal(T : Fp!bits, uint bits)
             integral.sum = V.init;
             const ok = useDirect ? direct(integral, x, y, r, s, limit) :
                 residual(integral, x, y, r, s, limit);
-            if (!ok) return nan();
+            if (!ok)
+            {
+                resolved = false;
+                return V.init;
+            }
             if (useDirect && !x.lo.observation.isInfinity && !x.hi.observation.isInfinity &&
                 cmp(x.lo.value, neg(pos(limit))) >= 0 && cmp(x.hi.value, pos(limit)) <= 0)
-                return finish(integral.sum);
+                return integral.sum;
             // Both omitted tails together are <= exp(-limit^2/2).
             const outside = decay(pos(half(limit.multiply(limit))));
             if (!outside.present || outside.value.exponent + (1UL << 63) + 32 < exponentBias ||
                 (integral.sum.present && outside.value.exponent + bits + 80 < integral.sum.value.exponent))
-                return finish(integral.sum);
+                return integral.sum;
             limit.exponent += 1;
         }
     }
