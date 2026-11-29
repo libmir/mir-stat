@@ -1,5 +1,5 @@
 name "weighted-quantile-benchmark"
-description "Compare frequency-weighted quantile query workloads"
+description "Compare weighted quantile query workloads"
 license "Apache-2.0"
 targetType "executable"
 targetPath "../../build/benchmarks"

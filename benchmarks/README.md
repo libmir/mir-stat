@@ -306,4 +306,4 @@ generation, allocation, and reference checks are excluded from timings.
 
 ## Weighted quantiles
 
-[Compare scalar calls, a batch, and reusable weighted tables](weighted-quantiles/README.md) for clustered, random, or evenly spaced frequency-quantile queries.
+[Compare scalar calls, a batch, and reusable weighted tables](weighted-quantiles/README.md) for clustered, random, or evenly spaced queries with frequency or relative weights.
