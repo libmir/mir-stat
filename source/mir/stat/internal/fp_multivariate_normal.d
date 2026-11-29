@@ -46,7 +46,7 @@ private struct Component(uint bits)
     }
 }
 
-package(mir.stat) auto factorDensity(bool logarithmic, X, C, M)(scope X x, scope C mean, scope auto ref M metric)
+package(mir.stat) auto factorDensity(bool logarithmic, bool batch = false, X, C, M)(scope X x, scope C mean, scope auto ref M metric)
 {
     alias T = Element!X;
     import std.traits: TemplateArgsOf;
@@ -54,27 +54,67 @@ package(mir.stat) auto factorDensity(bool logarithmic, X, C, M)(scope X x, scope
     alias Row = Component!bits;
     alias B = Row.B;
     alias S = B.S;
-    alias Term = B.Term;
     enum precision = M.form == CovarianceRepresentation.inverseCovarianceCholesky;
     enum lower = M.triangle == TrianglePolicy.lower;
-    const n = x.length;
+    const n = mean.length;
     auto factor = metric.storage.asView;
-    assert(mean.length == n && factor.length!0 == n && factor.length!1 == n,
+    assert(x.length!0 == n && factor.length!0 == n && factor.length!1 == n,
         "observation, mean and factor dimensions must agree");
-    if (!n) return T(logarithmic ? 0 : 1);
+    static if (batch) auto values = new T[x.length!1];
+    if (!n)
+    {
+        static if (batch)
+        {
+            values[] = T(logarithmic ? 0 : 1);
+            return values;
+        }
+        else return T(logarithmic ? 0 : 1);
+    }
 
     const nan = T(false, long.max, UInt!bits(1));
-    auto rows = new Row[n];
+
     auto determinantRoot = S.from(T(1));
+    foreach (i; 0 .. n)
+    {
+        const diagonal = factor[i, i];
+        if (diagonal.isSpecial || diagonal.sign || !diagonal.coefficient)
+        {
+            static if (batch)
+            {
+                values[] = nan;
+                return values;
+            }
+            else return nan;
+        }
+        determinantRoot = determinantRoot.multiply(S.from(diagonal));
+    }
+
+    const peak = densityPeak!(precision, bits)(n, determinantRoot);
+    auto rows = new Row[n];
+    static if (batch)
+    {
+        foreach (j, ref v; values)
+            v = factorObservation!(logarithmic, precision, lower, bits)(x[0 .. $, j], mean, factor, peak, rows);
+        return values;
+    }
+    else return factorObservation!(logarithmic, precision, lower, bits)(x, mean, factor, peak, rows);
+}
+
+private Fp!bits factorObservation(bool logarithmic, bool precision, bool lower, uint bits, X, C, F)(
+    scope X x, scope C mean, scope F factor, ShapeTransform!(bits).Term peak, scope Component!(bits)[] rows)
+{
+    alias Row = Component!bits;
+    alias B = Row.B;
+    alias S = B.S;
+    alias Term = B.Term;
+    alias T = Fp!bits;
+    const n = rows.length;
+    const nan = T(false, long.max, UInt!bits(1));
     foreach (i; 0 .. n)
     {
         if (x[i].isSpecial || mean[i].isSpecial) return nan;
         rows[i] = Row.centered(x[i], mean[i]);
-        const diagonal = factor[i, i];
-        if (diagonal.isSpecial || diagonal.sign || !diagonal.coefficient) return nan;
-        determinantRoot = determinantRoot.multiply(S.from(diagonal));
     }
-
     // Allow for rounding within each row and propagation through the solve.
     import core.bitop: bsr;
     const guard = 2 * (bsr(n) + 1) + 16;
@@ -124,13 +164,27 @@ package(mir.stat) auto factorDensity(bool logarithmic, X, C, M)(scope X x, scope
         }
     }
 
-    return finishDensity!(logarithmic, precision, bits)(n, determinantRoot, squares, rateError, guard);
+    return finishDensity!(logarithmic, bits)(peak, squares, rateError, guard);
+}
+
+private auto densityPeak(bool precision, uint bits)(size_t n, ShapeTransform!(bits).S determinantRoot)
+{
+    alias B = ShapeTransform!bits;
+    alias S = B.S;
+    alias Term = B.Term;
+    auto twicePi = S.from(guardedPi!(B.work)());
+    twicePi.exponent += 1;
+    auto normalizer = scaledSqrt(twicePi, false).power(n);
+    static if (precision) normalizer = normalizer.divide(determinantRoot);
+    else normalizer = normalizer.multiply(determinantRoot);
+    const logNorm = B.logarithm(normalizer);
+    return logNorm.coefficient ? Term(S.from(logNorm), !logNorm.sign, true) : Term.init;
 }
 
 // Keep the normalizer and squared distance at working precision. absoluteError
 // bounds the caller's estimated contribution to the error in the log density.
-private Fp!bits finishDensity(bool logarithmic, bool precision, uint bits)(
-    size_t n, ShapeTransform!(bits).S determinantRoot, ShapeTransform!(bits).Term squares,
+private Fp!bits finishDensity(bool logarithmic, uint bits)(
+    ShapeTransform!(bits).Term peak, ShapeTransform!(bits).Term squares,
     ShapeTransform!(bits).Term absoluteError, uint guard) @safe pure nothrow @nogc
 {
     alias T = Fp!bits;
@@ -138,13 +192,6 @@ private Fp!bits finishDensity(bool logarithmic, bool precision, uint bits)(
     alias S = B.S;
     alias Term = B.Term;
     const nan = T(false, long.max, UInt!bits(1));
-    auto twicePi = S.from(guardedPi!(B.work)());
-    twicePi.exponent += 1;
-    auto normalizer = scaledSqrt(twicePi, false).power(n);
-    static if (precision) normalizer = normalizer.divide(determinantRoot);
-    else normalizer = normalizer.multiply(determinantRoot);
-    const logNorm = B.logarithm(normalizer);
-    const peak = logNorm.coefficient ? Term(S.from(logNorm), !logNorm.sign, true) : Term.init;
     if (squares.present)
     {
         squares.value.exponent -= 1;
@@ -300,9 +347,8 @@ private struct GuardedEntry(uint bits)
     }
 }
 
-package(mir.stat) auto rawDensity(bool logarithmic, X, C, M)(scope X x, scope C mean, scope auto ref M metric, out size_t failedPivot)
+package(mir.stat) auto rawDensity(bool logarithmic, bool batch = false, X, C, M)(scope X x, scope C mean, scope auto ref M metric, out size_t failedPivot)
 {
-    import core.bitop: bsr;
     import std.traits: TemplateArgsOf;
     alias T = Element!X;
     enum bits = TemplateArgsOf!T[0];
@@ -312,10 +358,19 @@ package(mir.stat) auto rawDensity(bool logarithmic, X, C, M)(scope X x, scope C 
     alias Term = E.Term;
     enum precision = M.form == CovarianceRepresentation.inverseCovariance;
     auto matrix = metric.storage.asView;
-    const n = x.length;
-    assert(mean.length == n && matrix.length!0 == n && matrix.length!1 == n,
+    const n = mean.length;
+    assert(x.length!0 == n && matrix.length!0 == n && matrix.length!1 == n,
         "observation, mean and matrix dimensions must agree");
-    if (!n) return T(logarithmic ? 0 : 1);
+    if (!n)
+    {
+        static if (batch)
+        {
+            auto values = new T[x.length!1];
+            values[] = T(logarithmic ? 0 : 1);
+            return values;
+        }
+        else return T(logarithmic ? 0 : 1);
+    }
 
     // Column i stores D[i] followed by the multipliers L[j,i]. In the
     // trailing columns, keep the Schur complement at working precision.
@@ -347,7 +402,8 @@ package(mir.stat) auto rawDensity(bool logarithmic, X, C, M)(scope X x, scope C 
         if (!lower.present)
         {
             failedPivot = i + 1;
-            return T(false, long.max, UInt!bits(1));
+            static if (batch) return (T[]).init;
+            else return T(false, long.max, UInt!bits(1));
         }
         determinant = determinant.multiply(pivot.value.value);
         if (pivot.error.present)
@@ -370,10 +426,30 @@ package(mir.stat) auto rawDensity(bool logarithmic, X, C, M)(scope X x, scope C 
     if (leading < n)
     {
         failedPivot = leading + 1;
-        return T(false, long.max, UInt!bits(1));
+        static if (batch) return (T[]).init;
+        else return T(false, long.max, UInt!bits(1));
     }
 
+    const peak = densityPeak!(precision, bits)(n, scaledSqrt(determinant, false));
     auto z = new E[n];
+    static if (batch)
+    {
+        auto values = new T[x.length!1];
+        foreach (j, ref v; values)
+            v = rawObservation!(logarithmic, precision, bits)(x[0 .. $, j], mean, columns, peak, logError, z);
+        return values;
+    }
+    else return rawObservation!(logarithmic, precision, bits)(x, mean, columns, peak, logError, z);
+}
+
+private Fp!bits rawObservation(bool logarithmic, bool precision, uint bits, X, C)(scope X x, scope C mean,
+    scope GuardedEntry!(bits)[][] columns, ShapeTransform!(bits).Term peak,
+    ShapeTransform!(bits).Term logError, scope GuardedEntry!(bits)[] z)
+{
+    import core.bitop: bsr;
+    alias T = Fp!bits;
+    alias E = GuardedEntry!bits;
+    const n = z.length;
     foreach (i; 0 .. n)
     {
         if (x[i].isSpecial || mean[i].isSpecial) return T(false, long.max, UInt!bits(1));
@@ -394,6 +470,6 @@ package(mir.stat) auto rawDensity(bool logarithmic, X, C, M)(scope X x, scope C 
         squares = squares.add(square);
     }
     if (squares.error.present) squares.error.value.exponent -= 1;
-    return finishDensity!(logarithmic, precision, bits)(n, scaledSqrt(determinant, false),
+    return finishDensity!(logarithmic, bits)(peak,
         squares.value, E.boundSum(logError, squares.error), 2 * (bsr(n) + 1) + 16);
 }
