@@ -14,6 +14,9 @@ bounds for each standardized coordinate. $(LREF bivariateNormalRectangleProbabil
 accepts bounds in the original measurement units. At perfect correlation the
 distribution is supported on a line and interval probabilities reduce to univariate calculations.
 
+The $(D Fp) densities support coefficient widths through 512 bits in native-word
+increments. Unresolved cancellation in the log density gives NaN.
+
 License: $(HTTP www.apache.org/licenses/LICENSE-2.0, Apache-2.0)
 Copyright: 2026 Mir Stat Authors.
 +/
@@ -23,7 +26,9 @@ private import mir.internal.utility: isFloatingPoint;
 private import mir.math.common: exp, fabs, log, sqrt;
 private import mir.math.constant: PI;
 private import mir.stat.constant: LOGSQRT2PI;
-private import mir.stat.internal.linearAlgebra.types: Element, vector;
+private import mir.stat.internal.linearAlgebra.types: asView, Element, vector;
+private import mir.bignum.fp: Fp;
+private import mir.stat.internal.fp_bivariate_normal: BivariateNormal;
 private import mir.stat.distribution.normal: normalCDF;
 
 @safe pure nothrow @nogc:
@@ -79,6 +84,38 @@ version(mir_stat_test)
 }
 
 /++
+Evaluate the log density for standardized coordinates with guarded $(D Fp) arithmetic.
+
+Params:
+    T = Supported $(D Fp) argument and result type through 512 bits.
+    x = First standardized coordinate.
+    y = Second standardized coordinate.
+    rho = Correlation strictly between -1 and 1.
+
+Returns:
+    The log density in the argument type. An infinite observation gives negative infinity.
+    NaN coordinates propagate.
++/
+T bivariateStandardNormalLPDF(T)(const T x, const T y, const T rho)
+    if (is(T == Fp!bits, size_t bits))
+    in (BivariateNormal!T.validCorrelation(rho, false))
+{
+    alias F = BivariateNormal!T;
+    alias C = F.Coordinate;
+    return F.density!true(C(x, T(0), T(1)), C(y, T(0), T(1)), rho);
+}
+
+///
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fixed: UInt;
+    import mir.bignum.fp: Fp;
+    alias T = Fp!64;
+    assert(bivariateStandardNormalLPDF(T(0), T(0), T(0)) == T(true, -63, UInt!64(0xeb3f8e4325f5a535UL)));
+}
+
+/++
 Evaluate the joint density of two standardized normal observations.
 
 Params:
@@ -125,6 +162,38 @@ version(mir_stat_test)
         assert(fabs(bivariateStandardNormalLPDF(x[0], x[1], rho) - reference) < 1e-14);
         assert(fabs(bivariateStandardNormalPDF(x[0], x[1], rho) / exp(reference) - 1) < 1e-14);
     }
+}
+
+/++
+Evaluate the density for standardized coordinates with guarded $(D Fp) arithmetic.
+
+Params:
+    T = Supported $(D Fp) argument and result type through 512 bits.
+    x = First standardized coordinate.
+    y = Second standardized coordinate.
+    rho = Correlation strictly between -1 and 1.
+
+Returns:
+    The density in the argument type. An infinite observation gives zero.
+    NaN coordinates propagate.
++/
+T bivariateStandardNormalPDF(T)(const T x, const T y, const T rho)
+    if (is(T == Fp!bits, size_t bits))
+    in (BivariateNormal!T.validCorrelation(rho, false))
+{
+    alias F = BivariateNormal!T;
+    alias C = F.Coordinate;
+    return F.density!false(C(x, T(0), T(1)), C(y, T(0), T(1)), rho);
+}
+
+///
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fixed: UInt;
+    import mir.bignum.fp: Fp;
+    alias T = Fp!64;
+    assert(bivariateStandardNormalPDF(T(0), T(0), T(0)) == T(false, -66, UInt!64(0xa2f9836e4e44152aUL)));
 }
 
 /++
@@ -281,6 +350,45 @@ version(mir_stat_test)
 }
 
 /++
+Evaluate the log density in the original coordinates with guarded $(D Fp) arithmetic.
+
+Params:
+    P = Observation vector type.
+    point = Two observed coordinates.
+    M = Mean vector type.
+    S = Standard-deviation vector type.
+    mean = Two finite marginal means.
+    stdDev = Two positive finite marginal standard deviations.
+    R = Common $(D Fp) element type through 512 bits.
+    rho = Correlation strictly between -1 and 1.
+
+Returns:
+    The log density in the common element type. An infinite observation gives negative infinity.
+    NaN coordinates propagate.
++/
+Element!P bivariateNormalLPDF(P, M, S, R)(scope auto ref P point, scope auto ref M mean,
+    scope auto ref S stdDev, const R rho)
+    if (fpNormalVectors!(P, M, S) && is(R == Element!P))
+    in (BivariateNormal!(Element!P).validCorrelation(rho, false))
+    in (point.length == 2 && mean.length == 2 && stdDev.length == 2)
+{
+    alias T = Element!P;
+    alias F = BivariateNormal!T;
+    const axes = fpCoordinates(point, mean, stdDev);
+    return F.density!true(axes[0], axes[1], rho);
+}
+
+///
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fp: Fp;
+    alias T = Fp!64;
+    T[2] point = [T(2), T(3)], scale = [T(1), T(1)];
+    assert(bivariateNormalLPDF(point, point, scale, T(0)) == bivariateStandardNormalLPDF(T(0), T(0), T(0)));
+}
+
+/++
 Evaluate the joint density for a bivariate normal distribution.
 The vectors may independently be D arrays or one-dimensional Mir slices,
 including strided views. Coordinate order is the same in all three vectors.
@@ -344,6 +452,59 @@ version(mir_stat_test)
     tail[1] = double.nan;
     import std.math: isNaN;
     assert(isNaN(bivariateNormalPDF(tail, origin, scales, 0)));
+}
+
+/++
+Evaluate the density in the original coordinates with guarded $(D Fp) arithmetic.
+
+Params:
+    P = Observation vector type.
+    point = Two observed coordinates.
+    M = Mean vector type.
+    S = Standard-deviation vector type.
+    mean = Two finite marginal means.
+    stdDev = Two positive finite marginal standard deviations.
+    R = Common $(D Fp) element type through 512 bits.
+    rho = Correlation strictly between -1 and 1.
+
+Returns:
+    The density in the common element type. An infinite observation gives zero.
+    NaN coordinates propagate.
++/
+Element!P bivariateNormalPDF(P, M, S, R)(scope auto ref P point, scope auto ref M mean,
+    scope auto ref S stdDev, const R rho)
+    if (fpNormalVectors!(P, M, S) && is(R == Element!P))
+    in (BivariateNormal!(Element!P).validCorrelation(rho, false))
+    in (point.length == 2 && mean.length == 2 && stdDev.length == 2)
+{
+    alias T = Element!P;
+    alias F = BivariateNormal!T;
+    const axes = fpCoordinates(point, mean, stdDev);
+    return F.density!false(axes[0], axes[1], rho);
+}
+
+///
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fp: Fp;
+    alias T = Fp!64;
+    T[2] point = [T(2), T(3)], scale = [T(1), T(1)];
+    assert(bivariateNormalPDF(point, point, scale, T(0)) == bivariateStandardNormalPDF(T(0), T(0), T(0)));
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fixed: UInt;
+    alias T = Fp!64;
+    T[2] mean = [T(5), T(-3)], scale = [T(2), T(4)], point = [T(6.5), T(-5)];
+    // The standardized point is (3/4, -1/2). Evaluate its joint density
+    // divided by 8 and its natural logarithm before rounding to 64 bits.
+    assert(bivariateNormalPDF(point, mean, scale, T(0.25)) ==
+        T(false, -70, UInt!64(0xc57cede0dfba4325UL)));
+    assert(bivariateNormalLPDF(point, mean, scale, T(0.25)) ==
+        T(true, -61, UInt!64(0x8d6364136f58a796UL)));
 }
 
 /++
@@ -660,6 +821,48 @@ version(mir_stat_test)
         mean[1] = 2;
         assert(fabs(prob(lower, upper, mean, sd, -1) / halfMass - 1) < 8 * T.epsilon);
     }
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.bignum.fixed: UInt;
+    alias T = Fp!64;
+    alias U = UInt!64;
+    const r = T(false, -64, U.max);
+    const nextOne = T(false, -63, UInt!64(0x8000000000000001UL));
+    // Evaluate the quadratic form and its logarithm at the represented dyadics.
+    assert(bivariateStandardNormalPDF(T(1), nextOne, r) == T(false, -35, UInt!64(0x8bcb35199c571ffdUL)));
+    assert(bivariateStandardNormalLPDF(T(1), nextOne, r) == T(false, -59, UInt!64(0x9bf856b3c028e172UL)));
+
+    alias F = BivariateNormal!T;
+    const inf = F.infinity(false);
+    T[2] zero = [T(0), T(0)], scale = [T(false, 20000, UInt!64(1)), T(false, 20000, UInt!64(1))];
+    assert(bivariateNormalPDF(zero, zero, scale, T(0.5)) == T(false, -40066, UInt!64(0xbc2fda9ee6e0d1c1UL)));
+    assert(bivariateStandardNormalPDF(inf, T(0), r) == T(0));
+    assert(bivariateStandardNormalLPDF(T(0), inf, r) == F.infinity(true));
+    assert(bivariateStandardNormalPDF(inf, F.nan(), r).isNaN);
+}
+
+private enum fpVector(A) = is(typeof(A.init.asView)) && typeof(A.init.asView).N == 1 &&
+    is(Element!A == Fp!bits, size_t bits);
+
+private enum fpNormalVectors(P, M, S) = fpVector!P && fpVector!M && fpVector!S &&
+    is(Element!P == Element!M) && is(Element!P == Element!S);
+
+private auto fpCoordinates(P, M, S)(scope auto ref P point, scope auto ref M mean,
+    scope auto ref S stdDev)
+{
+    alias C = BivariateNormal!(Element!P).Coordinate;
+    C[2] result;
+    foreach (i; 0 .. 2)
+    {
+        assert(!mean[i].isSpecial, "means must be finite");
+        assert(!stdDev[i].isSpecial && !stdDev[i].sign && stdDev[i].coefficient,
+            "standard deviations must be positive and finite");
+        result[i] = C(point[i], mean[i], stdDev[i]);
+    }
+    return result;
 }
 
 private enum bivariateVectors(P, M, S) = vector!P && vector!M && vector!S &&
