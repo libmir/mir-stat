@@ -1483,7 +1483,10 @@ Element!X multivariateNormalLPDF(X, C, M)(
     scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
     if (fpDensityInputs!(X, C, M) && !prepared!(M.form))
 {
-    return rawDensity!true(x.asView, mean.asView, metric);
+    import mir.exception: enforce;
+    auto result = tryMultivariateNormalLPDF(x, mean, metric);
+    enforce!"Cholesky factorization failed"(result.failedPivot == 0);
+    return result.logDensity;
 }
 
 /// Evaluate one observation using the selected triangle of a raw matrix.
@@ -3095,10 +3098,19 @@ Returns:
 +/
 MultivariateNormalLPDFResult!(Element!X) tryMultivariateNormalLPDF(X, C, M)(
     scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
-    if (isCovarianceMetric!M && !prepared!(M.form) && compatible!(X, C, typeof(metric.storage)))
+    if (isCovarianceMetric!M && !prepared!(M.form) && (compatible!(X, C, typeof(metric.storage)) || fpDensityInputs!(X, C, M)))
 {
-    int allocator;
-    return evaluate!(Allocation.gc, true)(allocator, x.asView, mean.asView, metric);
+    static if (fpDensityInputs!(X, C, M))
+    {
+        typeof(return) result;
+        result.logDensity = rawDensity!true(x.asView, mean.asView, metric, result.failedPivot);
+        return result;
+    }
+    else
+    {
+        int allocator;
+        return evaluate!(Allocation.gc, true)(allocator, x.asView, mean.asView, metric);
+    }
 }
 
 /// The first diagonal gives a factor entry of 2. The second pivot is 1 - (2/2) * (2/2) = 0.
@@ -3111,6 +3123,34 @@ version(mir_stat_test_multivariate_normal)
     double[4] covariance = [4, 2, double.nan, 1];
     const result = tryMultivariateNormalLPDF(x[], mean[], covarianceView(covariance[].sliced(2, 2)));
     assert(result.failedPivot == 2 && isNaN(result.logDensity));
+}
+
+version(mir_stat_test_multivariate_normal)
+@safe pure nothrow unittest
+{
+    import mir.bignum.fp: Fp;
+    import mir.bignum.fixed: UInt;
+    import mir.ndslice.slice: sliced;
+    alias T = Fp!64;
+    T[2] x = [T(1), T(2)], mean = [T(0), T(0)];
+    T[4] a = [T(4), T(2), T(0), T(1)];
+    auto metric = covarianceView(a[].sliced(2, 2));
+    auto result = tryMultivariateNormalLPDF(x, mean, metric);
+    assert(result.failedPivot == 2 && result.logDensity.isNaN);
+    T[3] z = [T(0), T(0), T(0)];
+    const nan = T(false, long.max, UInt!64(1));
+    // The second Schur pivot is zero before the nonfinite third row.
+    T[9] lower = [T(4), T(0), T(0), T(2), T(1), T(0), nan, T(0), T(1)];
+    auto mixed = covarianceView!(TrianglePolicy.lower)(lower[].sliced(3, 3));
+    assert(tryMultivariateNormalLPDF(z, z, mixed).failedPivot == 2);
+    lower[4] = T(2);
+    assert(tryMultivariateNormalLPDF(z, z, mixed).failedPivot == 3);
+    lower[4] = nan;
+    assert(tryMultivariateNormalLPDF(z, z, mixed).failedPivot == 2);
+    a[3] = T(5);
+    x[0] = T(false, long.max, UInt!64(1));
+    result = tryMultivariateNormalLPDF(x, mean, metric);
+    assert(result.failedPivot == 0 && result.logDensity.isNaN);
 }
 
 /++
@@ -3438,7 +3478,10 @@ Element!X multivariateNormalPDF(X, C, M)(
     scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
     if (fpDensityInputs!(X, C, M) && !prepared!(M.form))
 {
-    return rawDensity!false(x.asView, mean.asView, metric);
+    import mir.exception: enforce;
+    auto result = tryMultivariateNormalPDF(x, mean, metric);
+    enforce!"Cholesky factorization failed"(result.failedPivot == 0);
+    return result.density;
 }
 
 /// Evaluate one observation using the selected triangle of a raw matrix.
@@ -4914,9 +4957,18 @@ Returns:
 +/
 MultivariateNormalPDFResult!(Element!X) tryMultivariateNormalPDF(X, C, M)(
     scope auto ref X x, scope auto ref C mean, scope auto ref M metric)
-    if (isCovarianceMetric!M && !prepared!(M.form) && compatible!(X, C, typeof(metric.storage)))
+    if (isCovarianceMetric!M && !prepared!(M.form) && (compatible!(X, C, typeof(metric.storage)) || fpDensityInputs!(X, C, M)))
 {
-    return densityResult(tryMultivariateNormalLPDF(x, mean, metric));
+    static if (fpDensityInputs!(X, C, M))
+    {
+        typeof(return) result;
+        result.density = rawDensity!false(x.asView, mean.asView, metric, result.failedPivot);
+        return result;
+    }
+    else
+    {
+        return densityResult(tryMultivariateNormalLPDF(x, mean, metric));
+    }
 }
 
 /// The first diagonal gives a factor entry of 2. The second pivot is 1 - (2/2) * (2/2) = 0.
@@ -4929,6 +4981,24 @@ version(mir_stat_test_multivariate_normal)
     double[4] covariance = [4, 2, double.nan, 1];
     const result = tryMultivariateNormalPDF(x[], mean[], covarianceView(covariance[].sliced(2, 2)));
     assert(result.failedPivot == 2 && isNaN(result.density));
+}
+
+version(mir_stat_test_multivariate_normal)
+@safe pure nothrow unittest
+{
+    import mir.bignum.fp: Fp;
+    import mir.bignum.fixed: UInt;
+    import mir.ndslice.slice: sliced;
+    alias T = Fp!64;
+    T[2] x = [T(1), T(2)], mean = [T(0), T(0)];
+    T[4] a = [T(4), T(2), T(0), T(1)];
+    auto metric = precisionView(a[].sliced(2, 2));
+    auto result = tryMultivariateNormalPDF(x, mean, metric);
+    assert(result.failedPivot == 2 && result.density.isNaN);
+    a[3] = T(5);
+    x[0] = T(false, long.max, UInt!64(1));
+    result = tryMultivariateNormalPDF(x, mean, metric);
+    assert(result.failedPivot == 0 && result.density.isNaN);
 }
 
 /++

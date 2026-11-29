@@ -300,10 +300,9 @@ private struct GuardedEntry(uint bits)
     }
 }
 
-package(mir.stat) auto rawDensity(bool logarithmic, X, C, M)(scope X x, scope C mean, scope auto ref M metric)
+package(mir.stat) auto rawDensity(bool logarithmic, X, C, M)(scope X x, scope C mean, scope auto ref M metric, out size_t failedPivot)
 {
     import core.bitop: bsr;
-    import mir.exception: enforce;
     import std.traits: TemplateArgsOf;
     alias T = Element!X;
     enum bits = TemplateArgsOf!T[0];
@@ -321,24 +320,35 @@ package(mir.stat) auto rawDensity(bool logarithmic, X, C, M)(scope X x, scope C 
     // Column i stores D[i] followed by the multipliers L[j,i]. In the
     // trailing columns, keep the Schur complement at working precision.
     auto columns = new E[][n];
-    foreach (i; 0 .. n)
+    // A nonfinite entry at (i,j) excludes the leading minor of order
+    // j+1. Earlier leading minors still need their positivity checks.
+    size_t leading = n;
+    for (size_t i = 0; i < leading; ++i)
     {
-        columns[i] = new E[n - i];
-        foreach (j; i .. n)
+        columns[i] = new E[leading - i];
+        foreach (j; i .. leading)
         {
             static if (M.triangle == TrianglePolicy.lower) const a = matrix[j, i];
             else const a = matrix[i, j];
-            enforce!"Cholesky factorization failed"(!a.isSpecial);
+            if (a.isSpecial)
+            {
+                leading = j;
+                break;
+            }
             columns[i][j - i] = E.exact(a);
         }
     }
     auto determinant = S.from(T(1));
     Term logError;
-    foreach (i, col; columns)
+    foreach (i, col; columns[0 .. leading])
     {
         const pivot = col[0];
         const lower = pivot.pivotLowerBound;
-        enforce!"Cholesky factorization failed"(lower.present);
+        if (!lower.present)
+        {
+            failedPivot = i + 1;
+            return T(false, long.max, UInt!bits(1));
+        }
         determinant = determinant.multiply(pivot.value.value);
         if (pivot.error.present)
         {
@@ -348,13 +358,19 @@ package(mir.stat) auto rawDensity(bool logarithmic, X, C, M)(scope X x, scope C 
             relative.exponent -= 1;
             logError = E.boundSum(logError, E.outward(Term(relative, false, true)));
         }
-        foreach (j; i + 1 .. n)
+        foreach (j; i + 1 .. leading)
         {
             const multiplier = col[j - i].divide(pivot, lower);
-            foreach (k; j .. n)
+            foreach (k; j .. leading)
                 columns[j][k - j] = columns[j][k - j].add(multiplier.multiply(col[k - i]), true);
             col[j - i] = multiplier;
         }
+    }
+
+    if (leading < n)
+    {
+        failedPivot = leading + 1;
+        return T(false, long.max, UInt!bits(1));
     }
 
     auto z = new E[n];
