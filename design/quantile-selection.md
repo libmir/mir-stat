@@ -364,3 +364,7 @@ searches add no storage. Query cost is O(log n + k), where k is the number of
 observations in the selected interval; broad windows can still require O(n).
 The separate compensated tiny-weight fallback retains its full scan. Frequency
 quantiles, inverse-CDF queries, and Harrell-Davis calculations are unchanged.
+
+## Choosing a weighted quantile query API
+
+Use a scalar call for one probability and a batch when the full set of probabilities is known. For separately arriving queries over the same data, the weighted table prepares sorted rows and cumulative weights once. See the [runnable weighted quantile comparison](../benchmarks/weighted-quantiles/README.md) for preparation and query costs across workloads.

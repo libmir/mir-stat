@@ -1,0 +1,7 @@
+name "weighted-quantile-benchmark"
+description "Compare weighted quantile query workloads"
+license "Apache-2.0"
+targetType "executable"
+targetPath "../../build/benchmarks"
+dependency "mir-stat" path="../.."
+subConfiguration "mir-stat" "library"

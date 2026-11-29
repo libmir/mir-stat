@@ -303,3 +303,7 @@ pattern and superdiagonal entries 0.25. Each column is generated as
 runner checks every output against the density or log density calculated
 from those coordinates and the factor diagonal. Factor preparation, input
 generation, allocation, and reference checks are excluded from timings.
+
+## Weighted quantiles
+
+[Compare scalar calls, a batch, and reusable weighted tables](weighted-quantiles/README.md) for clustered, random, or evenly spaced queries with frequency or relative weights.
