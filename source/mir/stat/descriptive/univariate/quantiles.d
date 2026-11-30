@@ -3059,6 +3059,57 @@ private auto weightedQuantileAt(F, WeightInterpretation interpretation, Weighted
     }
 }
 
+// Express each positive weight as an integer times a power of two. Keep the
+// sum in the finest unit encountered so far. Bounding that sum guarantees
+// every partial sum is exact in real, in any partition order.
+private struct ExactRelativeMass
+{
+    private enum digits = real.mant_dig < 64 ? real.mant_dig : 64;
+    private enum ulong limit = ulong.max >> (64 - digits);
+    private int exponent;
+    private ulong total;
+
+    bool add(W)(W weight)
+    {
+        import core.bitop: bsf;
+        int power;
+        static if (isIntegral!W)
+            ulong units = cast(ulong) weight;
+        else
+        {
+            import std.math: floor, frexp, ldexp;
+            const fraction = frexp(cast(real) weight, power);
+            const significand = ldexp(fraction, digits);
+            static if (real.mant_dig > digits)
+                if (floor(significand) != significand) return false;
+            ulong units = cast(ulong) significand;
+            power -= digits;
+        }
+
+        const zeros = bsf(units);
+        units >>= zeros;
+        power += zeros;
+        if (total == 0)
+            exponent = power;
+        else if (power < exponent)
+        {
+            const shift = exponent - power;
+            if (shift >= digits || total > (limit >> shift)) return false;
+            total <<= shift;
+            exponent = power;
+        }
+        else
+        {
+            const shift = power - exponent;
+            if (shift >= digits || units > (limit >> shift)) return false;
+            units <<= shift;
+        }
+        if (units > limit - total) return false;
+        total += units;
+        return true;
+    }
+}
+
 // Validation does not allocate or modify either input. Zero-weight values are
 // deliberately not inspected.
 private struct WeightedQuantileInput
@@ -3068,7 +3119,7 @@ private struct WeightedQuantileInput
 }
 
 private WeightedQuantileInput validateWeightedQuantileInput(WeightInterpretation interpretation, WeightedQuantileAlgo algorithm,
-    bool checkOrder = false, Values, Masses)(scope Values values, scope Masses masses)
+    bool checkOrder = false, bool checkPartitions = false, Values, Masses)(scope Values values, scope Masses masses)
 {
     import mir.primitives: DeepElementType;
     import std.traits: Unqual;
@@ -3082,6 +3133,13 @@ private WeightedQuantileInput validateWeightedQuantileInput(WeightInterpretation
     {
         alias Entry = WeightedQuantileEntry!(Unqual!(DeepElementType!Values), interpretation, algorithm);
         Entry previous;
+    }
+    static if (checkPartitions)
+    {
+        ExactRelativeMass mass;
+        bool eligible = true;
+        static if (isFloatingPoint!(DeepElementType!Values))
+            bool positiveZero, negativeZero;
     }
     real maximum = 0;
     foreach (i; 0 .. masses.length)
@@ -3119,11 +3177,25 @@ private WeightedQuantileInput validateWeightedQuantileInput(WeightInterpretation
                 previous = current;
             }
         }
+        static if (checkPartitions)
+        {
+            if (eligible) eligible = mass.add(rawWeight);
+            static if (isFloatingPoint!(DeepElementType!Values))
+                if (eligible && values[i] == 0)
+                {
+                    import std.math: signbit;
+                    if (signbit(values[i])) negativeZero = true;
+                    else positiveZero = true;
+                    eligible = !(positiveZero && negativeZero);
+                }
+        }
         ++count;
         if (w > maximum)
             maximum = w;
     }
     assert(count != 0, "weightedQuantile: at least one positive weight is required");
+    static if (checkPartitions)
+        if (count > 1 && !eligible) return WeightedQuantileInput(0, maximum);
     return WeightedQuantileInput(count, maximum);
 }
 
@@ -3210,41 +3282,53 @@ private struct FrequencyRankValue(T)
         bool spansMultipleRows;
 }
 
+private auto partitionWeightedRows(Workspace, Target)(scope Workspace rows,
+    out size_t lower, out size_t upper, out Target leftMass, out Target equalMass)
+{
+    import mir.utility: swap;
+    leftMass = equalMass = 0;
+    const quarter = rows.length / 4;
+    const a = rows[quarter].value;
+    const b = rows[rows.length / 2].value;
+    const c = rows[rows.length - 1 - quarter].value;
+    const pivot = a < b ? (b < c ? b : (a < c ? c : a))
+                        : (a < c ? a : (b < c ? c : b));
+
+    size_t i;
+    upper = rows.length;
+
+    while (i < upper)
+    {
+        const value = rows[i].value;
+        if (value < pivot)
+        {
+            leftMass += rows[i].cumulative;
+            swap(rows[i++], rows[lower++]);
+        }
+        else if (value > pivot)
+            swap(rows[i], rows[--upper]);
+        else
+            equalMass += rows[i++].cumulative;
+    }
+
+    return pivot;
+}
+
 // Partition only ranges with outstanding requests. Each recursive call handles
 // fewer requests, so stack depth is bounded by the number of requested targets.
 private bool selectWeightedBatch(Workspace, Target, F, size_t N, Higher...)(scope Workspace rows,
     scope WeightedBatchRequest!Target[] requests, Target base, Target total,
     ref F[N] result, ref size_t budget, Higher higher)
 {
-    import mir.utility: swap;
     while (requests.length)
     {
         if (rows.length > budget)
             return false;
         budget -= rows.length;
 
-        const quarter = rows.length / 4;
-        const a = rows[quarter].value;
-        const b = rows[rows.length / 2].value;
-        const c = rows[rows.length - 1 - quarter].value;
-        const pivot = a < b ? (b < c ? b : (a < c ? c : a))
-                            : (a < c ? a : (b < c ? c : b));
-
-        size_t lower, i, upper = rows.length;
-        Target leftMass = 0, equalMass = 0;
-        while (i < upper)
-        {
-            const value = rows[i].value;
-            if (value < pivot)
-            {
-                leftMass += rows[i].cumulative;
-                swap(rows[i++], rows[lower++]);
-            }
-            else if (value > pivot)
-                swap(rows[i], rows[--upper]);
-            else
-                equalMass += rows[i++].cumulative;
-        }
+        size_t lower, upper;
+        Target leftMass, equalMass;
+        const pivot = partitionWeightedRows(rows, lower, upper, leftMass, equalMass);
 
         const before = base + leftMass;
         const through = before + equalMass;
@@ -7361,6 +7445,21 @@ Params:
 auto weightedQuantileTable(WeightInterpretation interpretation = WeightInterpretation.relative,
     Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
 {
+    return weightedQuantileTableSortFirst!interpretation(data, weights);
+}
+
+/++ Prepare sorted rows and cumulative weights for read-only scalar queries.
+Params:
+    interpretation = relative (default) or frequency
+    data = one-dimensional observations, finite wherever the paired weight is positive
+    weights = equally many finite nonnegative masses or whole-number frequency counts,
+        at least one weight must be positive and the frequency total must fit the weighted quantile limit
+Returns:
+    A GC-managed sorted table owning the positive-weight rows. Copies share storage.
++/
+auto weightedQuantileTableSortFirst(WeightInterpretation interpretation = WeightInterpretation.relative,
+    Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
+{
     QuantileContext context;
     return allocatedWeightedQuantileTable!(QuantileAllocation.gc, interpretation)(context, data, weights);
 }
@@ -7370,9 +7469,32 @@ Use this variant for deterministic release without the garbage collector. +/
 auto rcWeightedQuantileTable(WeightInterpretation interpretation = WeightInterpretation.relative,
     Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
 {
+    return rcWeightedQuantileTableSortFirst!interpretation(data, weights);
+}
+
+/++ Prepare sorted rows and cumulative weights for read-only scalar queries.
+Params:
+    interpretation = relative (default) or frequency
+    data = one-dimensional observations, finite wherever the paired weight is positive
+    weights = equally many finite nonnegative masses or whole-number frequency counts,
+        at least one weight must be positive and the frequency total must fit the weighted quantile limit
+Returns:
+    A reference-counted sorted table owning the positive-weight rows. Copies share storage.
++/
+auto rcWeightedQuantileTableSortFirst(WeightInterpretation interpretation = WeightInterpretation.relative,
+    Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
+{
     QuantileContext context;
     return allocatedWeightedQuantileTable!(QuantileAllocation.rc, interpretation)(context, data, weights);
 }
+
+/// Query an explicitly sorted table through a const handle.
+@safe pure nothrow @nogc unittest
+{
+    const table = rcWeightedQuantileTableSortFirst([4, 1, 2], [0.25, 0.5, 0.25]);
+    assert(table.quantile(0.75) == 2);
+}
+
 
 /++ Like $(LREF weightedQuantileTable), using a custom allocator.
 Use this variant for an arena, pool, or another allocation policy. The caller
@@ -7381,6 +7503,24 @@ share that allocation and must not be used after disposal. Keep the allocator's
 backing state valid until disposal, and dispose the shared allocation only
 once, after all queries through any copy are finished. +/
 auto makeWeightedQuantileTable(WeightInterpretation interpretation = WeightInterpretation.relative,
+    Allocator, Data, Weights)(auto ref Allocator allocator,
+    scope auto ref Data data, scope auto ref Weights weights)
+{
+    return makeWeightedQuantileTableSortFirst!interpretation(allocator, data, weights);
+}
+
+/++ Prepare sorted rows and cumulative weights for read-only scalar queries.
+Params:
+    interpretation = relative (default) or frequency
+    allocator = allocator retained by the caller for disposal
+    data = one-dimensional observations, finite wherever the paired weight is positive
+    weights = equally many finite nonnegative masses or whole-number frequency counts,
+        at least one weight must be positive and the frequency total must fit the weighted quantile limit
+Returns:
+    A custom-allocated sorted table owning the positive-weight rows. Copies share storage.
+    Dispose once with the original allocator after all copies are finished.
++/
+auto makeWeightedQuantileTableSortFirst(WeightInterpretation interpretation = WeightInterpretation.relative,
     Allocator, Data, Weights)(auto ref Allocator allocator,
     scope auto ref Data data, scope auto ref Weights weights)
 {
@@ -7485,6 +7625,670 @@ version(mir_stat_test)
 
 private enum weightedTableDefault(WeightInterpretation interpretation) =
     interpretation == WeightInterpretation.frequency ? WeightedQuantileAlgo.type7 : WeightedQuantileAlgo.inverseCDF;
+
+/++ Copy positive-count rows for repeated frequency queries. Each query partitions
+only the rows needed to locate its ranks. Copies share mutable query state.
+Params:
+    interpretation = WeightInterpretation.frequency
+    data = finite one-dimensional observations wherever the paired count is positive.
+        Zero observations with the same positive count must have the same sign.
+    weights = equally many nonnegative whole-number counts with a positive total
+        within the frequency limit of $(LREF weightedQuantile)
+Returns:
+    An owning GC-managed frequency table with mutable queries.
++/
+auto weightedQuantileTableByPartition(WeightInterpretation interpretation,
+    Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
+    if (interpretation == WeightInterpretation.frequency)
+{
+    QuantileContext context;
+    return allocatePartitionTable!(QuantileAllocation.gc)(context, data, weights);
+}
+
+/// Queries through copies reuse the same partitions.
+@safe pure nothrow unittest
+{
+    enum frequency = WeightInterpretation.frequency;
+    auto table = weightedQuantileTableByPartition!frequency([7, 1, 4], [1, 2, 1]);
+    auto copy = table;
+    assert(table.median == 2.5);
+    assert(copy.quantile(1.0) == 7);
+}
+
+/++ Copy positive-count rows for repeated frequency queries. Each query partitions
+only the rows needed to locate its ranks. Copies share mutable query state.
+Params:
+    interpretation = WeightInterpretation.frequency
+    data = finite one-dimensional observations wherever the paired count is positive.
+        Zero observations with the same positive count must have the same sign.
+    weights = equally many nonnegative whole-number counts with a positive total
+        within the frequency limit of $(LREF weightedQuantile)
+Returns:
+    An owning reference-counted frequency table with mutable queries.
++/
+auto rcWeightedQuantileTableByPartition(WeightInterpretation interpretation,
+    Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
+    if (interpretation == WeightInterpretation.frequency)
+{
+    QuantileContext context;
+    return allocatePartitionTable!(QuantileAllocation.rc)(context, data, weights);
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    enum f = WeightInterpretation.frequency;
+    int[257] values;
+    uint[257] counts;
+    foreach (i, ref value; values)
+    {
+        value = cast(int)((113 * i) % values.length);
+        counts[i] = cast(uint)(i % 8);
+    }
+    auto table = rcWeightedQuantileTableByPartition!f(values, counts);
+    auto copy = table;
+    const sorted = rcWeightedQuantileTableSortFirst!f(values, counts);
+    assert(table.length == sorted.length && table.median == sorted.median);
+    table = typeof(table).init;
+    values[] = -1;
+    foreach (i; 0 .. 1025)
+    {
+        const p = ((i * 673) % 1025) / 1024.0;
+        static foreach (a; [WeightedQuantileAlgo.type7, WeightedQuantileAlgo.type8])
+            assert(copy.quantile!(real, a)(p) is sorted.quantile!(real, a)(p));
+    }
+    assert(copy.nodes.length == maxWeightedPartitions && copy.nodes[0].used == copy.nodes.length);
+    assert(copy.interquartileRange == sorted.interquartileRange);
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    enum f = WeightInterpretation.frequency;
+    enum value = ulong.max - 1025;
+    const ulong[3] tied = [value, value, value];
+    const int[3] counts = [5, 1, 3];
+    auto table = rcWeightedQuantileTableByPartition!f(tied, counts);
+    const sorted = rcWeightedQuantileTableSortFirst!f(tied, counts);
+    // On 53-bit real, interpolating these identical values at the first
+    // row boundary rounds differently from converting either value.
+    foreach (p; [0.0002, 0.15, 0.3752, 0.75])
+        assert(table.quantile!real(p) is sorted.quantile!real(p));
+}
+
+/++ Copy positive-count rows for repeated frequency queries. Each query partitions
+only the rows needed to locate its ranks. Copies share mutable query state.
+Params:
+    interpretation = WeightInterpretation.frequency
+    data = finite one-dimensional observations wherever the paired count is positive.
+        Zero observations with the same positive count must have the same sign.
+    weights = equally many nonnegative whole-number counts with a positive total
+        within the frequency limit of $(LREF weightedQuantile)
+    allocator = allocator used for construction and disposal
+Returns:
+    An owning custom-allocated frequency table with mutable queries. Dispose it once after all copies are finished.
++/
+auto makeWeightedQuantileTableByPartition(WeightInterpretation interpretation,
+    Allocator, Data, Weights)(auto ref Allocator allocator,
+    scope auto ref Data data, scope auto ref Weights weights)
+    if (interpretation == WeightInterpretation.frequency)
+{
+    return allocatePartitionTable!(QuantileAllocation.custom)(allocator, data, weights);
+}
+
+version (mir_stat_test)
+@system unittest
+{
+    import core.exception: AssertError;
+    import std.exception: assertThrown;
+    enum f = WeightInterpretation.frequency;
+    double[5] values = [-0.0, 2, -0.0, 0.0, -1];
+    int[5] counts = [2, 1, 3, 0, 1];
+    QuantileTestAllocator!() allocator;
+    auto table = makeWeightedQuantileTableByPartition!f(allocator, values, counts);
+    const sorted = rcWeightedQuantileTableSortFirst!f(values, counts);
+    foreach (i; 0 .. 129)
+        static foreach (a; [WeightedQuantileAlgo.type7, WeightedQuantileAlgo.type8])
+            assert(table.quantile!(real, a)(i / 128.0) is sorted.quantile!(real, a)(i / 128.0));
+    auto copy = table;
+    assert(copy.median is sorted.median);
+    copy.dispose(allocator);
+    assert(allocator.allocations == 2 && allocator.releases == 2 && !copy.length);
+    QuantileTestAllocator!true failing;
+    failing.failAt = 2;
+    assertThrown!Exception(makeWeightedQuantileTableByPartition!f(failing, values, counts));
+    assert(failing.releases == 1);
+    auto single = makeWeightedQuantileTableByPartition!f(allocator, [-0.0, 4.0], [3, 0]);
+    assert(!single.nodes.length && single.median is -0.0 && allocator.allocations == 3);
+    single.dispose(allocator);
+    assert(allocator.releases == 3);
+    counts[3] = 1;
+    auto mixed = rcWeightedQuantileTableByPartition!f(values, counts);
+    const eager = rcWeightedQuantileTableSortFirst!f(values, counts);
+    assert(mixed.nodes.length == values.length);
+    foreach (i; 0 .. 129)
+        static foreach (a; [WeightedQuantileAlgo.type7, WeightedQuantileAlgo.type8])
+            assert(mixed.quantile!(real, a)(i / 128.0) is eager.quantile!(real, a)(i / 128.0));
+    counts[3] = counts[0];
+    assertThrown!AssertError(rcWeightedQuantileTableByPartition!f(values, counts));
+}
+
+/++ Attempt to prepare a relative-weight table for inverse CDF and averaged inverse CDF.
+The check runs during input validation, before allocating table storage.
+Params:
+    data = one-dimensional observations, finite wherever the paired weight is positive
+    weights = equally many finite nonnegative relative weights, at least one positive
+Returns:
+    A Nullable containing an owning GC-managed table, or null if exact partition sums
+    cannot be certified in real or positive-weight observations contain both signs of zero.
+    A single positive-weight row always qualifies. Use $(LREF weightedQuantileTableSortFirst)
+    for ordered accumulation when the result is null.
++/
+auto tryWeightedQuantileTableByPartition(Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
+{
+    QuantileContext context;
+    return allocatePartitionTable!(QuantileAllocation.gc, WeightInterpretation.relative)(
+        context, data, weights);
+}
+
+/// Decide explicitly how to answer when partition preparation declines.
+@safe pure nothrow unittest
+{
+    double[3] values = [9, 2, 5];
+    double[3] weights = [0.125, 0.5, 0.375];
+    auto candidate = tryWeightedQuantileTableByPartition(values, weights);
+    const median = candidate.isNull ? weightedQuantileTableSortFirst(values, weights).median
+                                    : candidate.get.median;
+    assert(median == 3.5);
+}
+
+/++ Attempt to prepare a relative-weight table for inverse CDF and averaged inverse CDF.
+The check runs during input validation, before allocating table storage.
+Params:
+    data = one-dimensional observations, finite wherever the paired weight is positive
+    weights = equally many finite nonnegative relative weights, at least one positive
+Returns:
+    A Nullable containing an owning reference-counted table, or null if exact partition sums
+    cannot be certified in real or positive-weight observations contain both signs of zero.
+    A single positive-weight row always qualifies. Use $(LREF rcWeightedQuantileTableSortFirst)
+    for ordered accumulation when the result is null.
++/
+auto tryRcWeightedQuantileTableByPartition(Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
+{
+    QuantileContext context;
+    return allocatePartitionTable!(QuantileAllocation.rc, WeightInterpretation.relative)(
+        context, data, weights);
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.math: nextafter;
+    alias A = WeightedQuantileAlgo;
+    long[5] values = [long.max, 0, long.min, 0, 123];
+    double[5] weights = [0.25, 0.125, 0.375, 0.25, 0];
+    const sorted = rcWeightedQuantileTableSortFirst(values, weights);
+    auto candidate = tryRcWeightedQuantileTableByPartition(values, weights);
+    assert(!candidate.isNull);
+    auto copy = candidate.get;
+    candidate.nullify();
+    values[] = 0;
+    foreach (boundary; [0.0L, 0.375L, 0.75L, 1.0L])
+        foreach (p; [nextafter(boundary, 0.0L), boundary, nextafter(boundary, 1.0L)])
+        {
+            assert(copy.quantile(p) is sorted.quantile(p));
+            assert(copy.quantile!(real, A.averagedInverseCDF)(p) is
+                sorted.quantile!(real, A.averagedInverseCDF)(p));
+        }
+    assert(copy.interquartileRange!ulong == sorted.interquartileRange!ulong);
+    assert(copy.median is sorted.median);
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.math: ldexp;
+    enum digits = real.mant_dig < 64 ? real.mant_dig : 64;
+    const int[3] values = [1, 3, 2];
+    // The total fits even though the largest weight times the row count does not.
+    const large = ldexp(1.0L, digits - 1);
+    const real[3][2] cases = [[large, 1, 1], [1, 1, large]];
+    foreach (ref weights; cases)
+    {
+        auto partitioned = tryRcWeightedQuantileTableByPartition(values, weights);
+        const eager = rcWeightedQuantileTableSortFirst(values, weights);
+        assert(!partitioned.isNull && partitioned.get.median is eager.median);
+    }
+    // Adding a unit requires one more significant bit than the certificate admits.
+    const real[3] outside = [large, 1, large];
+    assert(tryRcWeightedQuantileTableByPartition(values, outside).isNull);
+}
+
+/++ Attempt to prepare a relative-weight table for inverse CDF and averaged inverse CDF.
+The check runs during input validation, before allocating table storage.
+Params:
+    data = one-dimensional observations, finite wherever the paired weight is positive
+    weights = equally many finite nonnegative relative weights, at least one positive
+    allocator = allocator used to allocate and dispose of the table
+Returns:
+    A Nullable containing an owning custom-allocated table, or null if exact partition sums
+    cannot be certified in real or positive-weight observations contain both signs of zero.
+    A single positive-weight row always qualifies. Use $(LREF makeWeightedQuantileTableSortFirst)
+    for ordered accumulation when the result is null.
+    Dispose the contained table once with its allocator after all copies are finished.
++/
+auto tryMakeWeightedQuantileTableByPartition(Allocator, Data, Weights)(auto ref Allocator allocator,
+    scope auto ref Data data, scope auto ref Weights weights)
+{
+    return allocatePartitionTable!(QuantileAllocation.custom, WeightInterpretation.relative)(
+        allocator, data, weights);
+}
+
+version (mir_stat_test)
+@system unittest
+{
+    import std.exception: assertThrown;
+    QuantileTestAllocator!() allocator;
+    double[4] values = [3, 1, -0.0, 0.0];
+    double[4] weights = [double.min_normal, 1, 0, 0];
+    assert(tryMakeWeightedQuantileTableByPartition(allocator, values, weights).isNull);
+    weights = [1, 0, 1, 1];
+    assert(tryMakeWeightedQuantileTableByPartition(allocator, values, weights).isNull);
+    assert(allocator.allocations == 0);
+    weights = [0, 0, 1, 0];
+    auto one = tryMakeWeightedQuantileTableByPartition(allocator, values, weights);
+    assert(!one.isNull && one.get.median is -0.0);
+    assert(allocator.allocations == 1);
+    one.get.dispose(allocator);
+    assert(allocator.releases == 1);
+    weights = [2, 1, 1, 0];
+    auto candidate = tryMakeWeightedQuantileTableByPartition(allocator, values, weights);
+    assert(!candidate.isNull && candidate.get.length == 3 && candidate.get.median == 2);
+    candidate.get.dispose(allocator);
+    assert(allocator.allocations == 3 && allocator.releases == 3);
+    QuantileTestAllocator!true failing;
+    failing.failAt = 2;
+    assertThrown!Exception(tryMakeWeightedQuantileTableByPartition(failing, values, weights));
+    assert(failing.releases == 1);
+}
+
+private struct WeightedPartition(Mass)
+{
+    size_t first, end;
+    ubyte left, right;
+    ubyte used; // Number of occupied nodes. Only the root uses this field.
+    Mass before, through;
+}
+
+// All rows in this pivot group compare equal to zero.
+private bool hasOppositeZero(Rows, T)(Rows rows, T pivot)
+{
+    foreach (i; 0 .. rows.length)
+        if (rows[i].value !is pivot) return true;
+    return false;
+}
+
+private enum maxWeightedPartitions = 64;
+
+private auto findWeightedPartition(Rows, Nodes, Mass, Target)(Rows rows, Nodes nodes, Mass total, Target target)
+{
+    size_t low, high = rows.length;
+    Mass base = 0;
+    ubyte id = nodes[0].used ? 1 : 0, parent;
+    bool left;
+    while (true)
+    {
+        WeightedPartition!Mass hit;
+        if (id)
+            hit = nodes[id - 1];
+        else
+        {
+            size_t first, end;
+            Mass below, equal;
+            const pivot = partitionWeightedRows(rows[low .. high], first, end, below, equal);
+            static if (is(Mass == ulong) && isFloatingPoint!(typeof(pivot)))
+                if (pivot == 0 && hasOppositeZero(rows[low + first .. low + end], pivot))
+                {
+                    size_t smaller, larger;
+                    ulong smallerMass;
+                    partitionFrequencyCounts(rows[low + first .. low + end],
+                        smaller, larger, smallerMass, equal);
+                    end = first + larger;
+                    first += smaller;
+                    below += smallerMass;
+                }
+            hit = WeightedPartition!Mass(low + first, low + end, 0, 0, 0, base + below, base + below + equal);
+            if (nodes[0].used < nodes.length)
+            {
+                nodes[nodes[0].used] = hit;
+                id = ++nodes[0].used;
+                if (parent)
+                {
+                    if (left) nodes[parent - 1].left = id;
+                    else nodes[parent - 1].right = id;
+                }
+            }
+        }
+        parent = id;
+        static if (is(Mass == real))
+        {
+            const goLeft = hit.first > low && target <= hit.before / total;
+            const goRight = hit.end < high && target > hit.through / total;
+        }
+        else
+        {
+            const goLeft = target <= hit.before;
+            const goRight = target > hit.through;
+        }
+        if (goLeft)
+        {
+            id = hit.left;
+            high = hit.first;
+            left = true;
+        }
+        else if (goRight)
+        {
+            id = hit.right;
+            low = hit.end;
+            base = hit.through;
+            left = false;
+        }
+        else return hit;
+    }
+}
+
+// Within a tied observation the sorted evaluator orders the raw counts.
+private ulong partitionFrequencyCounts(Rows)(Rows rows, out size_t first, out size_t end,
+    out ulong below, out ulong equal)
+{
+    import mir.utility: swap;
+    const pivot = rows[rows.length / 2].cumulative;
+    size_t i;
+    end = rows.length;
+    while (i < end)
+    {
+        const count = rows[i].cumulative;
+        if (count < pivot)
+        {
+            below += count;
+            swap(rows[first++], rows[i++]);
+        }
+        else if (count > pivot)
+            swap(rows[i], rows[--end]);
+        else
+        {
+            equal += count;
+            ++i;
+        }
+    }
+    return pivot;
+}
+
+private bool frequencyRowBoundary(Rows)(Rows rows, ulong target)
+{
+    while (true)
+    {
+        size_t first, end;
+        ulong below, equal;
+        const pivot = partitionFrequencyCounts(rows, first, end, below, equal);
+        if (target < below)
+            rows = rows[0 .. first];
+        else if (target <= below + equal)
+            return (target - below) % pivot == 0;
+        else
+        {
+            target -= below + equal;
+            rows = rows[end .. $];
+        }
+    }
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+    alias Entry = WeightedQuantileEntry!(int, WeightInterpretation.frequency, WeightedQuantileAlgo.type7);
+    Entry[3] rows = [Entry(7, 1), Entry(7, 2), Entry(7, 5)];
+    // Both ranks lie beyond the first three occurrences. Only rank 8 ends a row.
+    assert(!frequencyRowBoundary(rows[].sliced, 4));
+    assert(frequencyRowBoundary(rows[].sliced, 8));
+}
+
+version (assert)
+private bool unambiguousFrequencyZeros(Rows)(Rows rows)
+{
+    import mir.utility: swap;
+    import std.math: signbit;
+    size_t zeros;
+    foreach (i; 0 .. rows.length)
+        if (rows[i].value == 0)
+            swap(rows[zeros++], rows[i]);
+
+    bool check(Rows group)
+    {
+        while (group.length > 1)
+        {
+            size_t first, end;
+            ulong below, equal;
+            partitionFrequencyCounts(group, first, end, below, equal);
+            const negative = signbit(group[first].value);
+            foreach (i; first + 1 .. end)
+                if (signbit(group[i].value) != negative) return false;
+            // Recurse only on the smaller group to bound stack use.
+            auto left = group[0 .. first], right = group[end .. $];
+            if (left.length > right.length) swap(left, right);
+            if (!check(left)) return false;
+            group = right;
+        }
+        return true;
+    }
+    return check(rows[0 .. zeros]);
+}
+
+/// Owning weighted table with shared mutable partition storage. Serialize queries through copies.
+struct PartitionedWeightedQuantileTable(Iterator, StateIterator, bool customAllocated,
+    WeightInterpretation interpretation = WeightInterpretation.frequency)
+{
+    private Slice!Iterator entries;
+    private Slice!StateIterator nodes;
+    private typeof(entries[0].cumulative) total;
+    private enum defaultAlgorithm = weightedTableDefault!interpretation;
+    private import std.traits: isNumeric;
+    private enum supports(WeightedQuantileAlgo algorithm) = interpretation == WeightInterpretation.frequency
+        ? validWeightedQuantileOptions!(interpretation, algorithm) : isWeightedInverseCDF!algorithm;
+    private alias Element = typeof(entries[0].value);
+    private alias A = WeightedQuantileAlgo;
+
+    /// Returns: The number of positive-weight rows.
+    @property size_t length() const @safe pure nothrow @nogc { return entries.length; }
+
+    /++ Params:
+        F = result type; inverseCDF defaults to the observation type
+        algorithm = type7 (default) or type8 for frequencies; inverseCDF (default) or averagedInverseCDF for relative weights
+        probability = finite scalar probability in [0, 1]
+    Returns:
+        The weighted quantile as F. The endpoints select the minimum and maximum.
+    +/
+    F quantile(F, A algorithm = defaultAlgorithm, P)(P probability)
+        if (supports!algorithm && isNumeric!F && (algorithm == A.inverseCDF || isFloatingPoint!F) && isFloatingPoint!P)
+    {
+        assert(length && probability >= 0 && probability <= 1);
+        auto rows = entries.lightScope;
+        if (length == 1) return cast(F) rows[0].value;
+        auto cache = nodes.lightScope;
+        static if (interpretation == WeightInterpretation.relative)
+        {
+            const lower = findWeightedPartition(rows, cache, total, cast(real) probability);
+            const value = rows[lower.first].value;
+            static if (algorithm == A.averagedInverseCDF)
+            {
+                const boundary = lower.through / total;
+                if (probability == boundary && probability > 0 && probability < 1)
+                {
+                    import std.math: nextafter;
+                    const upper = findWeightedPartition(rows, cache, total, nextafter(boundary, 1.0L));
+                    return interpolateQuantile!F(value, rows[upper.first].value, 0.5L);
+                }
+            }
+            return cast(F) value;
+        }
+        else
+        {
+            const rank = probability == 0 ? FrequencyQuantileRank(0, 0) :
+                probability == 1 ? FrequencyQuantileRank(total - 1, 0) :
+                frequencyQuantileRank!algorithm(total, cast(real) probability);
+            const lower = findWeightedPartition(rows, cache, total, rank.index + 1);
+            const value = rows[lower.first].value;
+            if (!rank.fraction) return cast(F) value;
+            if (rank.index + 1 == lower.through)
+            {
+                const upper = findWeightedPartition(rows, cache, total, rank.index + 2);
+                return interpolateQuantile!F(value, rows[upper.first].value, rank.fraction);
+            }
+            if (lower.end - lower.first > 1)
+            {
+                const interpolated = interpolateQuantile!F(value, value, rank.fraction);
+                if (interpolated !is cast(F) value &&
+                    frequencyRowBoundary(rows[lower.first .. lower.end], rank.index + 1 - lower.before))
+                    return interpolated;
+            }
+            return cast(F) value;
+        }
+    }
+
+    /// ditto
+    auto quantile(A algorithm = defaultAlgorithm, P)(P probability)
+        if (supports!algorithm && isFloatingPoint!P)
+    {
+        return quantile!(WeightedQuantileResult!(Element[], algorithm), algorithm)(probability);
+    }
+
+    /++ Params:
+        F = floating-point result type
+    Returns:
+        Expanded-sample type 7 median for frequencies or averaged inverse CDF at 0.5 for relative weights.
+    +/
+    auto median(F = quantileType!(Element, QuantileAlgo.type7))()
+        if (isFloatingPoint!F)
+    {
+        static if (interpretation == WeightInterpretation.relative)
+            return quantile!(F, A.averagedInverseCDF)(0.5);
+        else return quantile!F(0.5);
+    }
+
+    /++ Params:
+        F = result type; inverseCDF defaults to the observation type
+        algorithm = type7 (default) or type8 for frequencies; inverseCDF (default) or averagedInverseCDF for relative weights
+    Returns:
+        The difference between the third and first quartiles as F.
+    +/
+    F interquartileRange(F, A algorithm = defaultAlgorithm)()
+        if (supports!algorithm &&
+            (isFloatingPoint!F || (algorithm == A.inverseCDF && isIntegral!Element && isIntegral!F)))
+    {
+        static if (algorithm == A.inverseCDF && isIntegral!Element)
+        {
+            const lower = quantile!Element(0.25);
+            const upper = quantile!Element(0.75);
+            const ulong distance = cast(ulong) upper - cast(ulong) lower;
+            static if (isIntegral!F)
+                assert(distance <= F.max, "weightedInterquartileRange: result is out of range");
+            return cast(F) distance;
+        }
+        else
+            return cast(F)(quantile!(real, algorithm)(0.75) - quantile!(real, algorithm)(0.25));
+    }
+
+    /// ditto
+    auto interquartileRange(A algorithm = defaultAlgorithm)()
+        if (supports!algorithm)
+    {
+        return interquartileRange!(WeightedQuantileResult!(Element[], algorithm), algorithm)();
+    }
+
+    static if (customAllocated)
+    {
+        /++ Release table storage after all copies are finished.
+        Params:
+            allocator = allocator used at construction
+        +/
+        void dispose(Allocator)(auto ref Allocator allocator)
+        {
+            if (nodes.length) releaseQuantiles(allocator, nodes);
+            if (entries.length) releaseQuantiles(allocator, entries);
+            nodes = typeof(nodes).init;
+            entries = typeof(entries).init;
+        }
+    }
+}
+
+private auto allocatePartitionTable(QuantileAllocation allocation,
+    WeightInterpretation interpretation = WeightInterpretation.frequency, Context, Data, Weights)(
+    ref Context context, scope auto ref Data data, scope auto ref Weights weights)
+{
+    import core.lifetime: move;
+    import mir.ndslice.slice: IteratorOf;
+    import std.traits: Unqual, isNumeric;
+    enum relative = interpretation == WeightInterpretation.relative;
+    enum algorithm = weightedTableDefault!interpretation;
+    scope auto values = quantileSlice(data);
+    scope auto weightsView = quantileSlice(weights);
+    static assert(typeof(values).N == 1 && typeof(weightsView).N == 1);
+    alias Element = Unqual!(typeof(values).DeepElement);
+    static assert(isNumeric!Element && isNumeric!(typeof(weightsView).DeepElement));
+    const input = validateWeightedQuantileInput!(interpretation, algorithm, false, relative)(values.lightScope, weightsView.lightScope);
+    alias Entry = WeightedQuantileEntry!(Element, interpretation, algorithm);
+    alias Mass = typeof(Entry.init.cumulative);
+    alias Rows = typeof(allocateQuantiles!(Entry, allocation)(context, input.count));
+    alias Nodes = typeof(allocateQuantiles!(WeightedPartition!Mass, allocation)(context, 1));
+    alias Table = PartitionedWeightedQuantileTable!(IteratorOf!Rows, IteratorOf!Nodes,
+        allocation == QuantileAllocation.custom, interpretation);
+    static if (relative)
+    {
+        import std.typecons: Nullable;
+        import std.math: frexp, ldexp;
+        if (!input.count) return Nullable!Table.init;
+        int exponent;
+        frexp(input.maximum, exponent);
+    }
+    auto rows = allocateQuantiles!(Entry, allocation)(context, input.count);
+    static if (allocation == QuantileAllocation.custom)
+        scope(failure) releaseQuantiles(context, rows);
+    Mass total = 0;
+    size_t j;
+    version (assert) static if (!relative && isFloatingPoint!Element) { bool positiveZero, negativeZero; }
+    foreach (i; 0 .. weightsView.length)
+    {
+        const weight = weightsView[i];
+        if (!weight) continue;
+        static if (relative)
+            const mass = ldexp(cast(real) weight, 1 - exponent);
+        else
+            const mass = cast(ulong) weight;
+        const value = values[i];
+        version (assert) static if (!relative && isFloatingPoint!Element)
+            if (value == 0)
+            {
+                import std.math: signbit;
+                if (signbit(value)) negativeZero = true;
+                else positiveZero = true;
+            }
+        rows[j++] = Entry(value, mass);
+        total += mass;
+    }
+    version (assert) static if (!relative && isFloatingPoint!Element)
+        assert(!positiveZero || !negativeZero || unambiguousFrequencyZeros(rows.lightScope),
+            "ByPartition requires zero observations with the same count to have the same sign");
+    Nodes nodes;
+    if (input.count > 1)
+    {
+        const capacity = input.count < maxWeightedPartitions ? input.count : maxWeightedPartitions;
+        nodes = allocateQuantiles!(WeightedPartition!Mass, allocation)(context, capacity);
+    }
+    auto table = Table(rows.move, nodes.move, total);
+    static if (relative) return Nullable!Table(table.move);
+    else return table;
+}
 
 private auto allocatedWeightedQuantileTable(QuantileAllocation allocation, WeightInterpretation interpretation,
     Context, Data, Weights)(
