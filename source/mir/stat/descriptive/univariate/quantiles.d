@@ -94,7 +94,7 @@ $(TR $(TH Category) $(TH Declarations))
     ))
     $(TR $(TD Algorithm selection) $(TD
         $(REF QuantileAlgo, mir, stat, descriptive, univariate, quantiles)$(NBSP)
-        $(REF WeightedQuantileAlgo, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+        $(REF QuantileAlgo, mir, stat, descriptive, univariate, quantiles)$(NBSP)
     ))
 ))
 
@@ -393,7 +393,7 @@ template weightedMedian(F)
     F weightedMedian(Data, Weights)(
         scope auto ref Data data, scope auto ref Weights weights)
     {
-        return weightedQuantile!(F, WeightedQuantileAlgo.averagedInverseCDF)(
+        return weightedQuantile!(F, QuantileAlgo.type2)(
             data, weights, 0.5);
     }
 
@@ -415,7 +415,7 @@ template weightedMedian(F)
 auto weightedMedian(Data, Weights)(
     scope auto ref Data data, scope auto ref Weights weights)
 {
-    alias F = WeightedQuantileResult!(Data, WeightedQuantileAlgo.averagedInverseCDF);
+    alias F = WeightedQuantileResult!(Data, QuantileAlgo.type2);
     return .weightedMedian!F(data, weights);
 }
 
@@ -473,7 +473,7 @@ Returns:
 auto weightedMedianAssumeSorted(F = void, Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
     if (is(F == void) || isFloatingPoint!F)
 {
-    enum algorithm = WeightedQuantileAlgo.averagedInverseCDF;
+    enum algorithm = QuantileAlgo.type2;
     static if (is(F == void))
         return weightedQuantileAssumeSorted!algorithm(data, weights, 0.5);
     else
@@ -516,13 +516,13 @@ version(mir_stat_test) @safe unittest
 /++ Compute the interquartile range of the sample represented by counts.
 Params:
     F = optional floating-point result type; integral observations default to double
-    algorithm = WeightedQuantileAlgo.type7 (default) or WeightedQuantileAlgo.type8
+    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
 Returns:
     The expanded-sample 75th percentile minus the 25th percentile as a scalar.
 +/
-template frequencyInterquartileRange(F = void, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.type7)
+template frequencyInterquartileRange(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
     if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isFloatingPoint!F))
 {
     /// ditto
@@ -547,7 +547,7 @@ template frequencyInterquartileRange(F = void, WeightedQuantileAlgo algorithm = 
 }
 
 /// ditto
-template frequencyInterquartileRange(WeightedQuantileAlgo algorithm)
+template frequencyInterquartileRange(QuantileAlgo algorithm)
     if (isFrequencyQuantileAlgo!algorithm)
 {
     alias frequencyInterquartileRange = .frequencyInterquartileRange!(void, algorithm);
@@ -565,9 +565,9 @@ Migration: this ordinary name previously used reference-counted scratch.
 Call $(LREF rcWeightedInterquartileRange) to retain that allocation policy and support for
 `@nogc` callers. GC scratch can remain allocated until collection.
 +/
-template weightedInterquartileRange(F, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF)
+template weightedInterquartileRange(F, QuantileAlgo algorithm = QuantileAlgo.type1)
     if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm) &&
-        (isFloatingPoint!F || (algorithm == WeightedQuantileAlgo.inverseCDF && isIntegral!F)))
+        (isFloatingPoint!F || (algorithm == QuantileAlgo.type1 && isIntegral!F)))
 {
     /++
     Params:
@@ -596,7 +596,7 @@ template weightedInterquartileRange(F, WeightedQuantileAlgo algorithm = Weighted
 }
 
 /// ditto
-template weightedInterquartileRange(WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF)
+template weightedInterquartileRange(QuantileAlgo algorithm = QuantileAlgo.type1)
     if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm))
 {
     /// ditto
@@ -619,13 +619,13 @@ template weightedInterquartileRange(WeightedQuantileAlgo algorithm = WeightedQua
 /++ Compute the interquartile range of the sample represented by counts.
 Params:
     F = optional floating-point result type; integral observations default to double
-    algorithm = WeightedQuantileAlgo.type7 (default) or WeightedQuantileAlgo.type8
+    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
     data = one-dimensional observations; positive-count rows must be ordered by value, then count within ties
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
 Returns:
     The expanded-sample 75th percentile minus the 25th percentile as a scalar.
 +/
-template frequencyInterquartileRangeAssumeSorted(F = void, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.type7)
+template frequencyInterquartileRangeAssumeSorted(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
     if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isFloatingPoint!F))
 {
     /// ditto
@@ -647,7 +647,7 @@ template frequencyInterquartileRangeAssumeSorted(F = void, WeightedQuantileAlgo 
 }
 
 /// ditto
-template frequencyInterquartileRangeAssumeSorted(WeightedQuantileAlgo algorithm)
+template frequencyInterquartileRangeAssumeSorted(QuantileAlgo algorithm)
     if (isFrequencyQuantileAlgo!algorithm)
 {
     alias frequencyInterquartileRangeAssumeSorted = .frequencyInterquartileRangeAssumeSorted!(void, algorithm);
@@ -656,7 +656,7 @@ template frequencyInterquartileRangeAssumeSorted(WeightedQuantileAlgo algorithm)
 /++ Compute the weighted quartile spread of ordered observations with GC-managed scratch.
 Params:
     F = optional result type, inferred as for $(LREF weightedInterquartileRange) when omitted
-    algorithm = estimator, defaulting to inverseCDF.
+    algorithm = estimator, defaulting to type1.
     data = one-dimensional observations in ascending order among positive-weight rows.
         Arrays, Mir slices, and containers convertible to a Mir slice of the same
         element type are accepted, including when wrapped in a default ascending
@@ -668,9 +668,9 @@ Returns:
     The weighted 75th percentile minus the weighted 25th percentile, with the result
     type and integer range checks of $(LREF weightedInterquartileRange).
 +/
-template weightedInterquartileRangeAssumeSorted(F, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF)
+template weightedInterquartileRangeAssumeSorted(F, QuantileAlgo algorithm = QuantileAlgo.type1)
     if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm) &&
-        (isFloatingPoint!F || (algorithm == WeightedQuantileAlgo.inverseCDF && isIntegral!F)))
+        (isFloatingPoint!F || (algorithm == QuantileAlgo.type1 && isIntegral!F)))
 {
     /// ditto
     F weightedInterquartileRangeAssumeSorted(Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
@@ -693,7 +693,7 @@ template weightedInterquartileRangeAssumeSorted(F, WeightedQuantileAlgo algorith
 }
 
 /// ditto
-template weightedInterquartileRangeAssumeSorted(WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF)
+template weightedInterquartileRangeAssumeSorted(QuantileAlgo algorithm = QuantileAlgo.type1)
     if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm))
 {
     /// ditto
@@ -1005,13 +1005,13 @@ template interquartileRange(string quantileAlgo, bool allowModifySlice = false)
 /++ Compute the median absolute deviation of the sample represented by counts.
 Params:
     F = optional numeric type, inferred from the observations when omitted. Integral types promote to double.
-    algorithm = WeightedQuantileAlgo.type7 (default) or WeightedQuantileAlgo.type8
+    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
 Returns:
     The expanded-sample median absolute deviation as a scalar.
 +/
-template frequencyMedianAbsoluteDeviation(F = void, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.type7)
+template frequencyMedianAbsoluteDeviation(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
     if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isIntegral!F || isFloatingPoint!F))
 {
     /// ditto
@@ -1025,7 +1025,7 @@ template frequencyMedianAbsoluteDeviation(F = void, WeightedQuantileAlgo algorit
 }
 
 /// ditto
-template frequencyMedianAbsoluteDeviation(WeightedQuantileAlgo algorithm)
+template frequencyMedianAbsoluteDeviation(QuantileAlgo algorithm)
     if (isFrequencyQuantileAlgo!algorithm)
 {
     alias frequencyMedianAbsoluteDeviation = .frequencyMedianAbsoluteDeviation!(void, algorithm);
@@ -1043,7 +1043,7 @@ Migration: this ordinary name previously used reference-counted scratch.
 Call $(LREF rcWeightedMedianAbsoluteDeviation) to retain that allocation policy and support for
 `@nogc` callers. GC scratch can remain allocated until collection.
 +/
-template weightedMedianAbsoluteDeviation(F, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.averagedInverseCDF)
+template weightedMedianAbsoluteDeviation(F, QuantileAlgo algorithm = QuantileAlgo.type2)
     if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm))
 {
     /++
@@ -1060,7 +1060,7 @@ template weightedMedianAbsoluteDeviation(F, WeightedQuantileAlgo algorithm = Wei
 }
 
 /// ditto
-template weightedMedianAbsoluteDeviation(WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.averagedInverseCDF)
+template weightedMedianAbsoluteDeviation(QuantileAlgo algorithm = QuantileAlgo.type2)
     if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm))
 {
     /// ditto
@@ -1691,10 +1691,27 @@ version(mir_stat_test)
 /++
 Algorithms used to calculate the quantile of an input `x` at probability `p`.
 
-These algorithms match the same provided in R's (as of version 3.6.2) `quantile`
-function. In turn, these were discussed in Hyndman and Fan (1996).
+Types 1 through 9 are the Hyndman-Fan estimators provided by R's `quantile` function.
 
-All sample quantiles are defined as weighted averages of consecutive order
+Ordinary quantiles support types 1 through 9 and default to type7.
+Frequency quantiles support types 7 and 8 and default to type7.
+Relative quantiles support types 1, 2, 7, 8 and both Harrell-Davis estimators,
+and default to type1. Choose the function according to what the weights represent.
+
+To migrate from `WeightedQuantileAlgo`, use `QuantileAlgo.type1` for
+`inverseCDF` and `QuantileAlgo.type2` for `averagedInverseCDF`. The other
+weighted estimator names carry over to `QuantileAlgo`.
+
+Frequency counts must be finite nonnegative whole numbers, with a positive total
+N no larger than the smaller of ulong.max and 2^^real.mant_dig. This keeps every
+cumulative count exact in the working precision. Zero counts are ignored. Invalid
+counts and excessive totals are rejected with assertions. Splitting or combining
+identical observations preserves the represented sample; multiplying every count
+can change the quantiles. For larger totals, compensated rank arithmetic preserves
+interpolation fractions ordinary multiplication can lose; the precision of real
+determines the switch. Rank rounding can still affect fractions close to zero.
+
+The Hyndman-Fan sample quantiles are defined as weighted averages of consecutive order
 statistics. For each `quantileAlgo`, the sample quantile is given by
 (using R's 1-based indexing notation):
 
@@ -1741,12 +1758,62 @@ enum QuantileAlgo {
     At a discontinuity, select the lower observation; immediately above it,
     select the next observation. Comparing probabilities directly avoids
     treating neighboring probabilities as ties when n*p rounds to an integer.
+
+    $(H4 Weighted quantiles)
+
+    Inverse weighted empirical cumulative distribution function.
+
+    Use this to select an observed outcome at a cumulative probability threshold.
+    For example, after reweighting simulated outcomes, the 90th percentile is
+    the smallest outcome at or below which at least 90 percent of the weight
+    lies. This is the default when the weighted empirical distribution itself
+    is the object of interest and no interpolation is wanted.
+
+    After ignoring zero weights, sort observations by value. For probability
+    $(TT 0 < p <= 1), return the smallest observed value whose cumulative weight
+    divided by the total weight is at least $(TT p). At $(TT p = 0), return the
+    smallest positive-weight observation. At $(TT p = 1), return the largest.
+
+    No interpolation is performed. Equal values contribute their combined mass.
+    With equal positive weights this corresponds mathematically to
+    $(LINK2 #.QuantileAlgo.type1, $(D QuantileAlgo.type1)), not the type7 default of $(LREF quantile).
+    Quantiles can jump when a probability crosses a cumulative-weight boundary.
     +/
     type1,
     /++
     Similar to type1, but averages at discontinuities, using the same
     represented rank/n boundaries. For example, with ten sorted observations,
     p = 0.1 averages the first two observations.
+
+    $(H4 Weighted quantiles)
+
+    Inverse weighted empirical CDF with averaging at exact boundaries.
+
+    Use this when an empirical quantile should use the midpoint if the requested
+    probability falls exactly between two distinct outcomes. For example, when
+    half the total weight belongs to values at or below 0 and the next observed
+    value is 10, this convention gives a median of 5. Away from an exact boundary
+    it selects an observed value, so it does not provide continuous smoothing.
+
+    Treat equal observations as one value with their combined weight. As with
+    $(LREF type1), select the first value whose cumulative weight reaches
+    the requested probability after division by total weight. If that probability
+    exactly equals the normalized cumulative weight through that entire group,
+    average that value and the next distinct value.
+    Otherwise return the selected value. Zero-weight rows are ignored.
+
+    For equal positive weights this agrees mathematically with
+    $(LINK2 #.QuantileAlgo.type2, $(D QuantileAlgo.type2)). For example, the median of equally weighted
+    [0,10] is 5. A boundary inside a group of equal values does not trigger
+    averaging with the next distinct value. This estimator remains discontinuous
+    when probabilities or weights cross a cumulative-weight boundary.
+
+    p=0 and p=1 return the positive-weight minimum and maximum. Boundary
+    equality is tested on cumulative weight divided by total weight in
+    $(TT real), without a tolerance; roundoff can affect whether averaging
+    occurs. Integral observations infer
+    double output; floating observations retain their type. Explicit output
+    types must be floating-point. No effective sample size is used.
     +/
     type2,
     /++
@@ -1776,23 +1843,185 @@ enum QuantileAlgo {
     type6,
     /++
     This is used by S and is the default for R.
+
+    $(H4 Weighted quantiles)
+
+    Type 7 interpolation for relative weights or occurrence counts.
+
+    With relative weights, use Akinshin's effective-size uniform interval as follows.
+
+    Use this for probability or importance weights when ordinary type 7 is the
+    desired equal-weight convention. For example, simulated outcomes can start
+    with equal weights and later be reweighted to represent another scenario.
+    This provides interpolation using arithmetic interval overlaps, without the
+    beta-function evaluations required by Harrell-Davis. For weights recording
+    how many times each outcome occurred, use $(LREF frequencyQuantile).
+
+    Compute $(TT nEff = (sum w)^2 / sum(w^2)) from the original positive-weight
+    rows. Set $(TT h = (nEff - 1)*p + 1), clamped to [1, nEff]. Each sorted
+    observation receives its normalized cumulative-weight interval's overlap
+    with $(TT [(h-1)/nEff, h/nEff]), divided by the width $(TT 1/nEff).
+    The estimate is the sum of these coefficients times observations.
+
+    Equal weights recover $(LINK2 #.QuantileAlgo.type7, $(D QuantileAlgo.type7)). Unequal weights can
+    give contributions from more than two observations. This definition uses
+    probability weights, not replication counts. Rescaling all weights has no
+    mathematical effect, while splitting a row can change nEff and the result.
+    Zero-weight rows are ignored; interior estimates vary continuously as
+    weights tend to zero. Do not combine ties before computing nEff.
+
+    At p=0 and p=1 this API explicitly returns the positive-weight extrema.
+    The interior limits need not equal these endpoints: for values [0,10,20]
+    and weights [1,1,8], the limit as p approaches zero is approximately 15.45,
+    while the value at p=0 is 0. This is part of the definition, not roundoff.
+    Integral observations infer double output; floating observations retain
+    their type. Explicit output types must be floating-point.
+
+    With frequency weights, use the ordinary rank $(TT h = (N-1)*p + 1),
+    where N is the total count. Find adjacent order statistics using cumulative
+    counts and interpolate. For values [0, 10] with counts [2, 2], the represented
+    sample is [0, 0, 10, 10] and its first quartile is 0. The relative-weight
+    definition instead gives 2.5. Use frequency interpretation for a compact
+    sample of repeated observations, such as survey ratings with response counts.
+    Type 7 is the default for $(LREF frequencyQuantile).
+
+    References:
+        $(LINK2 https://arxiv.org/abs/2304.07265, Akinshin (2023), Weighted quantile estimators).
     +/
     type7,
     /++
     The resulting quantile estimates are approximately median-unbiased
     regardless of the distribution of the input. Preferred by Hyndman and Fan
     (1996).
+
+    $(H4 Weighted quantiles)
+
+    Type 8 interpolation for relative weights or occurrence counts.
+
+    With relative weights, use Akinshin's effective-size uniform interval as follows.
+
+    Use this for probability or importance weights when ordinary type 8 is the
+    desired equal-weight convention. Like $(LREF type7), it offers arithmetic
+    interpolation as weights change, without beta-function evaluations. For
+    example, use it when reweighting simulated outcomes whose original quantiles
+    were calculated with type 8. Use $(LREF frequencyQuantile) with type8 for repeated observations.
+
+    Uses the same uniform-interval construction as $(LREF type7), with
+    $(TT h = (nEff + 1/3)*p + 1/3), clamped to [1, nEff].
+
+    Equal weights recover $(LINK2 #.QuantileAlgo.type8, $(D QuantileAlgo.type8)). The approximate
+    median-unbiasedness of unweighted type 8 is not promised for arbitrary
+    weights. The weight, output-type, and endpoint rules of $(LREF type7)
+    apply, including possible jumps at p=0 and p=1. Clamping h can produce
+    constant estimates over intervals of interior probabilities.
+
+    With frequency weights, use the ordinary rank $(TT h = (N + 1/3)*p + 1/3),
+    clamped to [1,N], where N is the total count. Use this when the expanded
+    sample should follow ordinary type 8 rather than type 7. The count validation,
+    allocation, endpoint, and output rules described above also apply.
     +/
     type8,
     /++
     The resulting quantile estimates are approximately unbiased for the expected
     order statistics of the input is normally distributed.
     +/
-    type9
+    type9,
+    /++
+    Weighted Harrell-Davis smoothing estimator following Akinshin.
+
+    Use this when estimating quantiles that should change smoothly as observation
+    weights change. For example, a time series can give more weight to recent
+    measurements and gradually less weight to older ones. Averaging contributions
+    across observations avoids the abrupt switches between observed values made
+    by type1, but can make the estimate sensitive to extreme observations.
+
+    Let $(TT t_i) be cumulative normalized weights of sorted observations, with
+    $(TT t_0 = 0) and $(TT t_n = 1). Compute Kish effective sample size
+    $(TT nEff = (sum w)^2 / sum(w^2)) from the original positive-weight rows.
+    For $(TT 0 < p < 1), set $(TT a = (nEff + 1)*p) and
+    $(TT b = (nEff + 1)*(1-p)). Observation i receives coefficient
+    $(TT I(t_i; a, b) - I(t_(i-1); a, b)), where I is the regularized
+    incomplete beta CDF. The estimate is the sum of coefficient times value.
+
+    This smooths across observations rather than selecting an exact empirical
+    quantile. Equal weights recover ordinary Harrell-Davis, not type7.
+    Small changes in weights give continuous estimates at interior probabilities,
+    but extreme observations can have substantial influence. It is not a robust
+    replacement for type1 and does not promise greater statistical efficiency
+    for every distribution.
+
+    Do not combine tied rows before calculating nEff: splitting a weight between
+    identical observations changes nEff and can change the estimate, even though
+    the empirical distribution is unchanged. Rescaling every weight by the same
+    positive constant does not change the mathematical estimate.
+
+    As an explicit endpoint extension, p=0 and p=1 return the positive-weight
+    minimum and maximum. These endpoint values need not be continuous as a
+    weight reaches zero. Integral observations infer double output; floating
+    observations retain their type. An explicit output type must be floating-point.
+
+    References:
+        $(LINK2 https://arxiv.org/abs/2304.07265, Akinshin (2023), Weighted quantile estimators).
+    +/
+    harrellDavis,
+    /++
+    Trimmed weighted Harrell-Davis estimator following Akinshin.
+
+    Use this when Harrell-Davis smoothing is useful but extreme observations
+    should have less opportunity to influence a central estimate. For example,
+    an unusually large measurement can affect an HD median even with a small
+    weight; trimming can exclude its contribution. This is an optional estimate
+    with restricted contributions, not a guarantee that outliers are excluded
+    at every requested probability.
+
+    Use the effective sample size and beta shapes of $(LREF harrellDavis).
+    Choose the interval [L, R] of width $(TT 1 / sqrt(nEff)) that contains
+    the greatest beta probability. Intersect each observation's cumulative
+    weight interval with [L, R], integrate the beta density over that
+    intersection, and normalize the retained coefficients to sum to one.
+    The width is measured on the cumulative probability axis; it is not
+    the amount of beta probability retained.
+
+    Observations outside this interval contribute nothing to the estimate.
+    This can reduce outlier influence, but upper or lower quantiles may still
+    include extreme observations. Renormalization can increase their influence
+    when they remain inside the interval. This does not trim histogram tails.
+
+    Equal weights recover trimmed ordinary Harrell-Davis with this width.
+    Effective size is computed before combining ties, so splitting a row can
+    change the result. Weight rescaling, output types, and the explicit p=0/1
+    minimum/maximum extension follow $(LREF harrellDavis).
+
+    References:
+        $(LINK2 https://arxiv.org/abs/2304.07265, Akinshin (2023), Weighted quantile estimators).
+    +/
+    trimmedHarrellDavis,
+}
+
+package(mir.stat) enum isHyndmanFanQuantile(QuantileAlgo algorithm) =
+    algorithm >= QuantileAlgo.type1 && algorithm <= QuantileAlgo.type9;
+
+version(mir_stat_test)
+unittest
+{
+    alias Q = QuantileAlgo;
+    int[2] data = [1, 3], weights = [1, 1];
+
+    static assert(__traits(compiles, quantile!(Q.type7)(data, 0.5)));
+    static assert(!__traits(compiles, quantile!(Q.harrellDavis)(data, 0.5)));
+
+    static assert(__traits(compiles, quantileAssumeSorted!("type7")(data, 0.5)));
+    static assert(!__traits(compiles, quantileAssumeSorted!("trimmedHarrellDavis")(data, 0.5)));
+
+    static assert(__traits(compiles, frequencyQuantile!(Q.type7)(data, weights, 0.5)));
+    static assert(!__traits(compiles, frequencyQuantile!(Q.harrellDavis)(data, weights, 0.5)));
+
+    static assert(__traits(compiles, weightedQuantile!(Q.type1)(data, weights, 0.5)));
+    static assert(!__traits(compiles, weightedQuantile!(Q.type3)(data, weights, 0.5)));
 }
 
 /++
-For all $(LREF QuantileAlgo) except $(LINK2 #.QuantileAlgo.type1, $(D QuantileAlgo.type1)) and $(LINK2 #.QuantileAlgo.type3, $(D QuantileAlgo.type3)),
+For ordinary Hyndman-Fan estimators other than $(LINK2 #.QuantileAlgo.type1, $(D QuantileAlgo.type1)) and $(LINK2 #.QuantileAlgo.type3, $(D QuantileAlgo.type3)),
 this is an alias to the $(MATHREF stat, meanType) of `T`
 
 For $(LINK2 #.QuantileAlgo.type1, $(D QuantileAlgo.type1)) and $(LINK2 #.QuantileAlgo.type3, $(D QuantileAlgo.type3)), this is an alias to the
@@ -1800,6 +2029,7 @@ $(MATHREF sum, elementType) of `T`.
 +/
 package(mir.stat)
 template quantileType(T, QuantileAlgo quantileAlgo)
+    if (isHyndmanFanQuantile!quantileAlgo)
 {
     static if (quantileAlgo == QuantileAlgo.type1 ||
                quantileAlgo == QuantileAlgo.type3)
@@ -2052,6 +2282,7 @@ private struct QuantileRanks(G)
 
 @fmamath private @safe pure nothrow @nogc
 auto quantileRanks(QuantileAlgo quantileAlgo, G)(size_t n, G p)
+    if (isHyndmanFanQuantile!quantileAlgo)
 {
     assert(p >= 0 && p <= 1, "quantileImpl: p must be between 0 and 1");
     assert(n > 1, "quantile requires at least two observations");
@@ -2214,257 +2445,13 @@ unittest
     assert(rcquantile!float(wider, 0.5f) == cast(float)(double.epsilon / 2));
 }
 
-/++
-Algorithms for weighted quantile estimation.
+private enum isWeightedInverseCDF(QuantileAlgo algorithm) =
+    algorithm == QuantileAlgo.type1 || algorithm == QuantileAlgo.type2;
 
-See $(REF descriptive, mir, stat) for guidance on choosing frequency or relative
-weights and on how scaling weights affects different statistics.
+private enum isFrequencyQuantileAlgo(QuantileAlgo algorithm) =
+    algorithm == QuantileAlgo.type7 || algorithm == QuantileAlgo.type8;
 
-By default, weights represent relative probability masses and need not sum to
-one. The probability-weight algorithms have their own definitions, documented
-below; they do not simply replicate observations and apply an unweighted type.
-
-Choose $(LREF weightedQuantile) for relative weights and $(LREF frequencyQuantile) for counts. Relative weights
-express emphasis or probability; frequency weights count repeated observations.
-All six algorithms support relative weights. Frequency weights support type7 and
-type8, reproducing the corresponding ordinary quantiles of the expanded sample
-without allocating it. Other frequency/algorithm combinations are rejected at
-compile time. Integer storage alone never selects frequency interpretation.
-
-$(H4 Ordinary equivalent with equal positive weights)
-
-When every observation has the same positive relative weight, these weighted
-and ordinary algorithms have the same mathematical definition:
-
-$(TABLE
-$(TR $(TH WeightedQuantileAlgo) $(TH Ordinary equivalent))
-$(TR $(TD `inverseCDF`) $(TD `QuantileAlgo.type1`))
-$(TR $(TD `averagedInverseCDF`) $(TD `QuantileAlgo.type2`))
-$(TR $(TD `type7`) $(TD `QuantileAlgo.type7`))
-$(TR $(TD `type8`) $(TD `QuantileAlgo.type8`))
-)
-
-The Harrell-Davis estimators (`harrellDavis` and `trimmedHarrellDavis`) have
-no corresponding member in `QuantileAlgo`.
-
-The defaults differ. For values [0, 10] at probability 0.5, `quantile` uses
-type7 and returns 5. With equal weights [1, 1], `weightedQuantile` uses
-inverseCDF and returns 0. Select weighted type7 to use the ordinary
-type 7 definition with equal relative weights. At a cumulative probability
-boundary, rounding can cause the two implementations to select different
-observations.
-
-Frequency counts must be finite nonnegative whole numbers, with a positive total
-N no larger than the smaller of ulong.max and 2^^real.mant_dig. This keeps every
-cumulative count exact in the working precision. Zero counts are ignored. Invalid
-counts and excessive totals are rejected with assertions. Splitting or combining
-identical observations preserves the represented sample; multiplying every count
-can change the quantiles. For larger totals, compensated rank arithmetic preserves
-interpolation fractions ordinary multiplication can lose; the precision of real
-determines the switch. Rank rounding can still affect fractions close to zero.
-
-+/
-enum WeightedQuantileAlgo
-{
-    /++
-    Inverse weighted empirical cumulative distribution function.
-
-    Use this to select an observed outcome at a cumulative probability threshold.
-    For example, after reweighting simulated outcomes, the 90th percentile is
-    the smallest outcome at or below which at least 90 percent of the weight
-    lies. This is the default when the weighted empirical distribution itself
-    is the object of interest and no interpolation is wanted.
-
-    After ignoring zero weights, sort observations by value. For probability
-    $(TT 0 < p <= 1), return the smallest observed value whose cumulative weight
-    divided by the total weight is at least $(TT p). At $(TT p = 0), return the
-    smallest positive-weight observation. At $(TT p = 1), return the largest.
-
-    No interpolation is performed. Equal values contribute their combined mass.
-    With equal positive weights this corresponds mathematically to
-    $(LINK2 #.QuantileAlgo.type1, $(D QuantileAlgo.type1)), not the type7 default of $(LREF quantile).
-    Quantiles can jump when a probability crosses a cumulative-weight boundary.
-    +/
-    inverseCDF,
-    /++
-    Weighted Harrell-Davis smoothing estimator following Akinshin.
-
-    Use this when estimating quantiles that should change smoothly as observation
-    weights change. For example, a time series can give more weight to recent
-    measurements and gradually less weight to older ones. Averaging contributions
-    across observations avoids the abrupt switches between observed values made
-    by inverseCDF, but can make the estimate sensitive to extreme observations.
-
-    Let $(TT t_i) be cumulative normalized weights of sorted observations, with
-    $(TT t_0 = 0) and $(TT t_n = 1). Compute Kish effective sample size
-    $(TT nEff = (sum w)^2 / sum(w^2)) from the original positive-weight rows.
-    For $(TT 0 < p < 1), set $(TT a = (nEff + 1)*p) and
-    $(TT b = (nEff + 1)*(1-p)). Observation i receives coefficient
-    $(TT I(t_i; a, b) - I(t_(i-1); a, b)), where I is the regularized
-    incomplete beta CDF. The estimate is the sum of coefficient times value.
-
-    This smooths across observations rather than selecting an exact empirical
-    quantile. Equal weights recover ordinary Harrell-Davis, not type7.
-    Small changes in weights give continuous estimates at interior probabilities,
-    but extreme observations can have substantial influence. It is not a robust
-    replacement for inverseCDF and does not promise greater statistical efficiency
-    for every distribution.
-
-    Do not combine tied rows before calculating nEff: splitting a weight between
-    identical observations changes nEff and can change the estimate, even though
-    the empirical distribution is unchanged. Rescaling every weight by the same
-    positive constant does not change the mathematical estimate.
-
-    As an explicit endpoint extension, p=0 and p=1 return the positive-weight
-    minimum and maximum. These endpoint values need not be continuous as a
-    weight reaches zero. Integral observations infer double output; floating
-    observations retain their type. An explicit output type must be floating-point.
-
-    References:
-        $(LINK2 https://arxiv.org/abs/2304.07265, Akinshin (2023), Weighted quantile estimators).
-    +/
-    harrellDavis,
-    /++
-    Trimmed weighted Harrell-Davis estimator following Akinshin.
-
-    Use this when Harrell-Davis smoothing is useful but extreme observations
-    should have less opportunity to influence a central estimate. For example,
-    an unusually large measurement can affect an HD median even with a small
-    weight; trimming can exclude its contribution. This is an optional estimate
-    with restricted contributions, not a guarantee that outliers are excluded
-    at every requested probability.
-
-    Use the effective sample size and beta shapes of $(LREF harrellDavis).
-    Choose the interval [L, R] of width $(TT 1 / sqrt(nEff)) that contains
-    the greatest beta probability. Intersect each observation's cumulative
-    weight interval with [L, R], integrate the beta density over that
-    intersection, and normalize the retained coefficients to sum to one.
-    The width is measured on the cumulative probability axis; it is not
-    the amount of beta probability retained.
-
-    Observations outside this interval contribute nothing to the estimate.
-    This can reduce outlier influence, but upper or lower quantiles may still
-    include extreme observations. Renormalization can increase their influence
-    when they remain inside the interval. This does not trim histogram tails.
-
-    Equal weights recover trimmed ordinary Harrell-Davis with this width.
-    Effective size is computed before combining ties, so splitting a row can
-    change the result. Weight rescaling, output types, and the explicit p=0/1
-    minimum/maximum extension follow $(LREF harrellDavis).
-
-    References:
-        $(LINK2 https://arxiv.org/abs/2304.07265, Akinshin (2023), Weighted quantile estimators).
-    +/
-    trimmedHarrellDavis,
-    /++
-    Type 7 interpolation for relative weights or occurrence counts.
-
-    With relative weights, use Akinshin's effective-size uniform interval as follows.
-
-    Use this for probability or importance weights when ordinary type 7 is the
-    desired equal-weight convention. For example, simulated outcomes can start
-    with equal weights and later be reweighted to represent another scenario.
-    This provides interpolation using arithmetic interval overlaps, without the
-    beta-function evaluations required by Harrell-Davis. For weights recording
-    how many times each outcome occurred, use $(LREF frequencyQuantile).
-
-    Compute $(TT nEff = (sum w)^2 / sum(w^2)) from the original positive-weight
-    rows. Set $(TT h = (nEff - 1)*p + 1), clamped to [1, nEff]. Each sorted
-    observation receives its normalized cumulative-weight interval's overlap
-    with $(TT [(h-1)/nEff, h/nEff]), divided by the width $(TT 1/nEff).
-    The estimate is the sum of these coefficients times observations.
-
-    Equal weights recover $(LINK2 #.QuantileAlgo.type7, $(D QuantileAlgo.type7)). Unequal weights can
-    give contributions from more than two observations. This definition uses
-    probability weights, not replication counts. Rescaling all weights has no
-    mathematical effect, while splitting a row can change nEff and the result.
-    Zero-weight rows are ignored; interior estimates vary continuously as
-    weights tend to zero. Do not combine ties before computing nEff.
-
-    At p=0 and p=1 this API explicitly returns the positive-weight extrema.
-    The interior limits need not equal these endpoints: for values [0,10,20]
-    and weights [1,1,8], the limit as p approaches zero is approximately 15.45,
-    while the value at p=0 is 0. This is part of the definition, not roundoff.
-    Integral observations infer double output; floating observations retain
-    their type. Explicit output types must be floating-point.
-
-    With frequency weights, use the ordinary rank $(TT h = (N-1)*p + 1),
-    where N is the total count. Find adjacent order statistics using cumulative
-    counts and interpolate. For values [0, 10] with counts [2, 2], the represented
-    sample is [0, 0, 10, 10] and its first quartile is 0. The relative-weight
-    definition instead gives 2.5. Use frequency interpretation for a compact
-    sample of repeated observations, such as survey ratings with response counts.
-    Type 7 is the default for $(LREF frequencyQuantile).
-
-    References:
-        $(LINK2 https://arxiv.org/abs/2304.07265, Akinshin (2023), Weighted quantile estimators).
-    +/
-    type7,
-    /++
-    Type 8 interpolation for relative weights or occurrence counts.
-
-    With relative weights, use Akinshin's effective-size uniform interval as follows.
-
-    Use this for probability or importance weights when ordinary type 8 is the
-    desired equal-weight convention. Like $(LREF type7), it offers arithmetic
-    interpolation as weights change, without beta-function evaluations. For
-    example, use it when reweighting simulated outcomes whose original quantiles
-    were calculated with type 8. Use $(LREF frequencyQuantile) with type8 for repeated observations.
-
-    Uses the same uniform-interval construction as $(LREF type7), with
-    $(TT h = (nEff + 1/3)*p + 1/3), clamped to [1, nEff].
-
-    Equal weights recover $(LINK2 #.QuantileAlgo.type8, $(D QuantileAlgo.type8)). The approximate
-    median-unbiasedness of unweighted type 8 is not promised for arbitrary
-    weights. The weight, output-type, and endpoint rules of $(LREF type7)
-    apply, including possible jumps at p=0 and p=1. Clamping h can produce
-    constant estimates over intervals of interior probabilities.
-
-    With frequency weights, use the ordinary rank $(TT h = (N + 1/3)*p + 1/3),
-    clamped to [1,N], where N is the total count. Use this when the expanded
-    sample should follow ordinary type 8 rather than type 7. The count validation,
-    allocation, endpoint, and output rules described above also apply.
-    +/
-    type8,
-    /++
-    Inverse weighted empirical CDF with averaging at exact boundaries.
-
-    Use this when an empirical quantile should use the midpoint if the requested
-    probability falls exactly between two distinct outcomes. For example, when
-    half the total weight belongs to values at or below 0 and the next observed
-    value is 10, this convention gives a median of 5. Away from an exact boundary
-    it selects an observed value, so it does not provide continuous smoothing.
-
-    Treat equal observations as one value with their combined weight. As with
-    $(LREF inverseCDF), select the first value whose cumulative weight reaches
-    the requested probability after division by total weight. If that probability
-    exactly equals the normalized cumulative weight through that entire group,
-    average that value and the next distinct value.
-    Otherwise return the selected value. Zero-weight rows are ignored.
-
-    For equal positive weights this agrees mathematically with
-    $(LINK2 #.QuantileAlgo.type2, $(D QuantileAlgo.type2)). For example, the median of equally weighted
-    [0,10] is 5. A boundary inside a group of equal values does not trigger
-    averaging with the next distinct value. This estimator remains discontinuous
-    when probabilities or weights cross a cumulative-weight boundary.
-
-    p=0 and p=1 return the positive-weight minimum and maximum. Boundary
-    equality is tested on cumulative weight divided by total weight in
-    $(TT real), without a tolerance; roundoff can affect whether averaging
-    occurs. Integral observations infer
-    double output; floating observations retain their type. Explicit output
-    types must be floating-point. No effective sample size is used.
-    +/
-    averagedInverseCDF,
-}
-
-private enum isWeightedInverseCDF(WeightedQuantileAlgo algorithm) =
-    algorithm == WeightedQuantileAlgo.inverseCDF || algorithm == WeightedQuantileAlgo.averagedInverseCDF;
-
-private enum isFrequencyQuantileAlgo(WeightedQuantileAlgo algorithm) =
-    algorithm == WeightedQuantileAlgo.type7 || algorithm == WeightedQuantileAlgo.type8;
-
-private template FrequencyQuantileResult(F, Data, WeightedQuantileAlgo algorithm)
+private template FrequencyQuantileResult(F, Data, QuantileAlgo algorithm)
 {
     static if (is(F == void))
         alias FrequencyQuantileResult = WeightedQuantileResult!(Data, algorithm);
@@ -2472,17 +2459,17 @@ private template FrequencyQuantileResult(F, Data, WeightedQuantileAlgo algorithm
         alias FrequencyQuantileResult = F;
 }
 
-private enum validWeightedQuantileOptions(WeightInterpretation interpretation, WeightedQuantileAlgo algorithm) =
+private enum validWeightedQuantileOptions(WeightInterpretation interpretation, QuantileAlgo algorithm) =
     (interpretation == WeightInterpretation.relative &&
         (isWeightedInverseCDF!algorithm ||
-         algorithm == WeightedQuantileAlgo.type7 || algorithm == WeightedQuantileAlgo.type8 ||
-         algorithm == WeightedQuantileAlgo.harrellDavis || algorithm == WeightedQuantileAlgo.trimmedHarrellDavis)) ||
+         algorithm == QuantileAlgo.type7 || algorithm == QuantileAlgo.type8 ||
+         algorithm == QuantileAlgo.harrellDavis || algorithm == QuantileAlgo.trimmedHarrellDavis)) ||
     (interpretation == WeightInterpretation.frequency && isFrequencyQuantileAlgo!algorithm);
 
-private enum weightedQuantileUsesEffectiveSize(WeightInterpretation interpretation, WeightedQuantileAlgo algorithm) =
+private enum weightedQuantileUsesEffectiveSize(WeightInterpretation interpretation, QuantileAlgo algorithm) =
     interpretation == WeightInterpretation.relative &&
-    (algorithm == WeightedQuantileAlgo.harrellDavis || algorithm == WeightedQuantileAlgo.trimmedHarrellDavis ||
-     algorithm == WeightedQuantileAlgo.type7 || algorithm == WeightedQuantileAlgo.type8);
+    (algorithm == QuantileAlgo.harrellDavis || algorithm == QuantileAlgo.trimmedHarrellDavis ||
+     algorithm == QuantileAlgo.type7 || algorithm == QuantileAlgo.type8);
 
 // Counts must also be exact in the floating-point rank calculation.
 static if (real.mant_dig < 64)
@@ -2491,7 +2478,7 @@ else
     private enum ulong weightedQuantileMaxFrequency = ulong.max;
 
 // Algorithms with the same workspace layout can share allocation and sorting code.
-private alias WeightedQuantileEntry(T, WeightInterpretation interpretation, WeightedQuantileAlgo algorithm) =
+private alias WeightedQuantileEntry(T, WeightInterpretation interpretation, QuantileAlgo algorithm) =
     WeightedQuantileStorage!(T, interpretation == WeightInterpretation.frequency,
         weightedQuantileUsesEffectiveSize!(interpretation, algorithm));
 
@@ -2506,12 +2493,12 @@ private struct WeightedQuantileStorage(T, bool frequencies, bool effectiveSize)
         real upper;
 }
 
-private template WeightedQuantileResult(Data, WeightedQuantileAlgo algorithm)
+private template WeightedQuantileResult(Data, QuantileAlgo algorithm)
 {
     import mir.primitives: DeepElementType;
     import std.traits: Unqual;
     alias Element = Unqual!(DeepElementType!Data);
-    static if (algorithm != WeightedQuantileAlgo.inverseCDF)
+    static if (algorithm != QuantileAlgo.type1)
         alias WeightedQuantileResult = quantileType!(Element, QuantileAlgo.type7);
     else
         alias WeightedQuantileResult = Element;
@@ -2699,7 +2686,7 @@ private real weightedUniformShiftedOverlap(Workspace)(scope Workspace workspace,
 
 // Uniform-window counterpart of the beta-weighted estimators. Use suffixes
 // for upper windows so small upper masses survive rounded cumulative prefixes.
-private auto weightedUniformQuantileAt(F, WeightedQuantileAlgo algorithm, Workspace,
+private auto weightedUniformQuantileAt(F, QuantileAlgo algorithm, Workspace,
     bool shifted = false)(
     scope Workspace workspace, real probability, real effectiveSize)
 {
@@ -2715,7 +2702,7 @@ private auto weightedUniformQuantileAt(F, WeightedQuantileAlgo algorithm, Worksp
     // Below rank one, adding one to form h can erase the small interpolation
     // offset (e.g. equal weights on [0,1] at p=1e-20). Specialize this window
     // once per query; leave type8 and later type7 windows on their original path.
-    static if (algorithm == WeightedQuantileAlgo.type7 && !shifted)
+    static if (algorithm == QuantileAlgo.type7 && !shifted)
     {
         if ((effectiveSize - 1) * p < 1)
             return weightedUniformQuantileAt!(F, algorithm, Workspace, true)(
@@ -2729,7 +2716,7 @@ private auto weightedUniformQuantileAt(F, WeightedQuantileAlgo algorithm, Worksp
     }
     else
     {
-        static if (algorithm == WeightedQuantileAlgo.type7)
+        static if (algorithm == QuantileAlgo.type7)
             const rawH = (effectiveSize - 1) * p + 1;
         else
             const rawH = (effectiveSize + 1.0L / 3) * p + 1.0L / 3;
@@ -2863,7 +2850,7 @@ private struct WeightedQuantileExpansion
 // Work in unnormalized interval coordinates C*W rather than C/W. For type 7,
 // the window ends at (W*W-Q)*p+Q and has width Q. Type 8 uses three times these
 // coordinates to avoid rounding thirds: upper=(3*W*W+Q)*p+Q, width=3*Q.
-private F compensatedWeightedUniformAt(F, WeightedQuantileAlgo algorithm, Workspace, P)(
+private F compensatedWeightedUniformAt(F, QuantileAlgo algorithm, Workspace, P)(
     scope Workspace workspace, P probability,
     WeightedQuantileExpansion total, WeightedQuantileExpansion squares)
 {
@@ -2882,7 +2869,7 @@ private F compensatedWeightedUniformAt(F, WeightedQuantileAlgo algorithm, Worksp
     auto extent = total * total;
     auto width = squares;
     E upper;
-    static if (algorithm == WeightedQuantileAlgo.type7)
+    static if (algorithm == QuantileAlgo.type7)
         upper = (extent - squares) * p + squares;
     else
     {
@@ -2904,7 +2891,7 @@ private F compensatedWeightedUniformAt(F, WeightedQuantileAlgo algorithm, Worksp
             const i = reflected ? workspace.length - 1 - j : j;
             cumulative = cumulative + E(workspace[i].cumulative);
             auto current = cumulative * total;
-            static if (algorithm == WeightedQuantileAlgo.type8)
+            static if (algorithm == QuantileAlgo.type8)
                 current = current * E(3);
             const overlap = (min(current, upper) - max(previous, lower)).value;
             if (overlap > 0)
@@ -2927,7 +2914,7 @@ private F compensatedWeightedUniformAt(F, WeightedQuantileAlgo algorithm, Worksp
 }
 
 private WeightedQuantileState!(interpretation, algorithm) prepareCompensatedWeightedUniform(
-    WeightInterpretation interpretation, WeightedQuantileAlgo algorithm, Masses)(scope Masses masses, real maximum)
+    WeightInterpretation interpretation, QuantileAlgo algorithm, Masses)(scope Masses masses, real maximum)
 {
     alias E = WeightedQuantileExpansion;
     WeightedQuantileState!(interpretation, algorithm) state;
@@ -2955,13 +2942,13 @@ private struct FrequencyQuantileRank
     real fraction;
 }
 
-private FrequencyQuantileRank frequencyQuantileRank(WeightedQuantileAlgo algorithm)(
+private FrequencyQuantileRank frequencyQuantileRank(QuantileAlgo algorithm)(
     ulong total, real probability)
 {
     import std.math: floor;
     if (total > ordinaryFrequencyRankLimit)
         return compensatedFrequencyQuantileRank!algorithm(total, probability);
-    static if (algorithm == WeightedQuantileAlgo.type7)
+    static if (algorithm == QuantileAlgo.type7)
         const rank = cast(real)(total - 1) * probability;
     else
         // Equivalent to (N+1/3)*p-2/3, with an exact zero correction at p=0.5.
@@ -2975,7 +2962,7 @@ private FrequencyQuantileRank frequencyQuantileRank(WeightedQuantileAlgo algorit
 
 // Keep the integer part and fractional part separate. At large total counts,
 // adding a small correction to the full rank would immediately round it away.
-private FrequencyQuantileRank compensatedFrequencyQuantileRank(WeightedQuantileAlgo algorithm)(
+private FrequencyQuantileRank compensatedFrequencyQuantileRank(QuantileAlgo algorithm)(
     ulong total, real probability)
 {
     import std.math: floor;
@@ -2993,7 +2980,7 @@ private FrequencyQuantileRank compensatedFrequencyQuantileRank(WeightedQuantileA
     const residual = ((ah * bh - rank) + ah * bl + al * bh) + al * bl;
     auto index = cast(ulong) floor(rank);
     auto fraction = (rank - cast(real) index) + residual;
-    static if (algorithm == WeightedQuantileAlgo.type8)
+    static if (algorithm == QuantileAlgo.type8)
     {
         // Type 8 adds (4*p-2)/3 to the type 7 rank. Sum three times the
         // fractional part and that numerator with compensation. Subtract any
@@ -3052,7 +3039,7 @@ private auto frequencyQuantileFromRank(F, Workspace)(
     return interpolateQuantile!F(workspace[first].value, workspace[first + 1].value, fraction);
 }
 
-private auto weightedQuantileAt(F, WeightInterpretation interpretation, WeightedQuantileAlgo algorithm, Workspace, P)(
+private auto weightedQuantileAt(F, WeightInterpretation interpretation, QuantileAlgo algorithm, Workspace, P)(
     scope Workspace workspace, P probability, real effectiveSize)
 {
     import std.math: isFinite;
@@ -3071,11 +3058,11 @@ private auto weightedQuantileAt(F, WeightInterpretation interpretation, Weighted
         if (rank.index == 0 && rank.fraction == 0) return cast(F) workspace[0].value;
         return frequencyQuantileFromRank!F(workspace, rank.index, rank.fraction);
     }
-    else static if (algorithm == WeightedQuantileAlgo.type7 || algorithm == WeightedQuantileAlgo.type8)
+    else static if (algorithm == QuantileAlgo.type7 || algorithm == QuantileAlgo.type8)
         return weightedUniformQuantileAt!(F, algorithm)(workspace, cast(real) probability, effectiveSize);
-    else static if (algorithm == WeightedQuantileAlgo.harrellDavis ||
-        algorithm == WeightedQuantileAlgo.trimmedHarrellDavis)
-        return weightedHarrellDavisAt!(F, algorithm == WeightedQuantileAlgo.trimmedHarrellDavis)(workspace, cast(real) probability, effectiveSize);
+    else static if (algorithm == QuantileAlgo.harrellDavis ||
+        algorithm == QuantileAlgo.trimmedHarrellDavis)
+        return weightedHarrellDavisAt!(F, algorithm == QuantileAlgo.trimmedHarrellDavis)(workspace, cast(real) probability, effectiveSize);
     else
     {
         const target = cast(real) probability * workspace[$ - 1].cumulative;
@@ -3113,7 +3100,7 @@ private auto weightedQuantileAt(F, WeightInterpretation interpretation, Weighted
             else
                 high = mid;
         }
-        static if (algorithm == WeightedQuantileAlgo.averagedInverseCDF)
+        static if (algorithm == QuantileAlgo.type2)
         {
             // Locate the end of the equal-value group without changing scratch
             // storage or adding a linear scan per probability.
@@ -3196,7 +3183,7 @@ private struct WeightedQuantileInput
     real maximum;
 }
 
-private WeightedQuantileInput validateWeightedQuantileInput(WeightInterpretation interpretation, WeightedQuantileAlgo algorithm,
+private WeightedQuantileInput validateWeightedQuantileInput(WeightInterpretation interpretation, QuantileAlgo algorithm,
     bool checkOrder = false, bool checkPartitions = false, Values, Masses)(scope Values values, scope Masses masses)
 {
     import mir.primitives: DeepElementType;
@@ -3280,14 +3267,14 @@ private WeightedQuantileInput validateWeightedQuantileInput(WeightInterpretation
 // Metadata has no ownership or references to the input/workspace. Most
 // algorithms need only an effective sample size (or no runtime metadata).
 // The uniform fallback instead retains expansion totals for normalized masses.
-private struct WeightedQuantileState(WeightInterpretation interpretation, WeightedQuantileAlgo algorithm)
+private struct WeightedQuantileState(WeightInterpretation interpretation, QuantileAlgo algorithm)
 {
     static if (weightedQuantileUsesEffectiveSize!(interpretation, algorithm))
         real effectiveSize = 1;
     else
         enum real effectiveSize = 1;
     static if (interpretation == WeightInterpretation.relative &&
-        (algorithm == WeightedQuantileAlgo.type7 || algorithm == WeightedQuantileAlgo.type8))
+        (algorithm == QuantileAlgo.type7 || algorithm == QuantileAlgo.type8))
     {
         bool compensated;
         WeightedQuantileExpansion total, squares;
@@ -3483,7 +3470,7 @@ private bool selectWeightedBatch(Workspace, Target, F, size_t N, Higher...)(scop
     return true;
 }
 
-private bool tryWeightedBatch(WeightInterpretation interpretation, WeightedQuantileAlgo algorithm, Workspace, Levels, F)(
+private bool tryWeightedBatch(WeightInterpretation interpretation, QuantileAlgo algorithm, Workspace, Levels, F)(
     scope Workspace workspace,
     real maximum, scope Levels probabilities, ref WeightedBatchResult!F batch)
 {
@@ -3582,7 +3569,7 @@ private bool tryWeightedBatch(WeightInterpretation interpretation, WeightedQuant
         }
         return true;
     }
-    else static if (algorithm == WeightedQuantileAlgo.averagedInverseCDF)
+    else static if (algorithm == QuantileAlgo.type2)
         // At the root, the highest value has cumulative probability one and
         // never needs a successor. Left partitions supply their actual bound.
         return selectWeightedBatch(workspace, requests, 0.0L, total, batch.values, budget,
@@ -3594,7 +3581,7 @@ private bool tryWeightedBatch(WeightInterpretation interpretation, WeightedQuant
 // Copy the validated positive-weight observations in preparation for queries.
 // The caller retains ownership; evaluation never changes these entries.
 private WeightedQuantileState!(interpretation, algorithm) prepareWeightedQuantileWorkspace(
-    WeightInterpretation interpretation, WeightedQuantileAlgo algorithm, Workspace, Values, Masses, BatchArgs...)(
+    WeightInterpretation interpretation, QuantileAlgo algorithm, Workspace, Values, Masses, BatchArgs...)(
     scope Workspace workspace, scope Values values, scope Masses masses, real maximum, scope auto ref BatchArgs batchArgs)
 {
     import mir.ndslice.sorting: sort;
@@ -3637,7 +3624,7 @@ private WeightedQuantileState!(interpretation, algorithm) prepareWeightedQuantil
 
 // Entries are in ascending observation order, then ascending raw weight order.
 private WeightedQuantileState!(interpretation, algorithm) accumulateWeightedQuantileWorkspace(
-    WeightInterpretation interpretation, WeightedQuantileAlgo algorithm, Workspace)(scope Workspace workspace, real maximum)
+    WeightInterpretation interpretation, QuantileAlgo algorithm, Workspace)(scope Workspace workspace, real maximum)
 {
     import mir.ndslice.topology : map;
     scope auto cumulative = workspace.map!"a.cumulative";
@@ -3647,10 +3634,10 @@ private WeightedQuantileState!(interpretation, algorithm) accumulateWeightedQuan
         return accumulateWeightedQuantileMasses!(interpretation, algorithm)(cumulative, maximum);
 }
 
-private auto accumulateWeightedQuantileMasses(WeightInterpretation interpretation, WeightedQuantileAlgo algorithm,
+private auto accumulateWeightedQuantileMasses(WeightInterpretation interpretation, QuantileAlgo algorithm,
     Cumulative, Upper = typeof(null))(scope Cumulative cumulativeWeights, real maximum, scope Upper upperWeights = Upper.init)
 {
-    enum uniform = algorithm == WeightedQuantileAlgo.type7 || algorithm == WeightedQuantileAlgo.type8;
+    enum uniform = algorithm == QuantileAlgo.type7 || algorithm == QuantileAlgo.type8;
     static if (weightedQuantileUsesEffectiveSize!(interpretation, algorithm))
     {
         Summator!(real, Summation.kahan) suffix, squares;
@@ -3742,17 +3729,17 @@ version(mir_stat_test) @safe pure nothrow @nogc unittest
 {
     import mir.ndslice : sliced;
     real[3] masses = [real.epsilon / 4, 1, real.epsilon / 2], upper;
-    accumulateWeightedQuantileMasses!(WeightInterpretation.relative, WeightedQuantileAlgo.harrellDavis)(
+    accumulateWeightedQuantileMasses!(WeightInterpretation.relative, QuantileAlgo.harrellDavis)(
         masses[].sliced, 1, upper[].sliced);
     assert(masses[$ - 1] == 1);
     assert(upper[0] == masses[$ - 1]);
 }
 
-private F preparedWeightedQuantileAt(F, WeightInterpretation interpretation, WeightedQuantileAlgo algorithm, Workspace, P)(
+private F preparedWeightedQuantileAt(F, WeightInterpretation interpretation, QuantileAlgo algorithm, Workspace, P)(
     scope Workspace workspace, P probability, const ref WeightedQuantileState!(interpretation, algorithm) state)
 {
     static if (interpretation == WeightInterpretation.relative &&
-        (algorithm == WeightedQuantileAlgo.type7 || algorithm == WeightedQuantileAlgo.type8))
+        (algorithm == QuantileAlgo.type7 || algorithm == QuantileAlgo.type8))
         if (state.compensated)
             return compensatedWeightedUniformAt!(F, algorithm)(workspace, probability, state.total, state.squares);
     return weightedQuantileAt!(F, interpretation, algorithm)(workspace, probability, state.effectiveSize);
@@ -3772,7 +3759,7 @@ private auto weightedObservationSlice(Data)(return scope auto ref Data data)
 
 private enum WeightedQuantilePreparation { automatic, sortFirst, assumeSorted }
 
-private auto allocatedWeightedQuantile(F, WeightInterpretation interpretation, WeightedQuantileAlgo algorithm,
+private auto allocatedWeightedQuantile(F, WeightInterpretation interpretation, QuantileAlgo algorithm,
     QuantileAllocation allocation, size_t fixedResultLength = 0,
     WeightedQuantilePreparation preparation = WeightedQuantilePreparation.automatic, Context, Weights, Data, P)(
     ref Context context, scope auto ref Weights weights,
@@ -3883,7 +3870,7 @@ private auto allocatedWeightedQuantile(F, WeightInterpretation interpretation, W
     }
 }
 
-private auto dispatchWeightedQuantile(F, WeightInterpretation interpretation, WeightedQuantileAlgo algorithm,
+private auto dispatchWeightedQuantile(F, WeightInterpretation interpretation, QuantileAlgo algorithm,
     QuantileAllocation allocation, WeightedQuantilePreparation preparation = WeightedQuantilePreparation.automatic,
     Context, Weights, Data, P...)(
     ref Context context, scope auto ref Weights weights, scope auto ref Data data,
@@ -3982,14 +3969,14 @@ version(mir_stat_test) @safe unittest
 /++ Compute quantiles of the sample represented by occurrence counts without expanding it.
 Params:
     F = optional floating-point result type; integral observations default to double
-    algorithm = WeightedQuantileAlgo.type7 (default) or WeightedQuantileAlgo.type8
+    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total at most min(ulong.max, 2^^real.mant_dig)
     probabilities = a scalar, a one-dimensional batch, or variadic probabilities in [0, 1]; omit for the minimum, quartiles, and maximum
 Returns:
     A scalar for a scalar probability or a GC-owned slice in caller order. Endpoints select the positive-count extrema.
 +/
-template frequencyQuantile(F = void, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.type7)
+template frequencyQuantile(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
     if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isFloatingPoint!F))
 {
     /// ditto
@@ -4018,7 +4005,7 @@ template frequencyQuantile(F = void, WeightedQuantileAlgo algorithm = WeightedQu
 }
 
 /// ditto
-template frequencyQuantile(WeightedQuantileAlgo algorithm)
+template frequencyQuantile(QuantileAlgo algorithm)
     if (isFrequencyQuantileAlgo!algorithm)
 {
     alias frequencyQuantile = .frequencyQuantile!(void, algorithm);
@@ -4041,10 +4028,10 @@ Pass observations first, then weights, followed by probabilities, as in
 argument order of weighted means and sums.
 
 Use weights to change the probability mass assigned to observations, for example
-when reweighting simulated outcomes. $(LINK2 #.WeightedQuantileAlgo.inverseCDF, $(D WeightedQuantileAlgo.inverseCDF))
+when reweighting simulated outcomes. $(LINK2 #.QuantileAlgo.type1, $(D QuantileAlgo.type1))
 returns observed values without interpolation; it is the relative-weight default.
 With equal weights, this matches ordinary type 1, not the interpolating type 7
-default of $(LREF quantile). Select $(LINK2 #.WeightedQuantileAlgo.type7, $(D WeightedQuantileAlgo.type7))
+default of $(LREF quantile). Select $(LINK2 #.QuantileAlgo.type7, $(D QuantileAlgo.type7))
 explicitly when that equal-weight convention is wanted.
 
 Use $(LREF frequencyQuantile) for counts of repeated observations; its
@@ -4053,8 +4040,8 @@ counts [2, 2], frequency type7 gives a first quartile of 0, as for [0, 0, 10, 10
 Relative type7 gives 2.5 because the weights describe emphasis on two rows.
 
 An optional result type comes first, followed by the estimator. The default
-relative quantile and interquartile range use inverseCDF. Relative median
-and median absolute deviation use averagedInverseCDF by default.
+relative quantile and interquartile range use type1. Relative median
+and median absolute deviation use type2 by default.
 
 Weights and observations must be one-dimensional arrays or Mir slices of equal
 length. Weights must be finite and nonnegative, with at least one positive weight.
@@ -4064,19 +4051,19 @@ These requirements are checked with assertions.
 
 Inputs are never modified. A scalar probability returns a scalar. A probability
 array/slice or multiple probabilities returns an owning slice. Omitting
-probabilities requests $(TT [0, 0.25, 0.5, 0.75, 1]). For inverseCDF the inferred
+probabilities requests $(TT [0, 0.25, 0.5, 0.75, 1]). For type1 the inferred
 output type is the unqualified observation type, including integral types.
 All other algorithms promote integral observations to double and preserve
 floating observation types. An explicit F selects the result type; algorithms
-other than inverseCDF require a floating-point F.
+other than type1 require a floating-point F.
 
 With relative interpretation, the mathematical result is invariant to positive
 rescaling of all weights. Frequency interpretation uses exact cumulative integer counts and the total frequency as sample size.
 For probability-weight algorithms, cumulative masses use compensated summation
-in $(TT real). InverseCDF and averagedInverseCDF scale weights by a common power
+in $(TT real). Types 1 and 2 scale weights by a common power
 of two to avoid raw-sum overflow without introducing division roundoff into
 otherwise exactly representable weights. Other probability-weight algorithms
-divide by the largest weight. For inverseCDF and averagedInverseCDF, each
+divide by the largest weight. For type1 and type2, each
 boundary is the cumulative mass divided by the total mass in $(TT real).
 The requested probability is compared with that represented boundary without a
 tolerance. This avoids rounding the probability onto a boundary by multiplying
@@ -4090,7 +4077,7 @@ Preparation takes linear time when the positive-weight entries can be used
 directly or reversed. Other inputs use the usual sort, including equal-weight
 ties between opposite signed zeros. For n observations and k probabilities,
 the following bounds include the cost of sorting.
-inverseCDF, averagedInverseCDF, and frequency type7/type8 take
+type1, type2, and frequency type7/type8 take
 $(TT O(n log n + k log n)) time. Harrell-Davis takes
 $(TT O(n log n + k*n)) time, including beta CDF evaluations, and reuses effective
 sample size and cumulative masses across probabilities. Trimmed Harrell-Davis
@@ -4119,12 +4106,12 @@ These safeguards do not guarantee uniform accuracy in extreme beta tails.
 
 Params:
     F = explicit result type; inferred from observations when omitted
-    algorithm = inverseCDF by default
+    algorithm = type1 by default
 See_also:
-    $(LREF WeightedQuantileAlgo), $(LREF rcWeightedQuantile), $(LREF makeWeightedQuantile)
+    $(LREF QuantileAlgo), $(LREF rcWeightedQuantile), $(LREF makeWeightedQuantile)
 +/
-template weightedQuantile(F, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF)
-    if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm) && (algorithm == WeightedQuantileAlgo.inverseCDF || isFloatingPoint!F))
+template weightedQuantile(F, QuantileAlgo algorithm = QuantileAlgo.type1)
+    if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm) && (algorithm == QuantileAlgo.type1 || isFloatingPoint!F))
 {
     /++
     Params:
@@ -4160,7 +4147,7 @@ template weightedQuantile(F, WeightedQuantileAlgo algorithm = WeightedQuantileAl
 }
 
 /// ditto
-template weightedQuantile(WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF)
+template weightedQuantile(QuantileAlgo algorithm = QuantileAlgo.type1)
     if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm))
 {
     /++
@@ -4197,7 +4184,7 @@ template weightedQuantile(WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.
 
 }
 
-private auto dispatchSortedWeightedQuantile(F, WeightInterpretation interpretation, WeightedQuantileAlgo algorithm,
+private auto dispatchSortedWeightedQuantile(F, WeightInterpretation interpretation, QuantileAlgo algorithm,
     QuantileAllocation allocation, WeightedQuantilePreparation preparation = WeightedQuantilePreparation.assumeSorted,
     Context, Data, Weights, P...)(ref Context context, scope auto ref Data data,
     scope auto ref Weights weights, scope auto ref P probabilities)
@@ -4222,14 +4209,14 @@ private auto dispatchSortedWeightedQuantile(F, WeightInterpretation interpretati
 /++ Copy and order positive-count rows before evaluating expanded-sample quantiles.
 Params:
     F = optional floating-point result type; integral observations default to double
-    algorithm = WeightedQuantileAlgo.type7 (default) or WeightedQuantileAlgo.type8
+    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
     probabilities = a scalar, a one-dimensional batch, or variadic probabilities in [0, 1]; omit for the minimum, quartiles, and maximum
 Returns:
     A scalar for a scalar probability or a GC-owned slice in caller order. Endpoints select the positive-count extrema.
 +/
-template frequencyQuantileSortFirst(F = void, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.type7)
+template frequencyQuantileSortFirst(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
     if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isFloatingPoint!F))
 {
     /// ditto
@@ -4258,7 +4245,7 @@ template frequencyQuantileSortFirst(F = void, WeightedQuantileAlgo algorithm = W
 }
 
 /// ditto
-template frequencyQuantileSortFirst(WeightedQuantileAlgo algorithm)
+template frequencyQuantileSortFirst(QuantileAlgo algorithm)
     if (isFrequencyQuantileAlgo!algorithm)
 {
     alias frequencyQuantileSortFirst = .frequencyQuantileSortFirst!(void, algorithm);
@@ -4269,7 +4256,7 @@ Observations and weights are preserved. Already ordered rows can be used directl
 after copying. Rows are ordered by observation, then by raw weight within ties.
 Params:
     F = optional result type, inferred as for $(LREF weightedQuantile)
-    algorithm = weighted estimator, default inverseCDF
+    algorithm = weighted estimator, default type1
     data = one-dimensional observations with finite positive-weight values.
         A default ascending Phobos SortedRange orders only the observations.
     weights = aligned finite nonnegative weights with at least one positive weight.
@@ -4279,9 +4266,9 @@ Returns:
     A scalar for a scalar probability, otherwise a GC-owned slice in caller probability order.
     Endpoints select the minimum and maximum positive-weight observations.
 +/
-template weightedQuantileSortFirst(F = void, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF)
+template weightedQuantileSortFirst(F = void, QuantileAlgo algorithm = QuantileAlgo.type1)
     if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm) &&
-        (is(F == void) || algorithm == WeightedQuantileAlgo.inverseCDF || isFloatingPoint!F))
+        (is(F == void) || algorithm == QuantileAlgo.type1 || isFloatingPoint!F))
 {
     /// ditto
     auto weightedQuantileSortFirst(Data, Weights, P...)(
@@ -4313,7 +4300,7 @@ template weightedQuantileSortFirst(F = void, WeightedQuantileAlgo algorithm = We
 }
 
 /// ditto
-template weightedQuantileSortFirst(WeightedQuantileAlgo algorithm)
+template weightedQuantileSortFirst(QuantileAlgo algorithm)
 {
     alias weightedQuantileSortFirst = .weightedQuantileSortFirst!(void, algorithm);
 }
@@ -4341,7 +4328,7 @@ version(mir_stat_test) @safe unittest
     real boundary = 1.0L / 14;
     real[5] levels = [nextUp(boundary), boundary, nextDown(boundary), 1, 0];
     static foreach (meaning; EnumMembers!WeightInterpretation)
-    static foreach (algo; EnumMembers!WeightedQuantileAlgo)
+    static foreach (algo; EnumMembers!QuantileAlgo)
     static if (validWeightedQuantileOptions!(meaning, algo))
     {{
         static if (meaning == WeightInterpretation.frequency)
@@ -4370,14 +4357,14 @@ version(mir_stat_test) @safe unittest
 /++ Copy and order positive-count rows before evaluating expanded-sample quantiles.
 Params:
     F = optional floating-point result type; integral observations default to double
-    algorithm = WeightedQuantileAlgo.type7 (default) or WeightedQuantileAlgo.type8
+    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
     probabilities = a scalar, a one-dimensional batch, or variadic probabilities in [0, 1]; omit for the minimum, quartiles, and maximum
 Returns:
     A scalar for a scalar probability or a reference-counted slice in caller order. Endpoints select the positive-count extrema.
 +/
-template rcFrequencyQuantileSortFirst(F = void, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.type7)
+template rcFrequencyQuantileSortFirst(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
     if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isFloatingPoint!F))
 {
     /// ditto
@@ -4406,7 +4393,7 @@ template rcFrequencyQuantileSortFirst(F = void, WeightedQuantileAlgo algorithm =
 }
 
 /// ditto
-template rcFrequencyQuantileSortFirst(WeightedQuantileAlgo algorithm)
+template rcFrequencyQuantileSortFirst(QuantileAlgo algorithm)
     if (isFrequencyQuantileAlgo!algorithm)
 {
     alias rcFrequencyQuantileSortFirst = .rcFrequencyQuantileSortFirst!(void, algorithm);
@@ -4417,7 +4404,7 @@ Observations and weights are preserved. Already ordered rows can be used directl
 after copying. Rows are ordered by observation, then by raw weight within ties.
 Params:
     F = optional result type, inferred as for $(LREF weightedQuantile)
-    algorithm = weighted estimator, default inverseCDF
+    algorithm = weighted estimator, default type1
     data = one-dimensional observations with finite positive-weight values.
         A default ascending Phobos SortedRange orders only the observations.
     weights = aligned finite nonnegative weights with at least one positive weight.
@@ -4427,9 +4414,9 @@ Returns:
     A scalar for a scalar probability, otherwise a reference-counted slice in caller probability order.
     Endpoints select the minimum and maximum positive-weight observations.
 +/
-template rcWeightedQuantileSortFirst(F = void, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF)
+template rcWeightedQuantileSortFirst(F = void, QuantileAlgo algorithm = QuantileAlgo.type1)
     if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm) &&
-        (is(F == void) || algorithm == WeightedQuantileAlgo.inverseCDF || isFloatingPoint!F))
+        (is(F == void) || algorithm == QuantileAlgo.type1 || isFloatingPoint!F))
 {
     /// ditto
     auto rcWeightedQuantileSortFirst(Data, Weights, P...)(
@@ -4461,7 +4448,7 @@ template rcWeightedQuantileSortFirst(F = void, WeightedQuantileAlgo algorithm = 
 }
 
 /// ditto
-template rcWeightedQuantileSortFirst(WeightedQuantileAlgo algorithm)
+template rcWeightedQuantileSortFirst(QuantileAlgo algorithm)
 {
     alias rcWeightedQuantileSortFirst = .rcWeightedQuantileSortFirst!(void, algorithm);
 }
@@ -4480,7 +4467,7 @@ version(mir_stat_test) @safe pure nothrow @nogc unittest
 /++ Copy and order positive-count rows before evaluating expanded-sample quantiles.
 Params:
     F = optional floating-point result type; integral observations default to double
-    algorithm = WeightedQuantileAlgo.type7 (default) or WeightedQuantileAlgo.type8
+    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
     allocator = allocator for scratch and any batch result
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
@@ -4488,7 +4475,7 @@ Params:
 Returns:
     A scalar for a scalar probability or a custom-allocated slice in caller order. Endpoints select the positive-count extrema. Dispose of batch results with the same allocator.
 +/
-template makeFrequencyQuantileSortFirst(F = void, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.type7)
+template makeFrequencyQuantileSortFirst(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
     if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isFloatingPoint!F))
 {
     /// ditto
@@ -4517,7 +4504,7 @@ template makeFrequencyQuantileSortFirst(F = void, WeightedQuantileAlgo algorithm
 }
 
 /// ditto
-template makeFrequencyQuantileSortFirst(WeightedQuantileAlgo algorithm)
+template makeFrequencyQuantileSortFirst(QuantileAlgo algorithm)
     if (isFrequencyQuantileAlgo!algorithm)
 {
     alias makeFrequencyQuantileSortFirst = .makeFrequencyQuantileSortFirst!(void, algorithm);
@@ -4528,7 +4515,7 @@ Observations and weights are preserved. Already ordered rows can be used directl
 after copying. Rows are ordered by observation, then by raw weight within ties.
 Params:
     F = optional result type, inferred as for $(LREF weightedQuantile)
-    algorithm = weighted estimator, default inverseCDF
+    algorithm = weighted estimator, default type1
     allocator = allocator for positive-weight scratch and batch output
     data = one-dimensional observations with finite positive-weight values.
         A default ascending Phobos SortedRange orders only the observations.
@@ -4539,9 +4526,9 @@ Returns:
     A scalar for a scalar probability, otherwise a custom-allocated slice in caller probability order.
     Endpoints select the minimum and maximum positive-weight observations. Dispose the result field with allocator.
 +/
-template makeWeightedQuantileSortFirst(F = void, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF)
+template makeWeightedQuantileSortFirst(F = void, QuantileAlgo algorithm = QuantileAlgo.type1)
     if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm) &&
-        (is(F == void) || algorithm == WeightedQuantileAlgo.inverseCDF || isFloatingPoint!F))
+        (is(F == void) || algorithm == QuantileAlgo.type1 || isFloatingPoint!F))
 {
     /// ditto
     auto makeWeightedQuantileSortFirst(Allocator, Data, Weights, P...)(
@@ -4573,7 +4560,7 @@ template makeWeightedQuantileSortFirst(F = void, WeightedQuantileAlgo algorithm 
 }
 
 /// ditto
-template makeWeightedQuantileSortFirst(WeightedQuantileAlgo algorithm)
+template makeWeightedQuantileSortFirst(QuantileAlgo algorithm)
 {
     alias makeWeightedQuantileSortFirst = .makeWeightedQuantileSortFirst!(void, algorithm);
 }
@@ -4584,7 +4571,7 @@ version(mir_stat_test) @system pure nothrow @nogc unittest
     import std.experimental.allocator : dispose;
     import std.experimental.allocator.mallocator : Mallocator;
     const int[3] values = [4, 1, 2], weights = [1, 1, 1];
-    auto result = makeWeightedQuantileSortFirst!(float, WeightedQuantileAlgo.inverseCDF)(
+    auto result = makeWeightedQuantileSortFirst!(float, QuantileAlgo.type1)(
         Mallocator.instance, values, weights, 0.0, 1.0);
     scope(exit) Mallocator.instance.dispose(result.field);
     assert(result == [1.0f, 4.0f]);
@@ -4608,14 +4595,14 @@ version(mir_stat_test) @system unittest
 /++ Compute expanded-sample quantiles directly from ordered observation/count rows.
 Params:
     F = optional floating-point result type; integral observations default to double
-    algorithm = WeightedQuantileAlgo.type7 (default) or WeightedQuantileAlgo.type8
+    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
     data = one-dimensional observations; positive-count rows must be ordered by value, then count within ties
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
     probabilities = a scalar, a one-dimensional batch, or variadic probabilities in [0, 1]; omit for the minimum, quartiles, and maximum
 Returns:
     A scalar for a scalar probability or a GC-owned slice in caller order. Endpoints select the positive-count extrema.
 +/
-template frequencyQuantileAssumeSorted(F = void, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.type7)
+template frequencyQuantileAssumeSorted(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
     if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isFloatingPoint!F))
 {
     /// ditto
@@ -4644,7 +4631,7 @@ template frequencyQuantileAssumeSorted(F = void, WeightedQuantileAlgo algorithm 
 }
 
 /// ditto
-template frequencyQuantileAssumeSorted(WeightedQuantileAlgo algorithm)
+template frequencyQuantileAssumeSorted(QuantileAlgo algorithm)
     if (isFrequencyQuantileAlgo!algorithm)
 {
     alias frequencyQuantileAssumeSorted = .frequencyQuantileAssumeSorted!(void, algorithm);
@@ -4660,8 +4647,8 @@ order alone; the caller also guarantees the weight order within ties.
 
 Params:
     F = optional numeric result type. Defaults to the observation type for
-        inverseCDF and otherwise promotes integral observations to double and preserves floating-point types.
-    algorithm = weighted estimator, default inverseCDF
+        type1 and otherwise promotes integral observations to double and preserves floating-point types.
+    algorithm = weighted estimator, default type1
     data = one-dimensional array or Mir slice. Positive-weight observations
         must be finite and ascending. A default ascending Phobos SortedRange
         over either input form is also accepted.
@@ -4676,9 +4663,9 @@ Returns:
     result per requested probability in caller order. Endpoints select the
     minimum and maximum positive-weight observations.
 +/
-template weightedQuantileAssumeSorted(F, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF)
+template weightedQuantileAssumeSorted(F, QuantileAlgo algorithm = QuantileAlgo.type1)
     if (!is(F == void) && validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm) &&
-        (algorithm == WeightedQuantileAlgo.inverseCDF || isFloatingPoint!F))
+        (algorithm == QuantileAlgo.type1 || isFloatingPoint!F))
 {
     /// ditto
     auto weightedQuantileAssumeSorted(Data, Weights, P...)(
@@ -4707,7 +4694,7 @@ template weightedQuantileAssumeSorted(F, WeightedQuantileAlgo algorithm = Weight
 }
 
 /// ditto
-template weightedQuantileAssumeSorted(WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF)
+template weightedQuantileAssumeSorted(QuantileAlgo algorithm = QuantileAlgo.type1)
     if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm))
 {
     /// ditto
@@ -4759,7 +4746,7 @@ version(mir_stat_test)
     import std.traits : EnumMembers;
     const double[5] data = [1, 2, 2, 5, 99];
     static foreach (meaning; EnumMembers!WeightInterpretation)
-    static foreach (algo; EnumMembers!WeightedQuantileAlgo)
+    static foreach (algo; EnumMembers!QuantileAlgo)
     static if (validWeightedQuantileOptions!(meaning, algo))
     {{
         static if (meaning == WeightInterpretation.frequency)
@@ -4799,8 +4786,8 @@ version(mir_stat_test)
     // A SortedRange describes the values only. The same tie-weight
     // precondition applies when observations are wrapped.
     const double[5] weights = [1, 1e-19, 1, 2, 0];
-    assert(weightedQuantileAssumeSorted!(WeightedQuantileAlgo.type8)(assumeSorted(data[]), weights)
-        == weightedQuantile!(WeightedQuantileAlgo.type8)(data, weights));
+    assert(weightedQuantileAssumeSorted!(QuantileAlgo.type8)(assumeSorted(data[]), weights)
+        == weightedQuantile!(QuantileAlgo.type8)(data, weights));
 }
 
 version(mir_stat_test)
@@ -4839,13 +4826,13 @@ private size_t weightedRowIndexWords(Mass)(size_t rows) @safe pure nothrow @nogc
 /++ Size a ulong workspace for frequency quantiles.
 Pass the number of rows and optionally the number of positive counts.
 Params:
-    algorithm = WeightedQuantileAlgo.type7 (default) or WeightedQuantileAlgo.type8
+    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
 Returns:
     The required number of ulong elements, or an upper bound when only the row count is given.
 Throws:
     $(D OutOfMemoryError) if the required length exceeds $(D size_t.max).
 +/
-template frequencyQuantileScratchLength(WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.type7)
+template frequencyQuantileScratchLength(QuantileAlgo algorithm = QuantileAlgo.type7)
     if (isFrequencyQuantileAlgo!algorithm)
 {
     alias frequencyQuantileScratchLength = quantileScratchLengthImpl!(WeightInterpretation.frequency, algorithm);
@@ -4854,7 +4841,7 @@ template frequencyQuantileScratchLength(WeightedQuantileAlgo algorithm = Weighte
 /++ Size caller-owned numeric scratch for $(LREF weightedQuantileAssumeSortedInto).
 
 Params:
-    algorithm = estimator, default inverseCDF
+    algorithm = estimator, default type1
     rows = total number of observation rows
     positiveRows = number of rows with positive weight, when known
 
@@ -4865,7 +4852,8 @@ Returns:
 Throws:
     $(D OutOfMemoryError) if the required element count exceeds $(D size_t.max).
 +/
-template weightedQuantileScratchLength(WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF)
+template weightedQuantileScratchLength(QuantileAlgo algorithm = QuantileAlgo.type1)
+    if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm))
 {
     size_t weightedQuantileScratchLength(size_t rows, size_t positiveRows) @safe pure nothrow @nogc
     {
@@ -4880,7 +4868,7 @@ template weightedQuantileScratchLength(WeightedQuantileAlgo algorithm = Weighted
 }
 
 private template quantileScratchLengthImpl(WeightInterpretation interpretation = WeightInterpretation.relative,
-    WeightedQuantileAlgo algorithm = weightedTableDefault!interpretation)
+    QuantileAlgo algorithm = weightedTableDefault!interpretation)
     if (validWeightedQuantileOptions!(interpretation, algorithm))
 {
     size_t quantileScratchLengthImpl(size_t rows, size_t positiveRows) @safe pure nothrow @nogc
@@ -4911,7 +4899,7 @@ version(mir_stat_test) @system unittest
 {
     import core.exception : OutOfMemoryError;
     import std.exception : assertThrown;
-    alias required = weightedQuantileScratchLength!(WeightedQuantileAlgo.type8);
+    alias required = weightedQuantileScratchLength!(QuantileAlgo.type8);
     assert(required(0) == 0);
     const limit = size_t.max / 2;
     assert(required(limit, limit) == 2 * limit);
@@ -5032,7 +5020,7 @@ private void orderPositiveWeightedRows(Values, Weights)(scope Values values, sco
     }
 }
 
-private void weightedQuantileIntoImpl(WeightInterpretation interpretation, WeightedQuantileAlgo algorithm,
+private void weightedQuantileIntoImpl(WeightInterpretation interpretation, QuantileAlgo algorithm,
     bool sortFirst, Data, Weights, P, Output)(scope auto ref Data data, scope auto ref Weights weights,
     scope auto ref P probabilities, scope auto ref Output output, scope WeightedMass!interpretation[] scratch)
 {
@@ -5054,7 +5042,7 @@ private void weightedQuantileIntoImpl(WeightInterpretation interpretation, Weigh
         "Weighted quantiles require numeric values, weights, and output");
     static assert(isFloatingPoint!(Unqual!(DeepElementType!(typeof(levels)))),
         "Probabilities must be floating-point values");
-    static assert(algorithm == WeightedQuantileAlgo.inverseCDF || isFloatingPoint!F,
+    static assert(algorithm == QuantileAlgo.type1 || isFloatingPoint!F,
         "Interpolated quantiles require floating-point output");
     assert(destination.length == levels.length, "Output length must match probabilities");
     const input = validateWeightedQuantileInput!(interpretation, algorithm)(values.lightScope, masses.lightScope);
@@ -5108,7 +5096,7 @@ private void weightedQuantileIntoImpl(WeightInterpretation interpretation, Weigh
 Positive-count rows come first, ordered by value and then by count within ties.
 The five storage regions must be mutually disjoint, with distinct elements in each writable view.
 Params:
-    algorithm = WeightedQuantileAlgo.type7 (default) or WeightedQuantileAlgo.type8
+    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
     data = writable one-dimensional observations, finite wherever the count is positive
     counts = aligned writable whole-number counts as for $(LREF frequencyQuantile)
     probabilities = one-dimensional batch of probabilities in [0, 1]
@@ -5117,7 +5105,7 @@ Params:
 Returns:
     Writes the quantiles to output in caller order.
 +/
-template frequencyQuantileSortFirstInto(WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.type7)
+template frequencyQuantileSortFirstInto(QuantileAlgo algorithm = QuantileAlgo.type7)
     if (isFrequencyQuantileAlgo!algorithm)
 {
     /// ditto
@@ -5134,7 +5122,7 @@ Zero-weight rows follow in unspecified order. Each observation stays paired with
 All five storage regions must be mutually disjoint, and each writable view must have distinct elements.
 
 Params:
-    algorithm = estimator, default inverseCDF
+    algorithm = estimator, default type1
     data = writable one-dimensional observations. Positive-weight observations must be finite.
     weights = aligned writable finite nonnegative weights with at least one positive weight.
     probabilities = one-dimensional floating-point probabilities in [0, 1]
@@ -5149,7 +5137,7 @@ Returns:
     Endpoints select the positive-weight extrema. Signed zeros compare equal as for $(LREF weightedQuantile).
     Unused scratch elements are untouched.
 +/
-template weightedQuantileSortFirstInto(WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF)
+template weightedQuantileSortFirstInto(QuantileAlgo algorithm = QuantileAlgo.type1)
     if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm))
 {
     /// ditto
@@ -5207,7 +5195,7 @@ version(mir_stat_test) @safe pure nothrow @nogc unittest
     const double[3] levels = [0, 1, 0.5];
     double[6] output = -1;
     ulong[4] scratch = 42;
-    frequencyQuantileSortFirstInto!(WeightedQuantileAlgo.type7)(
+    frequencyQuantileSortFirstInto!(QuantileAlgo.type7)(
         data[].sliced.stride(2), weights[].sliced.stride(3), levels, output[].sliced.stride(2), scratch);
     assert(signbit(data[0]) && data[2] == 3 && data[4] == 5 && data[6] != data[6]);
     assert(data[1] == 99 && data[3] == 99 && data[5] == 99 && data[7] == 99);
@@ -5220,7 +5208,7 @@ version(mir_stat_test) @system unittest
 {
     import core.exception : AssertError;
     import std.exception : assertThrown;
-    alias algo = WeightedQuantileAlgo;
+    alias algo = QuantileAlgo;
     int[7] data = [1, 2, 9, 8, 4, 7, 5], weights = [0, 0, 1, 0, 2, 0, 3];
     const original = data, originalWeights = weights;
     const double[3] levels = [0.8, 0.25, 0.8];
@@ -5279,7 +5267,7 @@ version(mir_stat_test) @safe pure nothrow @nogc unittest
 
 /++ Write expanded-sample quantiles from ordered rows. All storage regions must be mutually disjoint.
 Params:
-    algorithm = WeightedQuantileAlgo.type7 (default) or WeightedQuantileAlgo.type8
+    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
     data = one-dimensional observations; positive-count rows must be ordered by value, then count within ties
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
     probabilities = one-dimensional batch of probabilities in [0, 1]
@@ -5288,7 +5276,7 @@ Params:
 Returns:
     Writes the quantiles to output in caller order.
 +/
-template frequencyQuantileAssumeSortedInto(WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.type7)
+template frequencyQuantileAssumeSortedInto(QuantileAlgo algorithm = QuantileAlgo.type7)
     if (isFrequencyQuantileAlgo!algorithm)
 {
     /// ditto
@@ -5319,7 +5307,7 @@ Uses the ordering and numerical conventions of $(LREF weightedQuantileAssumeSort
 Scratch and output must be disjoint from each other and from all inputs.
 
 Params:
-    algorithm = estimator, default inverseCDF
+    algorithm = estimator, default type1
     data = one-dimensional array or Mir slice, optionally wrapped in a default ascending
         Phobos SortedRange. Positive-weight observations must be finite and ascending.
     weights = aligned finite nonnegative weights, including at least one positive weight.
@@ -5335,7 +5323,8 @@ Returns:
     Results are written to output in probability order. Endpoints select the minimum
     and maximum positive-weight observations. Unused scratch elements are untouched.
 +/
-template weightedQuantileAssumeSortedInto(WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF)
+template weightedQuantileAssumeSortedInto(QuantileAlgo algorithm = QuantileAlgo.type1)
+    if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm))
 {
     /// ditto
     void weightedQuantileAssumeSortedInto(Data, Weights, P, Output)(
@@ -5366,7 +5355,7 @@ template weightedQuantileAssumeSortedInto(WeightedQuantileAlgo algorithm = Weigh
     }
 }
 
-private void assumeSortedQuantilesIntoImpl(WeightInterpretation interpretation, WeightedQuantileAlgo algorithm,
+private void assumeSortedQuantilesIntoImpl(WeightInterpretation interpretation, QuantileAlgo algorithm,
     Data, Weights, P, Output)(
     scope auto ref Data data, scope auto ref Weights weights, scope auto ref P probabilities,
     scope auto ref Output output, scope WeightedMass!interpretation[] scratch)
@@ -5403,7 +5392,7 @@ version(mir_stat_test) @safe unittest
 {
     import mir.ndslice : sliced, stride;
     import std.range : assumeSorted;
-    enum algorithm = WeightedQuantileAlgo.type8;
+    enum algorithm = QuantileAlgo.type8;
     const double[8] data = [0, 99, 2, 99, 2, 99, 5, 99];
     const double[4] levels = [1, 0.25, 0, 0.25];
     auto values = assumeSorted(data[].sliced.stride(2));
@@ -5453,7 +5442,7 @@ version(mir_stat_test) @safe unittest
 // Exercise every placement of zero, one, or two skipped rows using exact scratch.
 version(mir_stat_test) @safe pure nothrow @nogc unittest
 {
-    enum algorithm = WeightedQuantileAlgo.inverseCDF;
+    enum algorithm = QuantileAlgo.type1;
     alias required = weightedQuantileScratchLength!algorithm;
     const int[8] values = [10, 20, 30, 40, 50, 60, 70, 80];
     static assert(required(8, 5) == 10 && required(8) == 10);
@@ -5570,7 +5559,7 @@ unittest
     assert(weightedQuantile(values, reweighted, 0.5) == 30);
     assert(weightedQuantile(values, reweighted) == [0, 30, 30, 30, 30]);
     import mir.math.common: approxEqual;
-    auto smooth = weightedQuantile!(WeightedQuantileAlgo.harrellDavis)(values, reweighted, 0.5);
+    auto smooth = weightedQuantile!(QuantileAlgo.harrellDavis)(values, reweighted, 0.5);
     static assert(is(typeof(smooth) == double));
     assert(smooth.approxEqual(29.450762222351227));
 }
@@ -5585,11 +5574,11 @@ unittest
     import mir.ndslice.slice: sliced;
     const double[4] values = [1, 2, 3, 10000];
     const double[4] weights = [1, 4, 4, 1];
-    auto rcMedian = weightedQuantile!(WeightedQuantileAlgo.trimmedHarrellDavis)(
+    auto rcMedian = weightedQuantile!(QuantileAlgo.trimmedHarrellDavis)(
         values[].sliced, weights[].sliced, 0.5);
     assert(rcMedian.approxEqual(2.5));
     assert(weightedQuantile(values, weights, 0.5) == 2);
-    auto smooth = weightedQuantile!(WeightedQuantileAlgo.harrellDavis)(values, weights, 0.5);
+    auto smooth = weightedQuantile!(QuantileAlgo.harrellDavis)(values, weights, 0.5);
     assert(smooth.approxEqual(292.59361886338557));
 }
 
@@ -5603,11 +5592,11 @@ unittest
     import mir.ndslice.slice: sliced;
     const int[4] values = [0, 10, 20, 30];
     const int[4] equal = [1, 1, 1, 1], weights = [1, 1, 1, 7];
-    auto q7 = weightedQuantile!(WeightedQuantileAlgo.type7)(values, equal, 0.25);
-    auto q8 = weightedQuantile!(WeightedQuantileAlgo.type8)(values, equal, 0.25);
+    auto q7 = weightedQuantile!(QuantileAlgo.type7)(values, equal, 0.25);
+    auto q8 = weightedQuantile!(QuantileAlgo.type8)(values, equal, 0.25);
     assert(q7.approxEqual(7.5));
     assert(q8.approxEqual(25.0 / 6));
-    auto reweighted = weightedQuantile!(WeightedQuantileAlgo.type7)(
+    auto reweighted = weightedQuantile!(QuantileAlgo.type7)(
         values[].sliced, weights[].sliced, [0.25, 0.5, 0.75]);
     assert(reweighted[0].approxEqual(25.0));
     assert(reweighted[1].approxEqual(375.0 / 13));
@@ -5621,7 +5610,7 @@ version(mir_stat_test)
 unittest
 {
     const int[4] values = [0, 0, 10, 20], weights = [1, 1, 1, 1];
-    auto q = weightedQuantile!(WeightedQuantileAlgo.averagedInverseCDF)(
+    auto q = weightedQuantile!(QuantileAlgo.type2)(
         values, weights, [0.25, 0.5, 0.75]);
     assert(q == [0.0, 5.0, 15.0]);
     assert(weightedQuantile(values, weights, 0.5) == 0);
@@ -5634,23 +5623,23 @@ version(mir_stat_test)
 unittest
 {
     const int[2] values = [0, 10], counts = [2, 2], once = [1, 1];
-    alias frequency = frequencyQuantile!(WeightedQuantileAlgo.type7);
+    alias frequency = frequencyQuantile!(QuantileAlgo.type7);
     assert(frequency(values, counts, 0.25) == 0);
     assert(frequency(values, once, 0.25) == 2.5);
-    assert(weightedQuantile!(WeightedQuantileAlgo.type7)(values, counts, 0.25) == 2.5);
+    assert(weightedQuantile!(QuantileAlgo.type7)(values, counts, 0.25) == 2.5);
 }
 
 /++ Compute quantiles of the sample represented by occurrence counts without expanding it.
 Params:
     F = optional floating-point result type; integral observations default to double
-    algorithm = WeightedQuantileAlgo.type7 (default) or WeightedQuantileAlgo.type8
+    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
     probabilities = a scalar, a one-dimensional batch, or variadic probabilities in [0, 1]; omit for the minimum, quartiles, and maximum
 Returns:
     A scalar for a scalar probability or a reference-counted slice in caller order. Endpoints select the positive-count extrema.
 +/
-template rcFrequencyQuantile(F = void, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.type7)
+template rcFrequencyQuantile(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
     if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isFloatingPoint!F))
 {
     /// ditto
@@ -5679,7 +5668,7 @@ template rcFrequencyQuantile(F = void, WeightedQuantileAlgo algorithm = Weighted
 }
 
 /// ditto
-template rcFrequencyQuantile(WeightedQuantileAlgo algorithm)
+template rcFrequencyQuantile(QuantileAlgo algorithm)
     if (isFrequencyQuantileAlgo!algorithm)
 {
     alias rcFrequencyQuantile = .rcFrequencyQuantile!(void, algorithm);
@@ -5695,10 +5684,10 @@ Pass observations before weights: `rcWeightedQuantile(data, weights, probabiliti
 
 Params:
     F = explicit result type; inferred from observations when omitted
-    algorithm = inverseCDF by default
+    algorithm = type1 by default
 +/
-template rcWeightedQuantile(F, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF)
-    if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm) && (algorithm == WeightedQuantileAlgo.inverseCDF || isFloatingPoint!F))
+template rcWeightedQuantile(F, QuantileAlgo algorithm = QuantileAlgo.type1)
+    if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm) && (algorithm == QuantileAlgo.type1 || isFloatingPoint!F))
 {
     /++
     Params:
@@ -5732,7 +5721,7 @@ template rcWeightedQuantile(F, WeightedQuantileAlgo algorithm = WeightedQuantile
 }
 
 /// ditto
-template rcWeightedQuantile(WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF)
+template rcWeightedQuantile(QuantileAlgo algorithm = QuantileAlgo.type1)
     if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm))
 {
     /++
@@ -5770,7 +5759,7 @@ template rcWeightedQuantile(WeightedQuantileAlgo algorithm = WeightedQuantileAlg
 /// Select what the weights mean separately from the interpolation convention.
 @safe pure nothrow unittest
 {
-    alias Q = WeightedQuantileAlgo;
+    alias Q = QuantileAlgo;
     int[2] values = [0, 10], counts = [2, 2];
     // Counts represent [0, 0, 10, 10]. Type 7 selects ranks in that sample.
     assert(frequencyQuantile!(Q.type7)(values, counts, 0.25) == 0);
@@ -5785,7 +5774,7 @@ version(mir_stat_test)
 {
     import std.meta: AliasSeq;
     alias W = WeightInterpretation;
-    alias Q = WeightedQuantileAlgo;
+    alias Q = QuantileAlgo;
     int[2] values = [0, 10], counts = [1, 3];
     static foreach (fun; AliasSeq!(weightedQuantile, rcWeightedQuantile, makeWeightedQuantile,
         weightedInterquartileRange, weightedInterquartileRangeAssumeSorted,
@@ -5853,14 +5842,14 @@ unittest
 /++ Compute expanded-sample quantiles directly from ordered observation/count rows.
 Params:
     F = optional floating-point result type; integral observations default to double
-    algorithm = WeightedQuantileAlgo.type7 (default) or WeightedQuantileAlgo.type8
+    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
     data = one-dimensional observations; positive-count rows must be ordered by value, then count within ties
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
     probabilities = a scalar, a one-dimensional batch, or variadic probabilities in [0, 1]; omit for the minimum, quartiles, and maximum
 Returns:
     A scalar for a scalar probability or a reference-counted slice in caller order. Endpoints select the positive-count extrema.
 +/
-template rcFrequencyQuantileAssumeSorted(F = void, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.type7)
+template rcFrequencyQuantileAssumeSorted(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
     if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isFloatingPoint!F))
 {
     /// ditto
@@ -5889,7 +5878,7 @@ template rcFrequencyQuantileAssumeSorted(F = void, WeightedQuantileAlgo algorith
 }
 
 /// ditto
-template rcFrequencyQuantileAssumeSorted(WeightedQuantileAlgo algorithm)
+template rcFrequencyQuantileAssumeSorted(QuantileAlgo algorithm)
     if (isFrequencyQuantileAlgo!algorithm)
 {
     alias rcFrequencyQuantileAssumeSorted = .rcFrequencyQuantileAssumeSorted!(void, algorithm);
@@ -5901,7 +5890,7 @@ $(LREF weightedQuantileAssumeSorted). Scratch and batch results use reference-co
 
 Params:
     F = optional result type, inferred as for $(LREF weightedQuantileAssumeSorted)
-    algorithm = weighted estimator, default inverseCDF
+    algorithm = weighted estimator, default type1
     data = one-dimensional array, Mir slice, or default ascending Phobos SortedRange.
         Positive-weight observations must be finite and ascending.
     weights = one-dimensional finite nonnegative weights aligned with data, with at least one
@@ -5914,9 +5903,9 @@ Returns:
     A scalar for a scalar probability, otherwise an owning RC slice in caller
     probability order. Endpoints select the minimum and maximum positive-weight observations.
 +/
-template rcWeightedQuantileAssumeSorted(F, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF)
+template rcWeightedQuantileAssumeSorted(F, QuantileAlgo algorithm = QuantileAlgo.type1)
     if (!is(F == void) && validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm) &&
-        (algorithm == WeightedQuantileAlgo.inverseCDF || isFloatingPoint!F))
+        (algorithm == QuantileAlgo.type1 || isFloatingPoint!F))
 {
     /// ditto
     auto rcWeightedQuantileAssumeSorted(Data, Weights, P...)(
@@ -5946,7 +5935,7 @@ template rcWeightedQuantileAssumeSorted(F, WeightedQuantileAlgo algorithm = Weig
 }
 
 /// ditto
-template rcWeightedQuantileAssumeSorted(WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF)
+template rcWeightedQuantileAssumeSorted(QuantileAlgo algorithm = QuantileAlgo.type1)
     if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm))
 {
     /// ditto
@@ -5995,7 +5984,7 @@ version(mir_stat_test) @system unittest
 /++ Compute quantiles of the sample represented by occurrence counts without expanding it.
 Params:
     F = optional floating-point result type; integral observations default to double
-    algorithm = WeightedQuantileAlgo.type7 (default) or WeightedQuantileAlgo.type8
+    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
     allocator = allocator for scratch and any batch result
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
@@ -6003,7 +5992,7 @@ Params:
 Returns:
     A scalar for a scalar probability or a custom-allocated slice in caller order. Endpoints select the positive-count extrema. Dispose of batch results with the same allocator.
 +/
-template makeFrequencyQuantile(F = void, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.type7)
+template makeFrequencyQuantile(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
     if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isFloatingPoint!F))
 {
     /// ditto
@@ -6032,7 +6021,7 @@ template makeFrequencyQuantile(F = void, WeightedQuantileAlgo algorithm = Weight
 }
 
 /// ditto
-template makeFrequencyQuantile(WeightedQuantileAlgo algorithm)
+template makeFrequencyQuantile(QuantileAlgo algorithm)
     if (isFrequencyQuantileAlgo!algorithm)
 {
     alias makeFrequencyQuantile = .makeFrequencyQuantile!(void, algorithm);
@@ -6054,10 +6043,10 @@ The allocator comes first, then observations and weights:
 
 Params:
     F = explicit result type; inferred from observations when omitted
-    algorithm = inverseCDF by default
+    algorithm = type1 by default
 +/
-template makeWeightedQuantile(F, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF)
-    if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm) && (algorithm == WeightedQuantileAlgo.inverseCDF || isFloatingPoint!F))
+template makeWeightedQuantile(F, QuantileAlgo algorithm = QuantileAlgo.type1)
+    if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm) && (algorithm == QuantileAlgo.type1 || isFloatingPoint!F))
 {
     /++
     Params:
@@ -6093,7 +6082,7 @@ template makeWeightedQuantile(F, WeightedQuantileAlgo algorithm = WeightedQuanti
 }
 
 /// ditto
-template makeWeightedQuantile(WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF)
+template makeWeightedQuantile(QuantileAlgo algorithm = QuantileAlgo.type1)
     if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm))
 {
     /++
@@ -6349,7 +6338,7 @@ version(mir_stat_test)
 unittest
 {
     import mir.math.common: approxEqual;
-    alias hd = rcWeightedQuantile!(WeightedQuantileAlgo.harrellDavis);
+    alias hd = rcWeightedQuantile!(QuantileAlgo.harrellDavis);
     const double[3] values = [0, 10, 100];
     const double[3] zero = [1, 0, 1];
     const double[3] tiny = [1, 0.000001, 1];
@@ -6396,8 +6385,8 @@ private void testWeightedHDTinyBoundaries(T)()
     const T[3] values = [0, 1, 2], reflected = [-2, -1, 0];
     const T[3] weights = [cast(T) 1e-20, 1, cast(T) 1e-20];
     const tolerance = max(64 * T.epsilon, 2e-13L);
-    static foreach (algorithm; [WeightedQuantileAlgo.harrellDavis,
-        WeightedQuantileAlgo.trimmedHarrellDavis])
+    static foreach (algorithm; [QuantileAlgo.harrellDavis,
+        QuantileAlgo.trimmedHarrellDavis])
     {{
         alias q = rcWeightedQuantile!(T, algorithm);
         const low = q(values, weights, 1e-20);
@@ -6435,10 +6424,10 @@ unittest
         3.126584997550161315, 4.922421852841870903, 6.075559382459455500];
     const double[5] trimmed = [0.915283008959842413, 1.364256018723882277,
         3, 5.271894819429106481, 6.078063957609870916];
-    static foreach (algorithm; [WeightedQuantileAlgo.harrellDavis,
-        WeightedQuantileAlgo.trimmedHarrellDavis])
+    static foreach (algorithm; [QuantileAlgo.harrellDavis,
+        QuantileAlgo.trimmedHarrellDavis])
     {{
-        const expected = algorithm == WeightedQuantileAlgo.harrellDavis ? hd : trimmed;
+        const expected = algorithm == QuantileAlgo.harrellDavis ? hd : trimmed;
         const result = rcWeightedQuantile!algorithm(values, weights, levels);
         foreach (i, p; levels)
         {
@@ -6454,9 +6443,9 @@ version(mir_stat_test)
 @safe pure nothrow @nogc
 unittest
 {
-    static foreach (algorithm; [WeightedQuantileAlgo.harrellDavis,
-        WeightedQuantileAlgo.trimmedHarrellDavis, WeightedQuantileAlgo.type7,
-        WeightedQuantileAlgo.type8, WeightedQuantileAlgo.averagedInverseCDF])
+    static foreach (algorithm; [QuantileAlgo.harrellDavis,
+        QuantileAlgo.trimmedHarrellDavis, QuantileAlgo.type7,
+        QuantileAlgo.type8, QuantileAlgo.type2])
     {{
         import mir.math.common: approxEqual;
         import std.math: isFinite;
@@ -6489,9 +6478,9 @@ version(mir_stat_test)
 @safe pure nothrow @nogc
 unittest
 {
-    static foreach (algorithm; [WeightedQuantileAlgo.harrellDavis,
-        WeightedQuantileAlgo.trimmedHarrellDavis, WeightedQuantileAlgo.type7,
-        WeightedQuantileAlgo.type8])
+    static foreach (algorithm; [QuantileAlgo.harrellDavis,
+        QuantileAlgo.trimmedHarrellDavis, QuantileAlgo.type7,
+        QuantileAlgo.type8])
     {{
         import mir.math.common: approxEqual;
         alias hd = rcWeightedQuantile!algorithm;
@@ -6517,13 +6506,13 @@ version(mir_stat_test)
 unittest
 {
     static foreach (quantileOptions; [
-        tuple(WeightInterpretation.relative, WeightedQuantileAlgo.harrellDavis),
-        tuple(WeightInterpretation.relative, WeightedQuantileAlgo.trimmedHarrellDavis),
-        tuple(WeightInterpretation.relative, WeightedQuantileAlgo.type7),
-        tuple(WeightInterpretation.relative, WeightedQuantileAlgo.type8),
-        tuple(WeightInterpretation.relative, WeightedQuantileAlgo.averagedInverseCDF),
-        tuple(WeightInterpretation.frequency, WeightedQuantileAlgo.type7),
-        tuple(WeightInterpretation.frequency, WeightedQuantileAlgo.type8)])
+        tuple(WeightInterpretation.relative, QuantileAlgo.harrellDavis),
+        tuple(WeightInterpretation.relative, QuantileAlgo.trimmedHarrellDavis),
+        tuple(WeightInterpretation.relative, QuantileAlgo.type7),
+        tuple(WeightInterpretation.relative, QuantileAlgo.type8),
+        tuple(WeightInterpretation.relative, QuantileAlgo.type2),
+        tuple(WeightInterpretation.frequency, QuantileAlgo.type7),
+        tuple(WeightInterpretation.frequency, QuantileAlgo.type8)])
     {{
         enum interpretation = quantileOptions[0];
         static if (interpretation == WeightInterpretation.frequency)
@@ -6558,8 +6547,8 @@ unittest
         allocator.dispose(custom.field);
         assert(allocator.releases == 2);
         auto scalar = selectedMakeWeightedQuantile!algorithm(allocator, values, masses, 0.5);
-        assert(scalar.approxEqual(algorithm == WeightedQuantileAlgo.harrellDavis ?
-            11.680673694094532 : algorithm == WeightedQuantileAlgo.trimmedHarrellDavis ?
+        assert(scalar.approxEqual(algorithm == QuantileAlgo.harrellDavis ?
+            11.680673694094532 : algorithm == QuantileAlgo.trimmedHarrellDavis ?
             10.753130990579251 : 10.0));
         assert(allocator.allocations == 3 && allocator.releases == 3);
     }}
@@ -6572,7 +6561,7 @@ version(mir_stat_test)
 unittest
 {
     import mir.math.common: approxEqual;
-    alias thd = rcWeightedQuantile!(WeightedQuantileAlgo.trimmedHarrellDavis);
+    alias thd = rcWeightedQuantile!(QuantileAlgo.trimmedHarrellDavis);
     const double[3] values = [0, 10, 100];
     const double[3] zero = [1, 0, 1], tiny = [1, 0.000001, 1];
     assert(thd(values, zero, 0.5).approxEqual(50.0));
@@ -6616,7 +6605,7 @@ version(mir_stat_test)
 private void testWeightedType7TinyOffsets(T)() @safe pure nothrow @nogc
 {
     import std.math: fabs, isFinite;
-    alias q = rcWeightedQuantile!(WeightedQuantileAlgo.type7);
+    alias q = rcWeightedQuantile!(QuantileAlgo.type7);
     const T[2] values = [0, 1], weights = [1, 1], scaledWeights = [2, 2];
     foreach (double p; [1e-30, 1e-20, 1e-16, 0.01])
     {
@@ -6649,7 +6638,7 @@ version(mir_stat_test)
 @safe pure nothrow @nogc unittest
 {
     import std.math: fabs, isFinite, nextafter;
-    alias q = rcWeightedQuantile!(WeightedQuantileAlgo.type7);
+    alias q = rcWeightedQuantile!(QuantileAlgo.type7);
     double[64] values, weights;
     foreach (i; 0 .. values.length) { values[i] = cast(double) i; weights[i] = 1; }
     foreach (n; [3, 4, 5, 8, 64])
@@ -6675,9 +6664,9 @@ version(mir_stat_test)
 unittest
 {
     import mir.math.common: approxEqual;
-    static foreach (algorithm; [WeightedQuantileAlgo.type7, WeightedQuantileAlgo.type8])
+    static foreach (algorithm; [QuantileAlgo.type7, QuantileAlgo.type8])
     {{
-        enum ordinary = algorithm == WeightedQuantileAlgo.type7 ? QuantileAlgo.type7 : QuantileAlgo.type8;
+        enum ordinary = algorithm == QuantileAlgo.type7 ? QuantileAlgo.type7 : QuantileAlgo.type8;
         double[12] values, weights;
         foreach (i; 0 .. values.length) { values[i] = cast(double) i*i - 7; weights[i] = 1; }
         foreach (n; 1 .. values.length + 1)
@@ -6701,12 +6690,12 @@ version(mir_stat_test)
     import std.math: nextafter;
     const real[5] values = [-real.max / 2, 0, 10, 20, real.max / 2];
     const real[5] weights = [1, 2, 2, 2, 1];
-    alias q7 = rcWeightedQuantile!(real, WeightedQuantileAlgo.type7);
+    alias q7 = rcWeightedQuantile!(real, QuantileAlgo.type7);
     // Effective size is 32/7. At p=1/4, overlaps with 0 and 10 are
     // 23/128 and 5/128; the common width is 28/128.
     assert(q7(values, weights, 0.25L).approxEqual(25.0L / 14, 1e-14L, 1e-14L));
     assert(q7(values, weights, 0.75L).approxEqual(255.0L / 14, 1e-14L, 1e-14L));
-    static foreach (algorithm; [WeightedQuantileAlgo.type7, WeightedQuantileAlgo.type8])
+    static foreach (algorithm; [QuantileAlgo.type7, QuantileAlgo.type8])
     {{
         // The entire window lies inside the central observation, on either
         // side of the switch from cumulative weights to suffix weights.
@@ -6722,7 +6711,7 @@ version(mir_stat_test)
 unittest
 {
     import mir.math.common: approxEqual;
-    static foreach (algorithm; [WeightedQuantileAlgo.type7, WeightedQuantileAlgo.type8])
+    static foreach (algorithm; [QuantileAlgo.type7, QuantileAlgo.type8])
     {{
         alias q = rcWeightedQuantile!algorithm;
         const double[4] values = [0, 1, 1, 100];
@@ -6731,7 +6720,7 @@ unittest
         assert(q(values, tiny, 0.5).approxEqual(49.999901999902, 1e-12, 1e-12));
         const int[3] concentrated = [1, 1, 8], points = [0, 10, 20];
         const int[3] reflected = [0, -10, -20];
-        const expected = algorithm == WeightedQuantileAlgo.type7 ? 15.454555757575758 : 170.0 / 11;
+        const expected = algorithm == QuantileAlgo.type7 ? 15.454555757575758 : 170.0 / 11;
         assert(q(points, concentrated, 1e-6).approxEqual(expected, 1e-12, 1e-12));
         assert(q(points, concentrated, 0.0) == 0);
         assert(q(points, concentrated, 1.0) == 20);
@@ -6739,9 +6728,9 @@ unittest
         const int[3] unsplitValues = [0, 10, 30], unsplitWeights = [1, 2, 1];
         const int[4] splitValues = [0, 10, 10, 30], splitWeights = [1, 1, 1, 1];
         assert(q(unsplitValues, unsplitWeights, 0.01).approxEqual(
-            algorithm == WeightedQuantileAlgo.type7 ? 3.5 : 10.0 / 3));
+            algorithm == QuantileAlgo.type7 ? 3.5 : 10.0 / 3));
         assert(q(splitValues, splitWeights, 0.01).approxEqual(
-            algorithm == WeightedQuantileAlgo.type7 ? 0.3 : 0.0, 1e-12, 1e-12));
+            algorithm == QuantileAlgo.type7 ? 0.3 : 0.0, 1e-12, 1e-12));
         const int[4] multiValues = [0, 10, 20, 40], multiWeights = [3, 1, 1, 4];
         assert(q(multiValues, multiWeights, 0.5).approxEqual(70.0 / 3));
     }}
@@ -6754,7 +6743,7 @@ unittest
 {
     import mir.math.common: approxEqual;
     import std.math: nextafter;
-    alias q = rcWeightedQuantile!(WeightedQuantileAlgo.averagedInverseCDF);
+    alias q = rcWeightedQuantile!(QuantileAlgo.type2);
     const int[4] values = [0, 0, 10, 20], weights = [1, 1, 1, 1];
     assert(q(values, weights, nextafter(0.5, 0.0)) == 0);
     assert(q(values, weights, 0.5) == 5);
@@ -6782,7 +6771,7 @@ unittest
     const real[2] mixedSigns = [-tiny, 2 * tiny];
     assert(q(mixedSigns, equal, 0.5L) == 0);
     assert(rcquantile(mixedSigns, 0.5L) == 0);
-    static foreach (algorithm; [WeightedQuantileAlgo.type7, WeightedQuantileAlgo.type8])
+    static foreach (algorithm; [QuantileAlgo.type7, QuantileAlgo.type8])
     {{
         assert(rcFrequencyQuantile!algorithm(mixedSigns, equal, 0.5L) == 0);
     }}
@@ -6795,10 +6784,10 @@ version(mir_stat_test)
 unittest
 {
     import mir.math.common: approxEqual;
-    static foreach (algorithm; [WeightedQuantileAlgo.type7, WeightedQuantileAlgo.type8])
+    static foreach (algorithm; [QuantileAlgo.type7, QuantileAlgo.type8])
     {{
         alias q = rcFrequencyQuantile!algorithm;
-        enum ordinary = (algorithm == WeightedQuantileAlgo.type7) ? QuantileAlgo.type7 : QuantileAlgo.type8;
+        enum ordinary = (algorithm == QuantileAlgo.type7) ? QuantileAlgo.type7 : QuantileAlgo.type8;
         const int[4] values = [20, 0, 10, 10];
         foreach (a; 0 .. 4) foreach (b; 0 .. 4) foreach (c; 1 .. 4)
         {
@@ -6853,13 +6842,13 @@ unittest
         Case(9007199254740992UL, 9007199254740991UL, 0x1.fffffffffffffp-1, 0x1.5555555555555p-1, true),
     ];
     const double[2] values = [0, 1];
-    static foreach (algorithm; [WeightedQuantileAlgo.type7, WeightedQuantileAlgo.type8])
+    static foreach (algorithm; [QuantileAlgo.type7, QuantileAlgo.type8])
     {{
         alias q = rcFrequencyQuantile!algorithm;
         foreach (c; cases)
         {
             if (c.total > weightedQuantileMaxFrequency ||
-                c.eight != ((algorithm == WeightedQuantileAlgo.type8))) continue;
+                c.eight != ((algorithm == QuantileAlgo.type8))) continue;
             const ulong[2] counts = [c.first, c.total - c.first];
             assert(fabs(q(values, counts, c.p) - c.expected) <= 8 * double.epsilon * c.expected);
         }
@@ -6869,8 +6858,8 @@ unittest
         foreach (n; [ordinaryFrequencyRankLimit - 1, ordinaryFrequencyRankLimit,
                      ordinaryFrequencyRankLimit + 1])
         {
-            enum denominator = (algorithm == WeightedQuantileAlgo.type7) ? 8UL : 24UL;
-            const numerator = (algorithm == WeightedQuantileAlgo.type7) ? 3 * (n - 1) : 9 * n - 13;
+            enum denominator = (algorithm == QuantileAlgo.type7) ? 8UL : 24UL;
+            const numerator = (algorithm == QuantileAlgo.type7) ? 3 * (n - 1) : 9 * n - 13;
             const first = numerator / denominator + 1;
             const ulong[2] counts = [first, n - first];
             const expected = cast(real)(numerator % denominator) / denominator;
@@ -6896,7 +6885,7 @@ unittest
     {
         const real[2] values = [0, 1];
         const ulong[2] counts = [ordinaryFrequencyRankLimit, 1];
-        alias q = rcFrequencyQuantile!(WeightedQuantileAlgo.type8);
+        alias q = rcFrequencyQuantile!(QuantileAlgo.type8);
         const below = real.epsilon;
         const above = 1.0L - real.epsilon;
         assert(below > 0 && above < 1);
@@ -6919,9 +6908,9 @@ unittest
         const ulong[2] counts = [(1UL << 63) - 1, 1UL << 63];
         const p = 0x7fffffffffffffffp-64L;
         assert(0.5L - p == 0x1p-64L);
-        assert(rcFrequencyQuantile!(WeightedQuantileAlgo.type7)(values, counts, p) == 0x1p-63L);
+        assert(rcFrequencyQuantile!(QuantileAlgo.type7)(values, counts, p) == 0x1p-63L);
         const expected = 0x1p-63L / 3;
-        const actual = rcFrequencyQuantile!(WeightedQuantileAlgo.type8)(values, counts, p);
+        const actual = rcFrequencyQuantile!(QuantileAlgo.type8)(values, counts, p);
         assert(fabs(actual - expected) <= 4 * real.epsilon * expected);
     }
 }
@@ -6940,7 +6929,7 @@ unittest
         enum n7 = 1UL << (real.mant_dig - 1);
         const ulong[2] counts7 = [3 * (n7 / 4) - 1, n7 / 4 + 1];
         const e = real.epsilon / 2;
-        assert(rcFrequencyQuantile!(WeightedQuantileAlgo.type7)(
+        assert(rcFrequencyQuantile!(QuantileAlgo.type7)(
             values, counts7, 0.75L - e) == 0.75L + e);
 
         // For N=2^(mant_dig-2), p=1/2-2*e, the exact type 8 rank
@@ -6948,7 +6937,7 @@ unittest
         // correction; normalize it before accessing the following row.
         enum n8 = 1UL << (real.mant_dig - 2);
         const ulong[2] counts8 = [n8 / 2 - 1, n8 / 2 + 1];
-        assert(rcFrequencyQuantile!(WeightedQuantileAlgo.type8)(
+        assert(rcFrequencyQuantile!(QuantileAlgo.type8)(
             values, counts8, 0.5L - 2 * e) == 1);
     }
 }
@@ -6961,7 +6950,7 @@ unittest
 {
     import std.exception: assertThrown;
     import core.exception: AssertError;
-    static foreach (algorithm; [WeightedQuantileAlgo.type7, WeightedQuantileAlgo.type8])
+    static foreach (algorithm; [QuantileAlgo.type7, QuantileAlgo.type8])
     {{
         const int[2] data = [0, 10];
         foreach (bad; [0.5, -1.0, double.nan, double.infinity, 18446744073709551616.0])
@@ -6991,7 +6980,7 @@ unittest
     const real[3] values = [tiny, 2*tiny, real.max];
     const real[3] reflected = [-tiny, -2*tiny, -real.max];
     const real[3] zeros = [0, 0, real.max];
-    static foreach (algorithm; [WeightedQuantileAlgo.type7, WeightedQuantileAlgo.type8])
+    static foreach (algorithm; [QuantileAlgo.type7, QuantileAlgo.type8])
     {{
         alias q = rcWeightedQuantile!algorithm;
         assert((q(values, weights, 0.5) / tiny).approxEqual(2.0L));
@@ -7000,10 +6989,10 @@ unittest
         const real[5] upper = [-real.max, tiny, 2*tiny, 3*tiny, 4*tiny];
         const int[5] equal = [1, 1, 1, 1, 1];
         // Exercise the independently accumulated upper-mass path as well.
-        const expected = algorithm == WeightedQuantileAlgo.type7 ? 3.0L : 10.0L/3;
+        const expected = algorithm == QuantileAlgo.type7 ? 3.0L : 10.0L/3;
         assert((q(upper, equal, 0.75) / tiny).approxEqual(expected));
     }}
-    alias trimmed = rcWeightedQuantile!(WeightedQuantileAlgo.trimmedHarrellDavis);
+    alias trimmed = rcWeightedQuantile!(QuantileAlgo.trimmedHarrellDavis);
     const int[5] equal = [1, 1, 1, 1, 1];
     const real[5] five = [tiny, 2*tiny, 3*tiny, 4*tiny, real.max];
     const real[5] negative = [-tiny, -2*tiny, -3*tiny, -4*tiny, -real.max];
@@ -7016,7 +7005,7 @@ unittest
 /++ Compute expanded-sample quantiles directly from ordered observation/count rows.
 Params:
     F = optional floating-point result type; integral observations default to double
-    algorithm = WeightedQuantileAlgo.type7 (default) or WeightedQuantileAlgo.type8
+    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
     allocator = allocator for scratch and any batch result
     data = one-dimensional observations; positive-count rows must be ordered by value, then count within ties
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
@@ -7024,7 +7013,7 @@ Params:
 Returns:
     A scalar for a scalar probability or a custom-allocated slice in caller order. Endpoints select the positive-count extrema. Dispose of batch results with the same allocator.
 +/
-template makeFrequencyQuantileAssumeSorted(F = void, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.type7)
+template makeFrequencyQuantileAssumeSorted(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
     if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isFloatingPoint!F))
 {
     /// ditto
@@ -7053,7 +7042,7 @@ template makeFrequencyQuantileAssumeSorted(F = void, WeightedQuantileAlgo algori
 }
 
 /// ditto
-template makeFrequencyQuantileAssumeSorted(WeightedQuantileAlgo algorithm)
+template makeFrequencyQuantileAssumeSorted(QuantileAlgo algorithm)
     if (isFrequencyQuantileAlgo!algorithm)
 {
     alias makeFrequencyQuantileAssumeSorted = .makeFrequencyQuantileAssumeSorted!(void, algorithm);
@@ -7065,7 +7054,7 @@ $(LREF weightedQuantileAssumeSorted). Scratch and batch results use the supplied
 
 Params:
     F = optional result type, inferred as for $(LREF weightedQuantileAssumeSorted)
-    algorithm = weighted estimator, default inverseCDF
+    algorithm = weighted estimator, default type1
     allocator = allocator for scratch and batch results; scratch is released before returning
     data = one-dimensional array, Mir slice, or default ascending Phobos SortedRange.
         Positive-weight observations must be finite and ascending.
@@ -7080,9 +7069,9 @@ Returns:
     probability order. Endpoints select the minimum and maximum positive-weight observations.
     Dispose the result field with the same allocator after use.
 +/
-template makeWeightedQuantileAssumeSorted(F, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF)
+template makeWeightedQuantileAssumeSorted(F, QuantileAlgo algorithm = QuantileAlgo.type1)
     if (!is(F == void) && validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm) &&
-        (algorithm == WeightedQuantileAlgo.inverseCDF || isFloatingPoint!F))
+        (algorithm == QuantileAlgo.type1 || isFloatingPoint!F))
 {
     /// ditto
     auto makeWeightedQuantileAssumeSorted(Allocator, Data, Weights, P...)(
@@ -7113,7 +7102,7 @@ template makeWeightedQuantileAssumeSorted(F, WeightedQuantileAlgo algorithm = We
 }
 
 /// ditto
-template makeWeightedQuantileAssumeSorted(WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF)
+template makeWeightedQuantileAssumeSorted(QuantileAlgo algorithm = QuantileAlgo.type1)
     if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm))
 {
     /// ditto
@@ -7157,7 +7146,7 @@ version(mir_stat_test) @system unittest
     QuantileTestAllocator!() allocator;
     assert(makeWeightedQuantile!double(allocator, rows, 0.5) == 1);
     assert(allocator.allocations == 1 && allocator.releases == 1);
-    auto result = makeFrequencyQuantile!(WeightedQuantileAlgo.type7)(
+    auto result = makeFrequencyQuantile!(QuantileAlgo.type7)(
         allocator, rows, 1.0, 0.5);
     assert(result == [5.0, 1.5]);
     assert(allocator.allocations == 3 && allocator.releases == 2);
@@ -7420,6 +7409,7 @@ version(mir_stat_test)
             assert(table.observations[i] == original[i]);
         foreach (word; table.established) assert(word == 0);
         static foreach (member; __traits(allMembers, QuantileAlgo))
+        static if (isHyndmanFanQuantile!(__traits(getMember, QuantileAlgo, member)))
         {{
             enum algorithm = __traits(getMember, QuantileAlgo, member);
             foreach (p; [1.0, 0.5, 0.25, 0.75, 0.0, 0.1, 0.9, 0.5])
@@ -7603,10 +7593,10 @@ Later changes to the inputs do not affect the table. Each scalar query takes
 O(log n) time and allocates no memory.
 
 Use $(LREF weightedQuantileTable) for probabilities or relative emphasis and choose the estimator at each query: scaling all weights by the same positive factor leaves the
-mathematical definition unchanged. Relative tables support `inverseCDF` and
-`averagedInverseCDF`. With observations [0, 10] and equal weights, the first
+mathematical definition unchanged. Relative tables support `type1` and
+`type2`. With observations [0, 10] and equal weights, the first
 selects 0 at probability 0.5. The second averages at the exact split and gives
-5. Relative tables use inverseCDF for quantiles and IQR, and averagedInverseCDF
+5. Relative tables use type1 for quantiles and IQR, and type2
 for the median.
 
 Use $(LREF frequencyQuantileTable) for counts of repeated observations. With values
@@ -7635,20 +7625,20 @@ struct WeightedQuantileTable(Iterator, bool customAllocated = false)
     @property size_t length() const @safe pure nothrow @nogc { return state.length; }
 
     /++ Params:
-        F = optional result type; inverseCDF defaults to the observation type
-        algorithm = inverseCDF (default) or averagedInverseCDF
+        F = optional result type; type1 defaults to the observation type
+        algorithm = type1 (default) or type2
         probability = floating-point probability in [0, 1]
     Returns:
         The quantile at the requested probability. Endpoints select the positive-weight extrema.
     +/
-    auto quantile(F, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF, P)(P probability) const
+    auto quantile(F, QuantileAlgo algorithm = QuantileAlgo.type1, P)(P probability) const
         if (__traits(compiles, state.quantile!(F, algorithm)(probability)))
     {
         return state.quantile!(F, algorithm)(probability);
     }
 
     /// ditto
-    auto quantile(WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF, P)(P probability) const
+    auto quantile(QuantileAlgo algorithm = QuantileAlgo.type1, P)(P probability) const
         if (__traits(compiles, state.quantile!algorithm(probability)))
     {
         return state.quantile!algorithm(probability);
@@ -7666,19 +7656,19 @@ struct WeightedQuantileTable(Iterator, bool customAllocated = false)
     }
 
     /++ Params:
-        F = optional result type; inverseCDF defaults to the observation type
-        algorithm = inverseCDF (default) or averagedInverseCDF
+        F = optional result type; type1 defaults to the observation type
+        algorithm = type1 (default) or type2
     Returns:
         The third quartile minus the first quartile.
     +/
-    auto interquartileRange(F, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF)() const
+    auto interquartileRange(F, QuantileAlgo algorithm = QuantileAlgo.type1)() const
         if (__traits(compiles, state.interquartileRange!(F, algorithm)()))
     {
         return state.interquartileRange!(F, algorithm)();
     }
 
     /// ditto
-    auto interquartileRange(WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF)() const
+    auto interquartileRange(QuantileAlgo algorithm = QuantileAlgo.type1)() const
         if (__traits(compiles, state.interquartileRange!algorithm()))
     {
         return state.interquartileRange!algorithm();
@@ -7713,14 +7703,14 @@ struct FrequencyQuantileTable(Iterator, bool customAllocated = false)
     Returns:
         The quantile at the requested probability. Endpoints select the positive-weight extrema.
     +/
-    auto quantile(F, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.type7, P)(P probability) const
+    auto quantile(F, QuantileAlgo algorithm = QuantileAlgo.type7, P)(P probability) const
         if (__traits(compiles, state.quantile!(F, algorithm)(probability)))
     {
         return state.quantile!(F, algorithm)(probability);
     }
 
     /// ditto
-    auto quantile(WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.type7, P)(P probability) const
+    auto quantile(QuantileAlgo algorithm = QuantileAlgo.type7, P)(P probability) const
         if (__traits(compiles, state.quantile!algorithm(probability)))
     {
         return state.quantile!algorithm(probability);
@@ -7743,14 +7733,14 @@ struct FrequencyQuantileTable(Iterator, bool customAllocated = false)
     Returns:
         The third quartile minus the first quartile.
     +/
-    auto interquartileRange(F, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.type7)() const
+    auto interquartileRange(F, QuantileAlgo algorithm = QuantileAlgo.type7)() const
         if (__traits(compiles, state.interquartileRange!(F, algorithm)()))
     {
         return state.interquartileRange!(F, algorithm)();
     }
 
     /// ditto
-    auto interquartileRange(WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.type7)() const
+    auto interquartileRange(QuantileAlgo algorithm = QuantileAlgo.type7)() const
         if (__traits(compiles, state.interquartileRange!algorithm()))
     {
         return state.interquartileRange!algorithm();
@@ -7777,7 +7767,7 @@ private struct WeightedQuantileTableImpl(Iterator, bool customAllocated = false,
     private alias Element = typeof(typeof(entries).DeepElement.init.value);
 
     private enum defaultAlgorithm = weightedTableDefault!interpretation;
-    private enum supports(WeightedQuantileAlgo algorithm) =
+    private enum supports(QuantileAlgo algorithm) =
         interpretation == WeightInterpretation.frequency
             ? validWeightedQuantileOptions!(interpretation, algorithm)
             : isWeightedInverseCDF!algorithm;
@@ -7797,40 +7787,40 @@ private struct WeightedQuantileTableImpl(Iterator, bool customAllocated = false,
     /++ Query a scalar floating-point probability in [0, 1]. The endpoints
     return the smallest and largest positive-weight observations.
     F optionally specifies the
-    result type. Without F, inverseCDF preserves the observation type and
+    result type. Without F, type1 preserves the observation type and
     interpolating algorithms use the same floating result type as weightedMedian. +/
-    auto quantile(F, WeightedQuantileAlgo algorithm = defaultAlgorithm, P)(P probability) const
+    auto quantile(F, QuantileAlgo algorithm = defaultAlgorithm, P)(P probability) const
         if (supports!algorithm &&
-            (algorithm == WeightedQuantileAlgo.inverseCDF || isFloatingPoint!F) && isNumeric!F && isFloatingPoint!P)
+            (algorithm == QuantileAlgo.type1 || isFloatingPoint!F) && isNumeric!F && isFloatingPoint!P)
     {
         assert(length > 0, "WeightedQuantileTable: table must not be empty");
         return weightedQuantileAt!(F, interpretation, algorithm)(entries.lightScope, probability, 1);
     }
 
     /// ditto
-    auto quantile(WeightedQuantileAlgo algorithm = defaultAlgorithm, P)(P probability) const
+    auto quantile(QuantileAlgo algorithm = defaultAlgorithm, P)(P probability) const
         if (supports!algorithm && isFloatingPoint!P)
     {
         alias F = WeightedQuantileResult!(Element[], algorithm);
         return quantile!(F, algorithm)(probability);
     }
 
-    /// Median using averagedInverseCDF for relative weights or the expanded-sample median for counts.
+    /// Median using type2 for relative weights or the expanded-sample median for counts.
     auto median(F = quantileType!(Element, QuantileAlgo.type7))() const
         if (isFloatingPoint!F)
     {
         static if (interpretation == WeightInterpretation.frequency)
-            return quantile!(F, WeightedQuantileAlgo.type7)(0.5);
+            return quantile!(F, QuantileAlgo.type7)(0.5);
         else
-            return quantile!(F, WeightedQuantileAlgo.averagedInverseCDF)(0.5);
+            return quantile!(F, QuantileAlgo.type2)(0.5);
     }
 
     /// Difference between the 75th and 25th percentiles, matching weightedInterquartileRange.
-    F interquartileRange(F, WeightedQuantileAlgo algorithm = defaultAlgorithm)() const
+    F interquartileRange(F, QuantileAlgo algorithm = defaultAlgorithm)() const
         if (supports!algorithm &&
-            (isFloatingPoint!F || (algorithm == WeightedQuantileAlgo.inverseCDF && isIntegral!Element && isIntegral!F)))
+            (isFloatingPoint!F || (algorithm == QuantileAlgo.type1 && isIntegral!Element && isIntegral!F)))
     {
-        static if (algorithm == WeightedQuantileAlgo.inverseCDF && isIntegral!Element)
+        static if (algorithm == QuantileAlgo.type1 && isIntegral!Element)
         {
             const lower = quantile!Element(0.25);
             const upper = quantile!Element(0.75);
@@ -7844,7 +7834,7 @@ private struct WeightedQuantileTableImpl(Iterator, bool customAllocated = false,
     }
 
     /// ditto
-    auto interquartileRange(WeightedQuantileAlgo algorithm = defaultAlgorithm)() const
+    auto interquartileRange(QuantileAlgo algorithm = defaultAlgorithm)() const
         if (supports!algorithm)
     {
         alias F = WeightedQuantileResult!(Element[], algorithm);
@@ -7875,7 +7865,7 @@ unittest
     assert(table.median == 10);
     assert(table.quantile(0.25) == 0);
     assert(table.interquartileRange == 10);
-    assert(table.interquartileRange!(WeightedQuantileAlgo.averagedInverseCDF) == 5);
+    assert(table.interquartileRange!(QuantileAlgo.type2) == 5);
     // At an exact split, the two conventions answer different questions.
     auto equal = weightedQuantileTable([0, 10], [1, 1]);
     assert(equal.quantile(0.5) == 0);
@@ -7887,7 +7877,7 @@ unittest
 unittest
 {
     import mir.math.common: approxEqual;
-    alias A = WeightedQuantileAlgo;
+    alias A = QuantileAlgo;
     const table = frequencyQuantileTable([0, 10], [1, 3]);
     // The represented sample is [0, 10, 10, 10], but only two rows are stored.
     assert(table.length == 2);
@@ -8074,7 +8064,7 @@ version(mir_stat_test)
     import mir.math.common: approxEqual;
     import mir.ndslice.slice: sliced;
     import mir.ndslice.topology: stride;
-    alias A = WeightedQuantileAlgo;
+    alias A = QuantileAlgo;
     double[8] values = [10, 99, double.nan, 99, 0, 99, 10, 99];
     double[8] counts = [2, 99, 0, 99, 1, 99, 1, 99];
     const int[4] expanded = [0, 10, 10, 10];
@@ -8102,8 +8092,8 @@ version(mir_stat_test)
     values[] = 42;
     counts[] = 0;
     assert(table.quantile(0.0) == 0 && table.quantile(1.0) == 10);
-    static assert(!__traits(compiles, table.quantile!(A.inverseCDF)(0.5)));
-    static assert(!__traits(compiles, table.interquartileRange!(A.averagedInverseCDF)));
+    static assert(!__traits(compiles, table.quantile!(A.type1)(0.5)));
+    static assert(!__traits(compiles, table.interquartileRange!(A.type2)));
     static assert(!__traits(compiles, table.quantile!int(0.5)));
     static assert(!__traits(compiles, table.interquartileRange!int));
     static assert(!__traits(compiles, table.quantile(1)));
@@ -8128,7 +8118,7 @@ version(mir_stat_test)
 {
     import std.exception: assertThrown;
     import core.exception: AssertError;
-    alias A = WeightedQuantileAlgo;
+    alias A = QuantileAlgo;
     const int[2] data = [0, 10], counts = [1, 3];
     QuantileTestAllocator!() allocator;
     auto table = makeFrequencyQuantileTable(allocator, data, counts);
@@ -8154,7 +8144,7 @@ version(mir_stat_test)
 }
 
 private enum weightedTableDefault(WeightInterpretation interpretation) =
-    interpretation == WeightInterpretation.frequency ? WeightedQuantileAlgo.type7 : WeightedQuantileAlgo.inverseCDF;
+    interpretation == WeightInterpretation.frequency ? QuantileAlgo.type7 : QuantileAlgo.type1;
 
 /++ Prepare a reusable expanded-sample quantile table.
 Params:
@@ -8212,7 +8202,7 @@ version (mir_stat_test)
     foreach (i; 0 .. 1025)
     {
         const p = ((i * 673) % 1025) / 1024.0;
-        static foreach (a; [WeightedQuantileAlgo.type7, WeightedQuantileAlgo.type8])
+        static foreach (a; [QuantileAlgo.type7, QuantileAlgo.type8])
             assert(copy.quantile!(real, a)(p) is sorted.quantile!(real, a)(p));
     }
     assert(copy.state.nodes.length == maxWeightedPartitions && copy.state.nodes[0].used == copy.state.nodes.length);
@@ -8258,7 +8248,7 @@ version (mir_stat_test)
     auto table = makeFrequencyQuantileTableByPartition(allocator, values, counts);
     const sorted = rcFrequencyQuantileTableSortFirst(values, counts);
     foreach (i; 0 .. 129)
-        static foreach (a; [WeightedQuantileAlgo.type7, WeightedQuantileAlgo.type8])
+        static foreach (a; [QuantileAlgo.type7, QuantileAlgo.type8])
             assert(table.quantile!(real, a)(i / 128.0) is sorted.quantile!(real, a)(i / 128.0));
     auto copy = table;
     assert(copy.median is sorted.median);
@@ -8277,7 +8267,7 @@ version (mir_stat_test)
     const eager = rcFrequencyQuantileTableSortFirst(values, counts);
     assert(mixed.state.nodes.length == values.length);
     foreach (i; 0 .. 129)
-        static foreach (a; [WeightedQuantileAlgo.type7, WeightedQuantileAlgo.type8])
+        static foreach (a; [QuantileAlgo.type7, QuantileAlgo.type8])
             assert(mixed.quantile!(real, a)(i / 128.0) is eager.quantile!(real, a)(i / 128.0));
     counts[3] = counts[0];
     assertThrown!AssertError(rcFrequencyQuantileTableByPartition(values, counts));
@@ -8334,7 +8324,7 @@ version (mir_stat_test)
 @safe pure nothrow @nogc unittest
 {
     import std.math: nextafter;
-    alias A = WeightedQuantileAlgo;
+    alias A = QuantileAlgo;
     long[5] values = [long.max, 0, long.min, 0, 123];
     double[5] weights = [0.25, 0.125, 0.375, 0.25, 0];
     const sorted = rcWeightedQuantileTableSortFirst(values, weights);
@@ -8347,8 +8337,8 @@ version (mir_stat_test)
         foreach (p; [nextafter(boundary, 0.0L), boundary, nextafter(boundary, 1.0L)])
         {
             assert(copy.quantile(p) is sorted.quantile(p));
-            assert(copy.quantile!(real, A.averagedInverseCDF)(p) is
-                sorted.quantile!(real, A.averagedInverseCDF)(p));
+            assert(copy.quantile!(real, A.type2)(p) is
+                sorted.quantile!(real, A.type2)(p));
         }
     assert(copy.interquartileRange!ulong == sorted.interquartileRange!ulong);
     assert(copy.median is sorted.median);
@@ -8557,7 +8547,7 @@ version (mir_stat_test)
 @safe pure nothrow @nogc unittest
 {
     import mir.ndslice.slice: sliced;
-    alias Entry = WeightedQuantileEntry!(int, WeightInterpretation.frequency, WeightedQuantileAlgo.type7);
+    alias Entry = WeightedQuantileEntry!(int, WeightInterpretation.frequency, QuantileAlgo.type7);
     Entry[3] rows = [Entry(7, 1), Entry(7, 2), Entry(7, 5)];
     // Both ranks lie beyond the first three occurrences. Only rank 8 ends a row.
     assert(!frequencyRowBoundary(rows[].sliced, 4));
@@ -8605,20 +8595,20 @@ struct PartitionedWeightedQuantileTable(Iterator, StateIterator, bool customAllo
     @property size_t length() const @safe pure nothrow @nogc { return state.length; }
 
     /++ Params:
-        F = optional result type; inverseCDF defaults to the observation type
-        algorithm = inverseCDF (default) or averagedInverseCDF
+        F = optional result type; type1 defaults to the observation type
+        algorithm = type1 (default) or type2
         probability = floating-point probability in [0, 1]
     Returns:
         The quantile at the requested probability. Endpoints select the positive-weight extrema.
     +/
-    auto quantile(F, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF, P)(P probability)
+    auto quantile(F, QuantileAlgo algorithm = QuantileAlgo.type1, P)(P probability)
         if (__traits(compiles, state.quantile!(F, algorithm)(probability)))
     {
         return state.quantile!(F, algorithm)(probability);
     }
 
     /// ditto
-    auto quantile(WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF, P)(P probability)
+    auto quantile(QuantileAlgo algorithm = QuantileAlgo.type1, P)(P probability)
         if (__traits(compiles, state.quantile!algorithm(probability)))
     {
         return state.quantile!algorithm(probability);
@@ -8636,19 +8626,19 @@ struct PartitionedWeightedQuantileTable(Iterator, StateIterator, bool customAllo
     }
 
     /++ Params:
-        F = optional result type; inverseCDF defaults to the observation type
-        algorithm = inverseCDF (default) or averagedInverseCDF
+        F = optional result type; type1 defaults to the observation type
+        algorithm = type1 (default) or type2
     Returns:
         The third quartile minus the first quartile.
     +/
-    auto interquartileRange(F, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF)()
+    auto interquartileRange(F, QuantileAlgo algorithm = QuantileAlgo.type1)()
         if (__traits(compiles, state.interquartileRange!(F, algorithm)()))
     {
         return state.interquartileRange!(F, algorithm)();
     }
 
     /// ditto
-    auto interquartileRange(WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF)()
+    auto interquartileRange(QuantileAlgo algorithm = QuantileAlgo.type1)()
         if (__traits(compiles, state.interquartileRange!algorithm()))
     {
         return state.interquartileRange!algorithm();
@@ -8683,14 +8673,14 @@ struct PartitionedFrequencyQuantileTable(Iterator, StateIterator, bool customAll
     Returns:
         The quantile at the requested probability. Endpoints select the positive-weight extrema.
     +/
-    auto quantile(F, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.type7, P)(P probability)
+    auto quantile(F, QuantileAlgo algorithm = QuantileAlgo.type7, P)(P probability)
         if (__traits(compiles, state.quantile!(F, algorithm)(probability)))
     {
         return state.quantile!(F, algorithm)(probability);
     }
 
     /// ditto
-    auto quantile(WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.type7, P)(P probability)
+    auto quantile(QuantileAlgo algorithm = QuantileAlgo.type7, P)(P probability)
         if (__traits(compiles, state.quantile!algorithm(probability)))
     {
         return state.quantile!algorithm(probability);
@@ -8713,14 +8703,14 @@ struct PartitionedFrequencyQuantileTable(Iterator, StateIterator, bool customAll
     Returns:
         The third quartile minus the first quartile.
     +/
-    auto interquartileRange(F, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.type7)()
+    auto interquartileRange(F, QuantileAlgo algorithm = QuantileAlgo.type7)()
         if (__traits(compiles, state.interquartileRange!(F, algorithm)()))
     {
         return state.interquartileRange!(F, algorithm)();
     }
 
     /// ditto
-    auto interquartileRange(WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.type7)()
+    auto interquartileRange(QuantileAlgo algorithm = QuantileAlgo.type7)()
         if (__traits(compiles, state.interquartileRange!algorithm()))
     {
         return state.interquartileRange!algorithm();
@@ -8747,23 +8737,23 @@ private struct PartitionedWeightedQuantileTableImpl(Iterator, StateIterator, boo
     private typeof(entries[0].cumulative) total;
     private enum defaultAlgorithm = weightedTableDefault!interpretation;
     private import std.traits: isNumeric;
-    private enum supports(WeightedQuantileAlgo algorithm) = interpretation == WeightInterpretation.frequency
+    private enum supports(QuantileAlgo algorithm) = interpretation == WeightInterpretation.frequency
         ? validWeightedQuantileOptions!(interpretation, algorithm) : isWeightedInverseCDF!algorithm;
     private alias Element = typeof(entries[0].value);
-    private alias A = WeightedQuantileAlgo;
+    private alias A = QuantileAlgo;
 
     /// Returns: The number of positive-weight rows.
     @property size_t length() const @safe pure nothrow @nogc { return entries.length; }
 
     /++ Params:
-        F = result type; inverseCDF defaults to the observation type
-        algorithm = type7 (default) or type8 for frequencies; inverseCDF (default) or averagedInverseCDF for relative weights
+        F = result type; type1 defaults to the observation type
+        algorithm = type7 (default) or type8 for frequencies; type1 (default) or type2 for relative weights
         probability = finite scalar probability in [0, 1]
     Returns:
         The weighted quantile as F. The endpoints select the minimum and maximum.
     +/
     F quantile(F, A algorithm = defaultAlgorithm, P)(P probability)
-        if (supports!algorithm && isNumeric!F && (algorithm == A.inverseCDF || isFloatingPoint!F) && isFloatingPoint!P)
+        if (supports!algorithm && isNumeric!F && (algorithm == A.type1 || isFloatingPoint!F) && isFloatingPoint!P)
     {
         assert(length && probability >= 0 && probability <= 1);
         auto rows = entries.lightScope;
@@ -8802,7 +8792,7 @@ private struct PartitionedWeightedQuantileTableImpl(Iterator, StateIterator, boo
     {
         const lower = findWeightedPartition(rows, cache, total, cast(real) probability);
         const value = rows[lower.first].value;
-        static if (algorithm == A.averagedInverseCDF)
+        static if (algorithm == A.type2)
         {
             const boundary = lower.through / total;
             if (probability == boundary && probability > 0 && probability < 1)
@@ -8831,21 +8821,21 @@ private struct PartitionedWeightedQuantileTableImpl(Iterator, StateIterator, boo
         if (isFloatingPoint!F)
     {
         static if (interpretation == WeightInterpretation.relative)
-            return quantile!(F, A.averagedInverseCDF)(0.5);
+            return quantile!(F, A.type2)(0.5);
         else return quantile!F(0.5);
     }
 
     /++ Params:
-        F = result type; inverseCDF defaults to the observation type
-        algorithm = type7 (default) or type8 for frequencies; inverseCDF (default) or averagedInverseCDF for relative weights
+        F = result type; type1 defaults to the observation type
+        algorithm = type7 (default) or type8 for frequencies; type1 (default) or type2 for relative weights
     Returns:
         The difference between the third and first quartiles as F.
     +/
     F interquartileRange(F, A algorithm = defaultAlgorithm)()
         if (supports!algorithm &&
-            (isFloatingPoint!F || (algorithm == A.inverseCDF && isIntegral!Element && isIntegral!F)))
+            (isFloatingPoint!F || (algorithm == A.type1 && isIntegral!Element && isIntegral!F)))
     {
-        static if (algorithm == A.inverseCDF && isIntegral!Element)
+        static if (algorithm == A.type1 && isIntegral!Element)
         {
             const lower = quantile!Element(0.25);
             const upper = quantile!Element(0.75);
@@ -8996,9 +8986,9 @@ version(mir_stat_test)
     const table = original;
     original = typeof(original).init;
     assert(table.length == 4);
-    static assert(!__traits(compiles, table.quantile!(WeightedQuantileAlgo.type7)(0.5)));
+    static assert(!__traits(compiles, table.quantile!(QuantileAlgo.type7)(0.5)));
     static assert(!__traits(compiles, table.quantile(1)));
-    static foreach (algorithm; [WeightedQuantileAlgo.inverseCDF, WeightedQuantileAlgo.averagedInverseCDF])
+    static foreach (algorithm; [QuantileAlgo.type1, QuantileAlgo.type2])
     {
         foreach (p; [0.0, 0.25, 1.0 / 3, 0.5, 2.0 / 3, 0.75, 1.0])
             assert(table.quantile!algorithm(p) == rcWeightedQuantile!algorithm(values, masses, p));
@@ -9909,6 +9899,7 @@ version(mir_stat_test)
         sorted[0 .. n] = original[0 .. n];
         sorted[0 .. n].sliced.sort;
         static foreach (member; __traits(allMembers, QuantileAlgo))
+        static if (isHyndmanFanQuantile!(__traits(getMember, QuantileAlgo, member)))
         {{
             enum algorithm = __traits(getMember, QuantileAlgo, member);
             workspace[0 .. n] = original[0 .. n];
@@ -9954,6 +9945,7 @@ version(mir_stat_test)
             }
         }
         static foreach (member; __traits(allMembers, QuantileAlgo))
+        static if (isHyndmanFanQuantile!(__traits(getMember, QuantileAlgo, member)))
         {{
             enum algorithm = __traits(getMember, QuantileAlgo, member);
             workspace[0 .. n] = original[0 .. n];
@@ -10490,26 +10482,16 @@ Omitting probabilities returns the minimum, quartiles, and maximum using
 
 $(H4 Choosing a weighted counterpart)
 
-When every observation has the same positive relative weight, the following
-choices in `quantile` and `weightedQuantile` have the same mathematical
-definition:
+With equal positive relative weights, types 1, 2, 7 and 8 have the same
+mathematical definition as their ordinary counterparts.
 
-$(TABLE
-$(TR $(TH QuantileAlgo) $(TH WeightedQuantileAlgo))
-$(TR $(TD `type1`) $(TD `inverseCDF`))
-$(TR $(TD `type2`) $(TD `averagedInverseCDF`))
-$(TR $(TD `type7` (default)) $(TD `type7`))
-$(TR $(TD `type8`) $(TD `type8`))
-$(TR $(TD `type3`, `type4`, `type5`, `type6`, `type9`) $(TD No corresponding weighted algorithm))
-)
-
-Weighted quantiles with relative weights default to `inverseCDF`. Select
+Weighted quantiles with relative weights default to `type1`. Select
 weighted `type7` to use the ordinary default definition with equal weights.
 At a cumulative probability boundary, rounding can cause the two
 implementations to select different observations.
 If the weights count repeated observations, frequency interpretation supports
 `type7` and `type8` and matches the corresponding quantile of the expanded
-sample. The `WeightedQuantileAlgo` documentation describes each weighted
+sample. The `QuantileAlgo` documentation describes each weighted
 definition.
 
 Params:
@@ -10809,6 +10791,7 @@ version(mir_stat_test) @safe unittest
     const int[6] ordered = [-1, 2, 2, 4, 7, 9];
     const double[6] levels = [1, 0.125, 0, 0.5, 0.25, 0.5];
     static foreach (algorithm; EnumMembers!QuantileAlgo)
+    static if (isHyndmanFanQuantile!algorithm)
     {
         assert(quantileSortFirst!algorithm(data[].sliced(2, 3), levels) ==
             quantileAssumeSorted!algorithm(ordered, levels));
@@ -11425,6 +11408,7 @@ version(mir_stat_test)
     auto values = backing[].sliced.universal.strided(2);
     const double[4] levels = [0.75, 0, 0.5, 1];
     static foreach (algorithm; EnumMembers!QuantileAlgo)
+    static if (isHyndmanFanQuantile!algorithm)
     {{
         auto expected = quantile!algorithm(values, levels);
         assert(quantileAssumeSorted!algorithm(values, levels) == expected);
@@ -11554,20 +11538,20 @@ private struct QuantileTestAllocator(bool throwing = false)
 version(mir_stat_test)
 @system pure nothrow @nogc unittest
 {
-    alias A = WeightedQuantileAlgo;
+    alias A = QuantileAlgo;
     double[4] values = [0, 2, 6, 10];
     double[2] probabilities = [0.25, 0.75];
     double[4][2] cases = [[1.0, 2, 1, 2], [1e-30, 2, 1, 2]];
     foreach (weights; cases)
         static foreach (quantileOptions; [
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.inverseCDF),
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.harrellDavis),
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.trimmedHarrellDavis),
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.type7),
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.type8),
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.averagedInverseCDF),
-            tuple(WeightInterpretation.frequency, WeightedQuantileAlgo.type7),
-            tuple(WeightInterpretation.frequency, WeightedQuantileAlgo.type8)])
+            tuple(WeightInterpretation.relative, QuantileAlgo.type1),
+            tuple(WeightInterpretation.relative, QuantileAlgo.harrellDavis),
+            tuple(WeightInterpretation.relative, QuantileAlgo.trimmedHarrellDavis),
+            tuple(WeightInterpretation.relative, QuantileAlgo.type7),
+            tuple(WeightInterpretation.relative, QuantileAlgo.type8),
+            tuple(WeightInterpretation.relative, QuantileAlgo.type2),
+            tuple(WeightInterpretation.frequency, QuantileAlgo.type7),
+            tuple(WeightInterpretation.frequency, QuantileAlgo.type8)])
         {{
             enum interpretation = quantileOptions[0];
             static if (interpretation == WeightInterpretation.frequency)
@@ -11621,8 +11605,8 @@ version(mir_stat_test)
         return probability;
     }
     auto probabilities = invalid[].sliced.map!readProbability;
-    static foreach (algorithm; [WeightedQuantileAlgo.averagedInverseCDF,
-        WeightedQuantileAlgo.type7])
+    static foreach (algorithm; [QuantileAlgo.type2,
+        QuantileAlgo.type7])
     {{
         QuantileTestAllocator!() fixedAllocator, sliceAllocator;
         assertThrown!Exception((allocatedWeightedQuantile!(double, WeightInterpretation.relative, algorithm,
@@ -11670,6 +11654,7 @@ version(mir_stat_test)
     int[257] observations;
     foreach (i, ref value; observations) value = cast(int)((i * 173) % 257) - 128;
     static foreach (member; __traits(allMembers, QuantileAlgo))
+    static if (isHyndmanFanQuantile!(__traits(getMember, QuantileAlgo, member)))
     {{
         enum algorithm = __traits(getMember, QuantileAlgo, member);
         foreach (n; [255, 256, 257])
@@ -11723,6 +11708,7 @@ version(mir_stat_test)
     double[17] probabilities;
     foreach (i, ref p; probabilities) p = cast(double)((i * 7) % 17) / 16;
     static foreach (member; __traits(allMembers, QuantileAlgo))
+    static if (isHyndmanFanQuantile!(__traits(getMember, QuantileAlgo, member)))
     {{
         enum algorithm = __traits(getMember, QuantileAlgo, member);
         auto gc = quantile!algorithm(observations[], probabilities[]);
@@ -12697,9 +12683,9 @@ unittest
     uint[2] weights = [1, 1];
     assert(rcquantile(extremes, 0.5) == -0.5);
     static foreach (quantileOptions; [
-        tuple(WeightInterpretation.relative, WeightedQuantileAlgo.averagedInverseCDF),
-        tuple(WeightInterpretation.frequency, WeightedQuantileAlgo.type7),
-        tuple(WeightInterpretation.frequency, WeightedQuantileAlgo.type8)])
+        tuple(WeightInterpretation.relative, QuantileAlgo.type2),
+        tuple(WeightInterpretation.frequency, QuantileAlgo.type7),
+        tuple(WeightInterpretation.frequency, QuantileAlgo.type8)])
     {{
         enum interpretation = quantileOptions[0];
         static if (interpretation == WeightInterpretation.frequency)
@@ -12890,6 +12876,7 @@ version(mir_stat_test)
     foreach (n; [1023, 1024, 1025])
     foreach (pair; pairs)
     static foreach (algorithm; __traits(allMembers, QuantileAlgo))
+    static if (isHyndmanFanQuantile!(__traits(getMember, QuantileAlgo, algorithm)))
     {{
         enum algo = __traits(getMember, QuantileAlgo, algorithm);
         reference[] = original[];
@@ -13161,10 +13148,10 @@ With whole-number counts it follows the median of the expanded sample:
 
 Weights are relative masses: multiplying every weight by the same positive
 factor leaves the mathematical result unchanged. This function is equivalent
-to $(D rcWeightedQuantile!(F, WeightedQuantileAlgo.averagedInverseCDF)(data, weights, 0.5)).
+to $(D rcWeightedQuantile!(F, QuantileAlgo.type2)(data, weights, 0.5)).
 It has one fixed convention, just as $(LREF median) does. To choose another
 convention, use $(LREF weightedQuantile) or $(LREF rcWeightedQuantile) at 0.5.
-For example, inverseCDF selects 0 rather than 5 for [0, 10] with equal weights;
+For example, type1 selects 0 rather than 5 for [0, 10] with equal weights;
 use that convention when the result must be an observed value.
 
 Inputs are not modified. Sorting uses reference-counted scratch storage.
@@ -13176,7 +13163,7 @@ boundaries without a tolerance. Large integral observations can lose precision
 in the floating-point result.
 
 Params:
-    F = floating-point result type; inferred as for averagedInverseCDF when omitted
+    F = floating-point result type; inferred as for type2 when omitted
 +/
 template rcWeightedMedian(F)
     if (isFloatingPoint!F)
@@ -13189,7 +13176,7 @@ template rcWeightedMedian(F)
     F rcWeightedMedian(Data, Weights)(
         scope auto ref Data data, scope auto ref Weights weights)
     {
-        return rcWeightedQuantile!(F, WeightedQuantileAlgo.averagedInverseCDF)(
+        return rcWeightedQuantile!(F, QuantileAlgo.type2)(
             data, weights, 0.5);
     }
 
@@ -13203,7 +13190,7 @@ template rcWeightedMedian(F)
     F rcWeightedMedian(Rows)(scope auto ref Rows rows)
         if (isSortedWeightedObservations!Rows)
     {
-        return rcWeightedQuantile!(F, WeightedQuantileAlgo.averagedInverseCDF)(rows, 0.5);
+        return rcWeightedQuantile!(F, QuantileAlgo.type2)(rows, 0.5);
     }
 }
 
@@ -13211,7 +13198,7 @@ template rcWeightedMedian(F)
 auto rcWeightedMedian(Data, Weights)(
     scope auto ref Data data, scope auto ref Weights weights)
 {
-    alias F = WeightedQuantileResult!(Data, WeightedQuantileAlgo.averagedInverseCDF);
+    alias F = WeightedQuantileResult!(Data, QuantileAlgo.type2);
     return .rcWeightedMedian!F(data, weights);
 }
 
@@ -13219,7 +13206,7 @@ auto rcWeightedMedian(Data, Weights)(
 auto rcWeightedMedian(Rows)(scope auto ref Rows rows)
     if (isSortedWeightedObservations!Rows)
 {
-    return rcWeightedQuantile!(WeightedQuantileAlgo.averagedInverseCDF)(rows, 0.5);
+    return rcWeightedQuantile!(QuantileAlgo.type2)(rows, 0.5);
 }
 
 ///
@@ -13232,7 +13219,7 @@ version(mir_stat_test)
     assert(rcWeightedMedian(values, counts) == 10);
     const double[2] proportions = [0.25, 0.75];
     assert(rcWeightedMedian(values, proportions) == 10);
-    assert(rcWeightedQuantile!(WeightedQuantileAlgo.inverseCDF)(values, equal, 0.5) == 0);
+    assert(rcWeightedQuantile!(QuantileAlgo.type1)(values, equal, 0.5) == 0);
 }
 
 version(mir_stat_test)
@@ -13287,7 +13274,7 @@ version(mir_stat_test)
     assertThrown!AssertError(rcWeightedMedian(values, [1, double.infinity]));
 }
 
-private auto sortedWeightedSpread(F, WeightInterpretation interpretation, WeightedQuantileAlgo algorithm,
+private auto sortedWeightedSpread(F, WeightInterpretation interpretation, QuantileAlgo algorithm,
     Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
 {
     static if (isPhobosSortedRange!Data)
@@ -13305,7 +13292,7 @@ private auto sortedWeightedSpread(F, WeightInterpretation interpretation, Weight
     }
 }
 
-private F allocatedWeightedSpread(F, WeightInterpretation interpretation, WeightedQuantileAlgo algorithm,
+private F allocatedWeightedSpread(F, WeightInterpretation interpretation, QuantileAlgo algorithm,
     QuantileAllocation allocation, bool assumeSorted = false, Context, Data, Weights)(ref Context context,
     scope auto ref Data data, scope auto ref Weights weights)
 {
@@ -13314,7 +13301,7 @@ private F allocatedWeightedSpread(F, WeightInterpretation interpretation, Weight
     alias Element = Unqual!(DeepElementType!Data);
     double[2] probabilities = [0.25, 0.75];
     enum preparation = assumeSorted ? WeightedQuantilePreparation.assumeSorted : WeightedQuantilePreparation.automatic;
-    static if (algorithm == WeightedQuantileAlgo.inverseCDF && isIntegral!Element)
+    static if (algorithm == QuantileAlgo.type1 && isIntegral!Element)
     {
         auto quartiles = allocatedWeightedQuantile!(Element, interpretation, algorithm, allocation, 2, preparation)(
             context, weights, data, probabilities);
@@ -13336,13 +13323,13 @@ private F allocatedWeightedSpread(F, WeightInterpretation interpretation, Weight
 /++ Compute the interquartile range of the sample represented by counts.
 Params:
     F = optional floating-point result type; integral observations default to double
-    algorithm = WeightedQuantileAlgo.type7 (default) or WeightedQuantileAlgo.type8
+    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
 Returns:
     The expanded-sample 75th percentile minus the 25th percentile as a scalar.
 +/
-template rcFrequencyInterquartileRange(F = void, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.type7)
+template rcFrequencyInterquartileRange(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
     if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isFloatingPoint!F))
 {
     /// ditto
@@ -13370,7 +13357,7 @@ template rcFrequencyInterquartileRange(F = void, WeightedQuantileAlgo algorithm 
 }
 
 /// ditto
-template rcFrequencyInterquartileRange(WeightedQuantileAlgo algorithm)
+template rcFrequencyInterquartileRange(QuantileAlgo algorithm)
     if (isFrequencyQuantileAlgo!algorithm)
 {
     alias rcFrequencyInterquartileRange = .rcFrequencyInterquartileRange!(void, algorithm);
@@ -13385,14 +13372,14 @@ The result has the same units as the observations. Inputs are not modified.
 
 Choose a function family and quantile estimator:
 $(UL
-    $(LI With relative weights, $(D inverseCDF), the default, selects observed values at the two
+    $(LI With relative weights, $(D type1), the default, selects observed values at the two
         cumulative-weight thresholds. Use it to describe a weighted distribution.)
     $(LI $(LREF rcFrequencyInterquartileRange) with $(D type7) (the default) or $(D type8) uses
         whole-number occurrence counts and the corresponding expanded-sample
         quantile convention. Rescaling counts changes the sample.)
-    $(LI All six algorithms support relative emphasis; scaling
+    $(LI For the six supported relative estimators, scaling
         all weights by a common positive factor leaves the mathematical result
-        unchanged. See $(LREF WeightedQuantileAlgo) for their definitions.)
+        unchanged. See $(LREF QuantileAlgo) for their definitions.)
 )
 For example, values [0, 10] with counts [1, 3] represent [0, 10, 10, 10].
 The inverse-CDF quartiles are 0 and 10, giving a spread of 10. Frequency type 7
@@ -13404,7 +13391,7 @@ storage as in $(LREF rcWeightedQuantile). Input requirements, zero-weight
 exclusion, weight validation, and algorithm-specific limits follow
 $(LREF weightedQuantile). Only one-dimensional inputs are supported.
 
-For inverseCDF with integral observations, subtract selected observations
+For type1 with integral observations, subtract selected observations
 before conversion to preserve small differences at large offsets. An integral
 result must fit the result type. Other cases use real intermediates and convert
 the final difference to the result type. Interpolated quartiles are still
@@ -13413,11 +13400,11 @@ real precision depends on the compiler and platform.
 
 Params:
     F = result type; inferred as for weightedQuantile when omitted
-    algorithm = inverseCDF by default
+    algorithm = type1 by default
 +/
-template rcWeightedInterquartileRange(F, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF)
+template rcWeightedInterquartileRange(F, QuantileAlgo algorithm = QuantileAlgo.type1)
     if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm) &&
-        (isFloatingPoint!F || (algorithm == WeightedQuantileAlgo.inverseCDF && isIntegral!F)))
+        (isFloatingPoint!F || (algorithm == QuantileAlgo.type1 && isIntegral!F)))
 {
     /++
     Params:
@@ -13448,7 +13435,7 @@ template rcWeightedInterquartileRange(F, WeightedQuantileAlgo algorithm = Weight
 }
 
 /// ditto
-template rcWeightedInterquartileRange(WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF)
+template rcWeightedInterquartileRange(QuantileAlgo algorithm = QuantileAlgo.type1)
     if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm))
 {
     /// ditto
@@ -13471,14 +13458,14 @@ template rcWeightedInterquartileRange(WeightedQuantileAlgo algorithm = WeightedQ
 /// The quantile convention determines the spread of the same weighted data.
 @safe pure nothrow @nogc unittest
 {
-    import mir.stat.descriptive.univariate.quantiles: WeightedQuantileAlgo;
+    import mir.stat.descriptive.univariate.quantiles: QuantileAlgo;
     import mir.math.common: approxEqual;
     double[2] values = [0, 10];
     int[2] counts = [1, 3];
     double[2] probabilities = [0.25, 0.75];
     assert(rcWeightedInterquartileRange(values, counts) == 10);
     assert(rcWeightedInterquartileRange(values, probabilities) == 10);
-    assert(rcFrequencyInterquartileRange!(WeightedQuantileAlgo.type7)(values, counts).approxEqual(2.5));
+    assert(rcFrequencyInterquartileRange!(QuantileAlgo.type7)(values, counts).approxEqual(2.5));
 }
 
 /++
@@ -13498,7 +13485,7 @@ By default, this function computes the result defined by $(LREF quantile), i.e.
 providing a low value, as in `result = quantile(x, 1 - low) - quantile(x, low)`
 and both a low and high value, as in `result = quantile(x, high) - quantile(x, low)`.
 
-For all $(LREF QuantileAlgo) except $(LINK2 #.QuantileAlgo.type1, $(D QuantileAlgo.type1)) and $(LINK2 #.QuantileAlgo.type3, $(D QuantileAlgo.type3)),
+For ordinary Hyndman-Fan estimators other than $(LINK2 #.QuantileAlgo.type1, $(D QuantileAlgo.type1)) and $(LINK2 #.QuantileAlgo.type3, $(D QuantileAlgo.type3)),
 by default, if `F` is not floating point type or complex type, then the result
 will have a `double` type if `F` is implicitly convertible to a floating point
 type or a type for which `isComplex!F` is true.
@@ -14024,7 +14011,7 @@ template makeWeightedMedian(F)
     F makeWeightedMedian(Allocator, Data, Weights)(auto ref Allocator allocator,
         scope auto ref Data data, scope auto ref Weights weights)
     {
-        return makeWeightedQuantile!(F, WeightedQuantileAlgo.averagedInverseCDF)(
+        return makeWeightedQuantile!(F, QuantileAlgo.type2)(
             allocator, data, weights, 0.5);
     }
 
@@ -14039,7 +14026,7 @@ template makeWeightedMedian(F)
     F makeWeightedMedian(Allocator, Rows)(auto ref Allocator allocator, scope auto ref Rows rows)
         if (isSortedWeightedObservations!Rows)
     {
-        return makeWeightedQuantile!(F, WeightedQuantileAlgo.averagedInverseCDF)(allocator, rows, 0.5);
+        return makeWeightedQuantile!(F, QuantileAlgo.type2)(allocator, rows, 0.5);
     }
 }
 
@@ -14047,7 +14034,7 @@ template makeWeightedMedian(F)
 auto makeWeightedMedian(Allocator, Data, Weights)(auto ref Allocator allocator,
     scope auto ref Data data, scope auto ref Weights weights)
 {
-    alias F = WeightedQuantileResult!(Data, WeightedQuantileAlgo.averagedInverseCDF);
+    alias F = WeightedQuantileResult!(Data, QuantileAlgo.type2);
     return .makeWeightedMedian!F(allocator, data, weights);
 }
 
@@ -14055,7 +14042,7 @@ auto makeWeightedMedian(Allocator, Data, Weights)(auto ref Allocator allocator,
 auto makeWeightedMedian(Allocator, Rows)(auto ref Allocator allocator, scope auto ref Rows rows)
     if (isSortedWeightedObservations!Rows)
 {
-    return makeWeightedQuantile!(WeightedQuantileAlgo.averagedInverseCDF)(allocator, rows, 0.5);
+    return makeWeightedQuantile!(QuantileAlgo.type2)(allocator, rows, 0.5);
 }
 
 /++
@@ -14132,6 +14119,7 @@ version(mir_stat_test) @safe pure nothrow @nogc unittest
     auto ordered = assumeSorted(values);
     QuantileTestAllocator!() allocator;
     static foreach (algo; EnumMembers!QuantileAlgo)
+    static if (isHyndmanFanQuantile!algo)
     {
         assert(interquartileRange!algo(ordered) == rcInterquartileRange!algo(values));
         assert(rcInterquartileRange!algo(ordered, 0.125f) == rcInterquartileRange!algo(values, 0.125f));
@@ -14160,14 +14148,14 @@ template makeInterquartileRange(string quantileAlgo, bool allowModifySlice = fal
 /++ Compute the interquartile range of the sample represented by counts.
 Params:
     F = optional floating-point result type; integral observations default to double
-    algorithm = WeightedQuantileAlgo.type7 (default) or WeightedQuantileAlgo.type8
+    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
     allocator = allocator for scratch and any batch result
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
 Returns:
     The expanded-sample 75th percentile minus the 25th percentile as a scalar.
 +/
-template makeFrequencyInterquartileRange(F = void, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.type7)
+template makeFrequencyInterquartileRange(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
     if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isFloatingPoint!F))
 {
     /// ditto
@@ -14194,7 +14182,7 @@ template makeFrequencyInterquartileRange(F = void, WeightedQuantileAlgo algorith
 }
 
 /// ditto
-template makeFrequencyInterquartileRange(WeightedQuantileAlgo algorithm)
+template makeFrequencyInterquartileRange(QuantileAlgo algorithm)
     if (isFrequencyQuantileAlgo!algorithm)
 {
     alias makeFrequencyInterquartileRange = .makeFrequencyInterquartileRange!(void, algorithm);
@@ -14214,11 +14202,11 @@ storage management; there is no input-modification option.
 
 Params:
     F = output type, inferred as for weightedInterquartileRange when omitted
-    algorithm = inverseCDF by default
+    algorithm = type1 by default
 +/
-template makeWeightedInterquartileRange(F, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF)
+template makeWeightedInterquartileRange(F, QuantileAlgo algorithm = QuantileAlgo.type1)
     if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm) &&
-        (isFloatingPoint!F || (algorithm == WeightedQuantileAlgo.inverseCDF && isIntegral!F)))
+        (isFloatingPoint!F || (algorithm == QuantileAlgo.type1 && isIntegral!F)))
 {
     /++
     Params:
@@ -14249,7 +14237,7 @@ template makeWeightedInterquartileRange(F, WeightedQuantileAlgo algorithm = Weig
 }
 
 /// ditto
-template makeWeightedInterquartileRange(WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.inverseCDF)
+template makeWeightedInterquartileRange(QuantileAlgo algorithm = QuantileAlgo.type1)
     if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm))
 {
     /// ditto
@@ -14276,7 +14264,7 @@ version(mir_stat_test) @system unittest
     import std.exception : assertThrown;
     import std.range : assumeSorted;
     import mir.ndslice : sliced, stride;
-    alias A = WeightedQuantileAlgo;
+    alias A = QuantileAlgo;
     const int[8] storage = [0, 99, 0, 99, 4, 99, 8, 99];
     const int[4] weights = [1, 2, 1, 2];
     auto values = storage[].sliced.stride(2);
@@ -14294,10 +14282,10 @@ version(mir_stat_test) @system unittest
     assert(frequencyInterquartileRangeAssumeSorted!(float, A.type7)(rows) ==
         frequencyInterquartileRange!(float, A.type7)(rows));
     static assert(is(typeof(weightedInterquartileRangeAssumeSorted!float(rows)) == float));
-    static assert(!__traits(compiles, frequencyInterquartileRangeAssumeSorted!(A.inverseCDF)(rows)));
+    static assert(!__traits(compiles, frequencyInterquartileRangeAssumeSorted!(A.type1)(rows)));
     assert(rcFrequencyInterquartileRange(rows) == spread);
     assert(makeFrequencyInterquartileRange(allocator, rows) == spread);
-    static assert(!__traits(compiles, frequencyInterquartileRangeAssumeSorted!(A.inverseCDF)(values, weights)));
+    static assert(!__traits(compiles, frequencyInterquartileRangeAssumeSorted!(A.type1)(values, weights)));
 
     const int[4] unorderedWeights = [2, 1, 1, 2];
     auto invalid = assumeWeightedSorted(values, unorderedWeights[]);
@@ -14375,8 +14363,8 @@ version(mir_stat_test)
     int[4] equal = [1, 1, 1, 1];
     assert(makeWeightedInterquartileRange!float(allocator, high, equal) == 4);
     double[4] values = [0, 2, 6, 10], tinyMasses = [1e-30, 2, 1, 2];
-    assert(makeWeightedInterquartileRange!(WeightedQuantileAlgo.type7)(allocator, values, tinyMasses) ==
-        rcWeightedInterquartileRange!(WeightedQuantileAlgo.type7)(values, tinyMasses));
+    assert(makeWeightedInterquartileRange!(QuantileAlgo.type7)(allocator, values, tinyMasses) ==
+        rcWeightedInterquartileRange!(QuantileAlgo.type7)(values, tinyMasses));
     assert(allocator.allocations == allocator.releases);
 }
 
@@ -14394,6 +14382,7 @@ version(mir_stat_test)
         int[4] counts = [1, 2, 1, 2];
         assert(makeMedian(allocator, data) == rcMedian(data[]));
         static foreach (member; __traits(allMembers, QuantileAlgo))
+        static if (isHyndmanFanQuantile!(__traits(getMember, QuantileAlgo, member)))
         {{
             enum algorithm = __traits(getMember, QuantileAlgo, member);
             assert(makeInterquartileRange!algorithm(allocator, data) == rcInterquartileRange!algorithm(data[].sliced));
@@ -14401,14 +14390,14 @@ version(mir_stat_test)
             assert(makeInterquartileRange!algorithm(allocator, data, 0.25, 0.875) == rcInterquartileRange!algorithm(data[].sliced, 0.25, 0.875));
         }}
         static foreach (quantileOptions; [
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.inverseCDF),
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.harrellDavis),
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.trimmedHarrellDavis),
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.type7),
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.type8),
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.averagedInverseCDF),
-            tuple(WeightInterpretation.frequency, WeightedQuantileAlgo.type7),
-            tuple(WeightInterpretation.frequency, WeightedQuantileAlgo.type8)])
+            tuple(WeightInterpretation.relative, QuantileAlgo.type1),
+            tuple(WeightInterpretation.relative, QuantileAlgo.harrellDavis),
+            tuple(WeightInterpretation.relative, QuantileAlgo.trimmedHarrellDavis),
+            tuple(WeightInterpretation.relative, QuantileAlgo.type7),
+            tuple(WeightInterpretation.relative, QuantileAlgo.type8),
+            tuple(WeightInterpretation.relative, QuantileAlgo.type2),
+            tuple(WeightInterpretation.frequency, QuantileAlgo.type7),
+            tuple(WeightInterpretation.frequency, QuantileAlgo.type8)])
         {{
             enum interpretation = quantileOptions[0];
             static if (interpretation == WeightInterpretation.frequency)
@@ -14523,14 +14512,14 @@ template makeMedianAbsoluteDeviation(F)
 /++ Compute the median absolute deviation of the sample represented by counts.
 Params:
     F = optional numeric type, inferred from the observations when omitted. Integral types promote to double.
-    algorithm = WeightedQuantileAlgo.type7 (default) or WeightedQuantileAlgo.type8
+    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
     allocator = allocator for scratch and any batch result
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
 Returns:
     The expanded-sample median absolute deviation as a scalar.
 +/
-template makeFrequencyMedianAbsoluteDeviation(F = void, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.type7)
+template makeFrequencyMedianAbsoluteDeviation(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
     if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isIntegral!F || isFloatingPoint!F))
 {
     /// ditto
@@ -14543,7 +14532,7 @@ template makeFrequencyMedianAbsoluteDeviation(F = void, WeightedQuantileAlgo alg
 }
 
 /// ditto
-template makeFrequencyMedianAbsoluteDeviation(WeightedQuantileAlgo algorithm)
+template makeFrequencyMedianAbsoluteDeviation(QuantileAlgo algorithm)
     if (isFrequencyQuantileAlgo!algorithm)
 {
     alias makeFrequencyMedianAbsoluteDeviation = .makeFrequencyMedianAbsoluteDeviation!(void, algorithm);
@@ -14555,9 +14544,9 @@ An allocator variable is passed by reference; a temporary allocator is also acce
 
 Uses the definitions, result types, and numerical limits of
 $(LREF weightedMedianAbsoluteDeviation). Both median stages default to
-averagedInverseCDF, matching $(LREF weightedMedian). Each deviation retains
+type2, matching $(LREF weightedMedian). Each deviation retains
 its observation's original weight. For [0, 10] with equal weights the default
-MAD is 5; choosing inverseCDF gives 0. Allocator choice does not change this
+MAD is 5; choosing type1 gives 0. Allocator choice does not change this
 statistical convention, and no normal-distribution scaling factor is applied.
 
 All temporary buffers, including both weighted quantile workspaces, use
@@ -14569,9 +14558,9 @@ while retaining weighted MAD's integral-offset and overflow safeguards.
 
 Params:
     F = output type, promoted as for weightedMedianAbsoluteDeviation
-    algorithm = averagedInverseCDF by default
+    algorithm = type2 by default
 +/
-template makeWeightedMedianAbsoluteDeviation(F, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.averagedInverseCDF)
+template makeWeightedMedianAbsoluteDeviation(F, QuantileAlgo algorithm = QuantileAlgo.type2)
     if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm))
 {
     /++
@@ -14588,7 +14577,7 @@ template makeWeightedMedianAbsoluteDeviation(F, WeightedQuantileAlgo algorithm =
 }
 
 /// ditto
-template makeWeightedMedianAbsoluteDeviation(WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.averagedInverseCDF)
+template makeWeightedMedianAbsoluteDeviation(QuantileAlgo algorithm = QuantileAlgo.type2)
     if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm))
 {
     /// ditto
@@ -14611,7 +14600,7 @@ version(mir_stat_test)
     assert(makeWeightedMedianAbsoluteDeviation(Mallocator.instance, values, weights) == 3);
     const int[2] pair = [0, 10], equal = [1, 1];
     assert(makeWeightedMedianAbsoluteDeviation(Mallocator.instance, pair, equal) == 5);
-    assert(makeWeightedMedianAbsoluteDeviation!(WeightedQuantileAlgo.inverseCDF)(Mallocator.instance, pair, equal) == 0);
+    assert(makeWeightedMedianAbsoluteDeviation!(QuantileAlgo.type1)(Mallocator.instance, pair, equal) == 0);
 }
 
 // Count every MAD buffer, including both weighted quantile workspaces.
@@ -14622,7 +14611,7 @@ version(mir_stat_test)
     import mir.ndslice.slice: sliced;
     import mir.ndslice.dynamic: transposed;
     import mir.ndslice.topology: stride;
-    alias A = WeightedQuantileAlgo;
+    alias A = QuantileAlgo;
     static foreach (T; AliasSeq!(float, double, real, int, long, ulong))
     {{
         T[4] values = [0, 2, 6, 10];
@@ -14632,14 +14621,14 @@ version(mir_stat_test)
         enum count = isIntegral!T && T.sizeof == 8 ? 1 : 2;
         assert(ordinary.allocations == count && ordinary.releases == count);
         static foreach (quantileOptions; [
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.inverseCDF),
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.harrellDavis),
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.trimmedHarrellDavis),
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.type7),
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.type8),
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.averagedInverseCDF),
-            tuple(WeightInterpretation.frequency, WeightedQuantileAlgo.type7),
-            tuple(WeightInterpretation.frequency, WeightedQuantileAlgo.type8)])
+            tuple(WeightInterpretation.relative, QuantileAlgo.type1),
+            tuple(WeightInterpretation.relative, QuantileAlgo.harrellDavis),
+            tuple(WeightInterpretation.relative, QuantileAlgo.trimmedHarrellDavis),
+            tuple(WeightInterpretation.relative, QuantileAlgo.type7),
+            tuple(WeightInterpretation.relative, QuantileAlgo.type8),
+            tuple(WeightInterpretation.relative, QuantileAlgo.type2),
+            tuple(WeightInterpretation.frequency, QuantileAlgo.type7),
+            tuple(WeightInterpretation.frequency, QuantileAlgo.type8)])
         {{
             enum interpretation = quantileOptions[0];
             static if (interpretation == WeightInterpretation.frequency)
@@ -14656,7 +14645,7 @@ version(mir_stat_test)
             QuantileTestAllocator!() allocator;
             const result = selectedMakeWeightedMedianAbsoluteDeviation!algorithm(allocator, values, weights);
             assert(result == selectedRcWeightedMedianAbsoluteDeviation!algorithm(values, weights));
-            enum expected = isIntegral!T && algorithm != A.inverseCDF ? 4 : 3;
+            enum expected = isIntegral!T && algorithm != A.type1 ? 4 : 3;
             assert(allocator.allocations == expected && allocator.releases == expected);
         }}
         assert(values == [0, 2, 6, 10] && weights == [1, 2, 1, 2]);
@@ -14675,7 +14664,7 @@ version(mir_stat_test)
     assert(makeWeightedMedianAbsoluteDeviation(allocator, full, pair) == 0x1p63);
     real[4] extreme = [-real.max, -real.max / 2, real.max / 2, real.max];
     int[4] uniform = [1, 1, 1, 1];
-    assert(makeWeightedMedianAbsoluteDeviation!(A.inverseCDF)(allocator, extreme, uniform) == real.max / 2);
+    assert(makeWeightedMedianAbsoluteDeviation!(A.type1)(allocator, extreme, uniform) == real.max / 2);
     const double[4] values = [0, 2, 6, 10];
     auto matrix = values[].sliced(2, 2).transposed;
     assert(makeMedianAbsoluteDeviation(allocator, matrix) == 3);
@@ -14726,7 +14715,7 @@ version(mir_stat_test)
     import std.meta: AliasSeq;
     import mir.ndslice.slice: sliced;
     import mir.ndslice.topology: map;
-    alias A = WeightedQuantileAlgo;
+    alias A = QuantileAlgo;
     static foreach (T; AliasSeq!(double, long))
     {{
         T[4] values = [0, 2, 6, 10];
@@ -14739,9 +14728,9 @@ version(mir_stat_test)
             assertThrown!Exception(makeMedianAbsoluteDeviation(allocator, values));
             assert(allocator.allocations == failAt && allocator.releases == failAt - 1);
         }
-        static foreach (algorithm; [A.inverseCDF, A.averagedInverseCDF])
+        static foreach (algorithm; [A.type1, A.type2])
         {{
-            enum weightedCount = isIntegral!T && algorithm != A.inverseCDF ? 4 : 3;
+            enum weightedCount = isIntegral!T && algorithm != A.type1 ? 4 : 3;
             foreach (failAt; 1 .. weightedCount + 1)
             {
                 QuantileTestAllocator!true allocator;
@@ -14759,7 +14748,7 @@ version(mir_stat_test)
     assert(allocator.allocations == 1 && allocator.releases == 1);
 }
 
-private meanType!F allocatedWeightedMAD(F, WeightInterpretation interpretation, WeightedQuantileAlgo algorithm,
+private meanType!F allocatedWeightedMAD(F, WeightInterpretation interpretation, QuantileAlgo algorithm,
     QuantileAllocation allocation, Context, Data, Weights)(ref Context context,
     scope auto ref Data data, scope auto ref Weights weights)
 {
@@ -14788,7 +14777,7 @@ private meanType!F allocatedWeightedMAD(F, WeightInterpretation interpretation, 
         foreach (i; 0 .. values.length)
             if (masses[i] > 0)
                 offsets[i] = cast(ulong) values[i] - cast(ulong) anchor;
-        static if (algorithm == WeightedQuantileAlgo.inverseCDF)
+        static if (algorithm == QuantileAlgo.type1)
         {
             const center = allocatedWeightedQuantile!(ulong, interpretation, algorithm, allocation)(context, masses, offsets, 0.5);
             foreach (ref value; offsets)
@@ -14834,13 +14823,13 @@ private meanType!F allocatedWeightedMAD(F, WeightInterpretation interpretation, 
 /++ Compute the median absolute deviation of the sample represented by counts.
 Params:
     F = optional numeric type, inferred from the observations when omitted. Integral types promote to double.
-    algorithm = WeightedQuantileAlgo.type7 (default) or WeightedQuantileAlgo.type8
+    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
 Returns:
     The expanded-sample median absolute deviation as a scalar.
 +/
-template rcFrequencyMedianAbsoluteDeviation(F = void, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.type7)
+template rcFrequencyMedianAbsoluteDeviation(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
     if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isIntegral!F || isFloatingPoint!F))
 {
     /// ditto
@@ -14854,7 +14843,7 @@ template rcFrequencyMedianAbsoluteDeviation(F = void, WeightedQuantileAlgo algor
 }
 
 /// ditto
-template rcFrequencyMedianAbsoluteDeviation(WeightedQuantileAlgo algorithm)
+template rcFrequencyMedianAbsoluteDeviation(QuantileAlgo algorithm)
     if (isFrequencyQuantileAlgo!algorithm)
 {
     alias rcFrequencyMedianAbsoluteDeviation = .rcFrequencyMedianAbsoluteDeviation!(void, algorithm);
@@ -14877,14 +14866,14 @@ version(mir_stat_test) unittest
         frequencyQuantileAssumeSorted, rcFrequencyQuantileAssumeSorted))
     {
         assert(query(data, counts, 0.5) == 5);
-        assert(query!(float, WeightedQuantileAlgo.type8)(rows, probabilities) == [10, 5, 0]);
-        static assert(!__traits(compiles, query!(WeightedQuantileAlgo.inverseCDF)(data, counts, 0.5)));
+        assert(query!(float, QuantileAlgo.type8)(rows, probabilities) == [10, 5, 0]);
+        static assert(!__traits(compiles, query!(QuantileAlgo.type1)(data, counts, 0.5)));
     }
     static foreach (query; AliasSeq!(makeFrequencyQuantile, makeFrequencyQuantileSortFirst,
         makeFrequencyQuantileAssumeSorted))
     {{
         assert(query(allocator, data, counts, 0.5) == 5);
-        auto batch = query!(float, WeightedQuantileAlgo.type8)(allocator, rows, probabilities);
+        auto batch = query!(float, QuantileAlgo.type8)(allocator, rows, probabilities);
         scope(exit) allocator.dispose(batch.field);
         assert(batch == [10, 5, 0]);
     }}
@@ -14947,19 +14936,19 @@ Weighted median of the absolute distances from the weighted median.
 
 Use this raw measure of spread when extreme observations should have less
 influence than they have on standard deviation. The same
-$(LREF WeightedQuantileAlgo) is used to find the center and to summarize the
+$(LREF QuantileAlgo) is used to find the center and to summarize the
 absolute deviations. Each deviation retains its observation's original weight.
 The result has the same units as the observations; no normal-distribution
 consistency factor or sample-variance correction is applied.
 
-The relative-weight default, $(D averagedInverseCDF), uses the same convention as
+The relative-weight default, $(D type2), uses the same convention as
 $(LREF weightedMedian) for both stages: average adjacent observations at an
 exact halfway boundary. With equal weights this follows ordinary
 $(LREF medianAbsoluteDeviation); whole-number counts follow the MAD of the
 expanded sample. For values [0, 10] with equal weights, the center is 5,
 both absolute deviations are 5, and MAD is 5.
 
-Choose $(D inverseCDF) when both quantile stages should select an observed
+Choose $(D type1) when both quantile stages should select an observed
 value instead of averaging at a boundary. For the same example it selects
 center 0, then deviation 0, giving MAD 0. Use $(LREF rcFrequencyMedianAbsoluteDeviation) with
 $(D type7) (its default) or $(D type8) to use expanded-sample quantiles with
@@ -14967,7 +14956,7 @@ whole-number counts. These also give MAD 5. Fractional relative weights are
 accepted by the default, so no frequency option is needed just to match the
 usual median convention.
 
-Other relative-weight definitions are described in $(LREF WeightedQuantileAlgo).
+Other relative-weight definitions are described in $(LREF QuantileAlgo).
 Multiplying relative weights by a common positive factor leaves the
 mathematical result unchanged. These choices describe quantile conventions,
 not sample-variance corrections.
@@ -14994,9 +14983,9 @@ end. The precision and range of real depend on the compiler and platform.
 
 Params:
     F = result type, promoted to floating point as for medianAbsoluteDeviation
-    algorithm = averagedInverseCDF by default
+    algorithm = type2 by default
 +/
-template rcWeightedMedianAbsoluteDeviation(F, WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.averagedInverseCDF)
+template rcWeightedMedianAbsoluteDeviation(F, QuantileAlgo algorithm = QuantileAlgo.type2)
     if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm))
 {
     /++
@@ -15013,7 +15002,7 @@ template rcWeightedMedianAbsoluteDeviation(F, WeightedQuantileAlgo algorithm = W
 }
 
 /// ditto
-template rcWeightedMedianAbsoluteDeviation(WeightedQuantileAlgo algorithm = WeightedQuantileAlgo.averagedInverseCDF)
+template rcWeightedMedianAbsoluteDeviation(QuantileAlgo algorithm = QuantileAlgo.type2)
     if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm))
 {
     /// ditto
@@ -15028,13 +15017,13 @@ template rcWeightedMedianAbsoluteDeviation(WeightedQuantileAlgo algorithm = Weig
 /// Choose the convention that matches the meaning of your observations.
 @safe pure nothrow @nogc unittest
 {
-    import mir.stat.descriptive.univariate.quantiles: WeightedQuantileAlgo;
+    import mir.stat.descriptive.univariate.quantiles: QuantileAlgo;
     double[2] values = [0, 10];
     int[2] counts = [1, 1];
     assert(rcWeightedMedianAbsoluteDeviation(values, counts) == 5);
-    assert(rcWeightedMedianAbsoluteDeviation!(WeightedQuantileAlgo.inverseCDF)(values, counts) == 0);
-    assert(rcFrequencyMedianAbsoluteDeviation!(WeightedQuantileAlgo.type7)(values, counts) == 5);
-    assert(rcWeightedMedianAbsoluteDeviation!(WeightedQuantileAlgo.averagedInverseCDF)(values, counts) == 5);
+    assert(rcWeightedMedianAbsoluteDeviation!(QuantileAlgo.type1)(values, counts) == 0);
+    assert(rcFrequencyMedianAbsoluteDeviation!(QuantileAlgo.type7)(values, counts) == 5);
+    assert(rcWeightedMedianAbsoluteDeviation!(QuantileAlgo.type2)(values, counts) == 5);
     double[3] data = [0, 10, 1000];
     double[3] emphasis = [2, 3, 1];
     // The weighted median is 10. Distances [10, 0, 990] keep weights [2, 3, 1].
@@ -15483,8 +15472,8 @@ private void testWeightedInverseBoundaries(P, bool averaged)()
 {
     import std.math: nextafter;
     enum interpretation = WeightInterpretation.relative;
-    enum algorithm = averaged ? WeightedQuantileAlgo.averagedInverseCDF
-                              : WeightedQuantileAlgo.inverseCDF;
+    enum algorithm = averaged ? QuantileAlgo.type2
+                              : QuantileAlgo.type1;
     WeightedQuantileEntry!(double, interpretation, algorithm)[32] entries;
     foreach (n; 2 .. entries.length + 1)
     foreach (kind; 0 .. 4)
@@ -15557,8 +15546,8 @@ version(mir_stat_test)
     const above = nextafter(boundary, 1.0L);
     assert(weightedQuantile(values[], weights[], boundary) == 4);
     assert(weightedQuantile(values[], weights[], above) == 5);
-    assert((weightedQuantile!(WeightedQuantileAlgo.averagedInverseCDF)(values[], weights[], boundary)) == 4.5);
-    assert((weightedQuantile!(WeightedQuantileAlgo.averagedInverseCDF)(values[], weights[], above)) == 5);
+    assert((weightedQuantile!(QuantileAlgo.type2)(values[], weights[], boundary)) == 4.5);
+    assert((weightedQuantile!(QuantileAlgo.type2)(values[], weights[], above)) == 5);
     assert(rcWeightedQuantile(values[], weights[], above) == 5);
 }
 
@@ -15582,12 +15571,12 @@ unittest
     foreach (scale; [0x1p-400L, 1.0L, 0x1p400L])
     {
         real[3] points = [0, 1, 2], weights = [scale, c.tiny * scale, scale];
-        assert(rcWeightedQuantile!(WeightedQuantileAlgo.type7)(points, weights, c.tiny)
+        assert(rcWeightedQuantile!(QuantileAlgo.type7)(points, weights, c.tiny)
             .approxEqual(c.endpoint, 1e-14L, 0.0L));
         real[5] x = [2, -1, 1, 0, real.nan];
         real[5] w = [c.tiny * scale, scale, scale, scale, 0];
         real[5] reflected = [-2, 1, -1, 0, real.nan];
-        static foreach (algorithm; [WeightedQuantileAlgo.type7, WeightedQuantileAlgo.type8])
+        static foreach (algorithm; [QuantileAlgo.type7, QuantileAlgo.type8])
         {{
             alias q = rcWeightedQuantile!algorithm;
             assert(q(x, w, 0.5L).approxEqual(c.rcMedian, 1e-14L, 0.0L));
@@ -15611,7 +15600,7 @@ unittest
     foreach (value; [0.0L, -7.0L, real.max])
     {
         real[3] values = [value, value, value];
-        static foreach (algorithm; [WeightedQuantileAlgo.type7, WeightedQuantileAlgo.type8])
+        static foreach (algorithm; [QuantileAlgo.type7, QuantileAlgo.type8])
         {
             foreach (probability; [0.25L, 0.5L, 0.75L])
                 assert(rcWeightedQuantile!algorithm(values, weights, probability) == value);
@@ -15629,7 +15618,7 @@ unittest
     real[4] x = [-1, 0, 1, 2], w = [1, 1, 1, 0x1p-70L];
     real[3] probabilities = [0, 0.5L, 1];
     enum expected = 2.823443157514334463563466551644588e-22L;
-    static foreach (algorithm; [WeightedQuantileAlgo.type7, WeightedQuantileAlgo.type8])
+    static foreach (algorithm; [QuantileAlgo.type7, QuantileAlgo.type8])
     {{
         assert(weightedQuantile!algorithm(x, w, 0.5L).approxEqual(expected, 1e-14L, 0.0L));
         QuantileTestAllocator!() allocator;
@@ -15651,7 +15640,7 @@ unittest
     import mir.ndslice.slice: sliced;
     import mir.ndslice.topology: map;
     real[4] values = [-1, 0, 1, 2], weights = [1, 1, 1, 0x1p-70L];
-    static foreach (algorithm; [WeightedQuantileAlgo.type7, WeightedQuantileAlgo.type8])
+    static foreach (algorithm; [QuantileAlgo.type7, QuantileAlgo.type8])
     {{
         QuantileTestAllocator!true failing;
         failing.failAt = 2;
@@ -15679,20 +15668,20 @@ version(mir_stat_test)
     import mir.ndslice.slice: sliced;
     import mir.ndslice.topology: stride;
     import std.meta: AliasSeq;
-    alias A = WeightedQuantileAlgo;
+    alias A = QuantileAlgo;
     static foreach (T; AliasSeq!(float, double, real))
     {{
         T[4] values = [0, 2, 6, 10], weights = [1, 2, 1, 2];
         T[6] expanded = [0, 2, 2, 6, 10, 10];
         static foreach (quantileOptions; [
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.inverseCDF),
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.harrellDavis),
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.trimmedHarrellDavis),
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.type7),
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.type8),
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.averagedInverseCDF),
-            tuple(WeightInterpretation.frequency, WeightedQuantileAlgo.type7),
-            tuple(WeightInterpretation.frequency, WeightedQuantileAlgo.type8)])
+            tuple(WeightInterpretation.relative, QuantileAlgo.type1),
+            tuple(WeightInterpretation.relative, QuantileAlgo.harrellDavis),
+            tuple(WeightInterpretation.relative, QuantileAlgo.trimmedHarrellDavis),
+            tuple(WeightInterpretation.relative, QuantileAlgo.type7),
+            tuple(WeightInterpretation.relative, QuantileAlgo.type8),
+            tuple(WeightInterpretation.relative, QuantileAlgo.type2),
+            tuple(WeightInterpretation.frequency, QuantileAlgo.type7),
+            tuple(WeightInterpretation.frequency, QuantileAlgo.type8)])
         {{
             enum interpretation = quantileOptions[0];
             static if (interpretation == WeightInterpretation.frequency)
@@ -15706,7 +15695,7 @@ version(mir_stat_test)
             assert(selectedRcWeightedInterquartileRange!algo(constant, weights) == 0);
             static if (interpretation == WeightInterpretation.frequency)
             {
-                enum ordinary = (interpretation == WeightInterpretation.frequency && algo == WeightedQuantileAlgo.type7) ? QuantileAlgo.type7 : QuantileAlgo.type8;
+                enum ordinary = (interpretation == WeightInterpretation.frequency && algo == QuantileAlgo.type7) ? QuantileAlgo.type7 : QuantileAlgo.type8;
                 assert(spread.approxEqual(rcInterquartileRange!ordinary(expanded[].sliced), 128 * T.epsilon));
             }
             else
@@ -15755,7 +15744,7 @@ unittest
     assertThrown!AssertError(rcWeightedInterquartileRange(x, negative));
     assertThrown!AssertError(rcWeightedInterquartileRange(x, equal[0 .. 1]));
     assertThrown!AssertError(rcWeightedInterquartileRange(x[0 .. 0], equal[0 .. 0]));
-    assertThrown!AssertError(rcFrequencyInterquartileRange!(WeightedQuantileAlgo.type7)(x, fractional));
+    assertThrown!AssertError(rcFrequencyInterquartileRange!(QuantileAlgo.type7)(x, fractional));
     foreach (bad; [double.nan, double.infinity])
     {
         double[2] weights = [1, bad];
@@ -15770,7 +15759,7 @@ version(mir_stat_test)
     import mir.ndslice.slice: sliced;
     import mir.ndslice.topology: stride;
     import std.meta: AliasSeq;
-    alias A = WeightedQuantileAlgo;
+    alias A = QuantileAlgo;
     static foreach (T; AliasSeq!(float, double, real, int, long, ulong))
     {{
         T[4] values = [0, 2, 6, 10];
@@ -15782,14 +15771,14 @@ version(mir_stat_test)
         assert(rcWeightedMedianAbsoluteDeviation(values, weights) ==
             rcMedianAbsoluteDeviation(expanded[].sliced));
         static foreach (quantileOptions; [
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.inverseCDF),
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.harrellDavis),
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.trimmedHarrellDavis),
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.type7),
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.type8),
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.averagedInverseCDF),
-            tuple(WeightInterpretation.frequency, WeightedQuantileAlgo.type7),
-            tuple(WeightInterpretation.frequency, WeightedQuantileAlgo.type8)])
+            tuple(WeightInterpretation.relative, QuantileAlgo.type1),
+            tuple(WeightInterpretation.relative, QuantileAlgo.harrellDavis),
+            tuple(WeightInterpretation.relative, QuantileAlgo.trimmedHarrellDavis),
+            tuple(WeightInterpretation.relative, QuantileAlgo.type7),
+            tuple(WeightInterpretation.relative, QuantileAlgo.type8),
+            tuple(WeightInterpretation.relative, QuantileAlgo.type2),
+            tuple(WeightInterpretation.frequency, QuantileAlgo.type7),
+            tuple(WeightInterpretation.frequency, QuantileAlgo.type8)])
         {{
             enum interpretation = quantileOptions[0];
             static if (interpretation == WeightInterpretation.frequency)
@@ -15820,7 +15809,7 @@ version(mir_stat_test)
     const double[3] masked = [double.nan, 0, 10];
     const int[3] mask = [0, 1, 1];
     assert(rcWeightedMedianAbsoluteDeviation(masked, mask) == 5);
-    assert(rcFrequencyMedianAbsoluteDeviation!(WeightedQuantileAlgo.type7)(masked, mask) == 5);
+    assert(rcFrequencyMedianAbsoluteDeviation!(QuantileAlgo.type7)(masked, mask) == 5);
     double[1] one = [7];
     int[1] unit = [1];
     assert(rcWeightedMedianAbsoluteDeviation(one, unit) == 0);
@@ -15829,10 +15818,10 @@ version(mir_stat_test)
     long[3] nearMax = [long.max - 2, long.max - 1, long.max];
     int[3] equal = [1, 1, 1];
     static foreach (quantileOptions; [
-        tuple(WeightInterpretation.relative, WeightedQuantileAlgo.inverseCDF),
-        tuple(WeightInterpretation.relative, WeightedQuantileAlgo.averagedInverseCDF),
-        tuple(WeightInterpretation.frequency, WeightedQuantileAlgo.type7),
-        tuple(WeightInterpretation.frequency, WeightedQuantileAlgo.type8)])
+        tuple(WeightInterpretation.relative, QuantileAlgo.type1),
+        tuple(WeightInterpretation.relative, QuantileAlgo.type2),
+        tuple(WeightInterpretation.frequency, QuantileAlgo.type7),
+        tuple(WeightInterpretation.frequency, QuantileAlgo.type8)])
     {{
         enum interpretation = quantileOptions[0];
             static if (interpretation == WeightInterpretation.frequency)
@@ -15846,17 +15835,17 @@ version(mir_stat_test)
     long[2] adjacent = [long.max - 1, long.max];
     int[2] pair = [1, 1];
     assert(rcWeightedMedianAbsoluteDeviation(adjacent, pair) == 0.5);
-    assert(rcFrequencyMedianAbsoluteDeviation!(WeightedQuantileAlgo.type7)(adjacent, pair) == 0.5);
+    assert(rcFrequencyMedianAbsoluteDeviation!(QuantileAlgo.type7)(adjacent, pair) == 0.5);
     long[2] fullSigned = [long.min, long.max];
-    assert(rcWeightedMedianAbsoluteDeviation!(A.inverseCDF)(fullSigned, pair) == 0);
+    assert(rcWeightedMedianAbsoluteDeviation!(A.type1)(fullSigned, pair) == 0);
     assert(rcWeightedMedianAbsoluteDeviation(fullSigned, pair) == 0x1p63);
-    assert(rcFrequencyMedianAbsoluteDeviation!(WeightedQuantileAlgo.type7)(fullSigned, pair) == 0x1p63);
+    assert(rcFrequencyMedianAbsoluteDeviation!(QuantileAlgo.type7)(fullSigned, pair) == 0x1p63);
     ulong[3] unsignedHigh = [ulong.max - 2, ulong.max - 1, ulong.max];
-    assert(rcFrequencyMedianAbsoluteDeviation!(WeightedQuantileAlgo.type7)(unsignedHigh, equal) == 1);
+    assert(rcFrequencyMedianAbsoluteDeviation!(QuantileAlgo.type7)(unsignedHigh, equal) == 1);
     real[4] extreme = [-real.max, -real.max / 2, real.max / 2, real.max];
     int[4] uniform = [1, 1, 1, 1];
     // The last deviation overflows real, but the selected MAD is finite.
-    assert(rcWeightedMedianAbsoluteDeviation!(A.inverseCDF)(extreme, uniform) == real.max / 2);
+    assert(rcWeightedMedianAbsoluteDeviation!(A.type1)(extreme, uniform) == real.max / 2);
     assert(rcWeightedMedianAbsoluteDeviation(extreme, uniform).approxEqual(real.max * 0.75L));
 }
 
@@ -15873,8 +15862,8 @@ unittest
     assertThrown!AssertError(rcWeightedMedianAbsoluteDeviation(integers, negative));
     assertThrown!AssertError(rcWeightedMedianAbsoluteDeviation(x, zero[0 .. 1]));
     assertThrown!AssertError(rcWeightedMedianAbsoluteDeviation(x[0 .. 0], zero[0 .. 0]));
-    assertThrown!AssertError(rcFrequencyMedianAbsoluteDeviation!(WeightedQuantileAlgo.type7)(x, fractional));
-    assertThrown!AssertError(rcFrequencyMedianAbsoluteDeviation!(WeightedQuantileAlgo.type7)(integers, fractional));
+    assertThrown!AssertError(rcFrequencyMedianAbsoluteDeviation!(QuantileAlgo.type7)(x, fractional));
+    assertThrown!AssertError(rcFrequencyMedianAbsoluteDeviation!(QuantileAlgo.type7)(integers, fractional));
     foreach (bad; [double.nan, double.infinity])
     {
         double[2] invalid = [1, bad];
@@ -15891,15 +15880,15 @@ version(mir_stat_test)
 @safe pure nothrow @nogc unittest
 {
     import std.math: nextafter, ldexp;
-    alias A = WeightedQuantileAlgo;
+    alias A = QuantileAlgo;
     int[6] values = [0, -1, 1, -1, -1, 1];
     real[6] weights = [1, 2, 3, 1, 2, 3];
     int[3] combined = [-1, 0, 1];
     real[3] totals = [5, 1, 6];
-    static foreach (algorithm; [A.inverseCDF, A.averagedInverseCDF])
+    static foreach (algorithm; [A.type1, A.type2])
     {{
         alias q = rcWeightedQuantile!(double, algorithm);
-        enum expected = algorithm == A.inverseCDF ? 0.0 : 0.5;
+        enum expected = algorithm == A.type1 ? 0.0 : 0.5;
         foreach (exponent; [0, real.max_exp - 3, real.min_exp - real.mant_dig])
         {
             real[6] scaled;
@@ -15934,6 +15923,7 @@ version(mir_stat_test)
         assert(medianAbsoluteDeviation(matrix) == rcMedianAbsoluteDeviation(matrix));
         assert(weightedMedian(values, weights) == rcWeightedMedian(values, weights));
         static foreach (member; __traits(allMembers, QuantileAlgo))
+        static if (isHyndmanFanQuantile!(__traits(getMember, QuantileAlgo, member)))
         {{
             enum algorithm = __traits(getMember, QuantileAlgo, member);
             assert(interquartileRange!algorithm(matrix) == rcInterquartileRange!algorithm(matrix));
@@ -15941,14 +15931,14 @@ version(mir_stat_test)
             assert(interquartileRange!algorithm(matrix, 0.25, 0.875) == rcInterquartileRange!algorithm(matrix, 0.25, 0.875));
         }}
         static foreach (quantileOptions; [
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.inverseCDF),
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.harrellDavis),
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.trimmedHarrellDavis),
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.type7),
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.type8),
-            tuple(WeightInterpretation.relative, WeightedQuantileAlgo.averagedInverseCDF),
-            tuple(WeightInterpretation.frequency, WeightedQuantileAlgo.type7),
-            tuple(WeightInterpretation.frequency, WeightedQuantileAlgo.type8)])
+            tuple(WeightInterpretation.relative, QuantileAlgo.type1),
+            tuple(WeightInterpretation.relative, QuantileAlgo.harrellDavis),
+            tuple(WeightInterpretation.relative, QuantileAlgo.trimmedHarrellDavis),
+            tuple(WeightInterpretation.relative, QuantileAlgo.type7),
+            tuple(WeightInterpretation.relative, QuantileAlgo.type8),
+            tuple(WeightInterpretation.relative, QuantileAlgo.type2),
+            tuple(WeightInterpretation.frequency, QuantileAlgo.type7),
+            tuple(WeightInterpretation.frequency, QuantileAlgo.type8)])
         {{
             enum interpretation = quantileOptions[0];
             static if (interpretation == WeightInterpretation.frequency)
@@ -16061,7 +16051,7 @@ version(mir_stat_test)
     assert(makeMedianAbsoluteDeviation(Allocator(&allocations, &releases), data) == 3);
     assert(makeWeightedMedianAbsoluteDeviation(Allocator(&allocations, &releases), data, weights) == 3);
     assert(makeQuantile(Allocator(&allocations, &releases), data, 0.5) == 4);
-    assert(makeWeightedQuantile!(WeightedQuantileAlgo.averagedInverseCDF)(
+    assert(makeWeightedQuantile!(QuantileAlgo.type2)(
         Allocator(&allocations, &releases), data, weights, 0.5) == 4);
     assert(allocations == releases);
     const before = allocations;
@@ -16085,7 +16075,7 @@ version(mir_stat_test)
     import mir.ndslice.sorting : sort;
     import std.math : signbit;
     enum meaning = WeightInterpretation.frequency;
-    enum algorithm = WeightedQuantileAlgo.type7;
+    enum algorithm = QuantileAlgo.type7;
     alias Entry = WeightedQuantileEntry!(double, meaning, algorithm);
     foreach (layout; 0 .. 4)
     {
@@ -16133,16 +16123,16 @@ version(mir_stat_test)
 @safe pure nothrow @nogc unittest
 {
     import mir.ndslice.slice: sliced;
-    alias A = WeightedQuantileAlgo;
+    alias A = QuantileAlgo;
     static foreach (quantileOptions; [
-        tuple(WeightInterpretation.relative, WeightedQuantileAlgo.inverseCDF),
-        tuple(WeightInterpretation.relative, WeightedQuantileAlgo.harrellDavis),
-        tuple(WeightInterpretation.relative, WeightedQuantileAlgo.trimmedHarrellDavis),
-        tuple(WeightInterpretation.relative, WeightedQuantileAlgo.type7),
-        tuple(WeightInterpretation.relative, WeightedQuantileAlgo.type8),
-        tuple(WeightInterpretation.relative, WeightedQuantileAlgo.averagedInverseCDF),
-        tuple(WeightInterpretation.frequency, WeightedQuantileAlgo.type7),
-        tuple(WeightInterpretation.frequency, WeightedQuantileAlgo.type8)])
+        tuple(WeightInterpretation.relative, QuantileAlgo.type1),
+        tuple(WeightInterpretation.relative, QuantileAlgo.harrellDavis),
+        tuple(WeightInterpretation.relative, QuantileAlgo.trimmedHarrellDavis),
+        tuple(WeightInterpretation.relative, QuantileAlgo.type7),
+        tuple(WeightInterpretation.relative, QuantileAlgo.type8),
+        tuple(WeightInterpretation.relative, QuantileAlgo.type2),
+        tuple(WeightInterpretation.frequency, QuantileAlgo.type7),
+        tuple(WeightInterpretation.frequency, QuantileAlgo.type8)])
     {{
         enum interpretation = quantileOptions[0];
         static if (interpretation == WeightInterpretation.frequency)
@@ -16190,7 +16180,7 @@ version(mir_stat_test)
 {
     import mir.ndslice.slice: sliced;
     enum interpretation = WeightInterpretation.relative;
-    enum algorithm = WeightedQuantileAlgo.inverseCDF;
+    enum algorithm = QuantileAlgo.type1;
     long[4] values = [long.max, long.max - 1, long.max - 2, long.max - 3];
     int[4] masses = [1, 1, 1, 1];
     alias Entry = WeightedQuantileEntry!(long, interpretation, algorithm);
@@ -16235,7 +16225,7 @@ version(mir_stat_test)
     // observable when the ordinary sort finishes the batch.
     enum count = 2048;
     alias Entry = WeightedQuantileEntry!(int, WeightInterpretation.relative,
-        WeightedQuantileAlgo.inverseCDF);
+        QuantileAlgo.type1);
     Entry[count] rows;
     int[count] values, weights, prefix;
     int total;
@@ -16257,7 +16247,7 @@ version(mir_stat_test)
 
     WeightedBatchResult!int partial;
     partial.values[] = -1;
-    assert(!tryWeightedBatch!(WeightInterpretation.relative, WeightedQuantileAlgo.inverseCDF)(rows[].sliced, 3, levels[].sliced, partial));
+    assert(!tryWeightedBatch!(WeightInterpretation.relative, QuantileAlgo.type1)(rows[].sliced, 3, levels[].sliced, partial));
     size_t answered;
     foreach (i, value; partial.values)
         if (value != -1)
@@ -16275,15 +16265,15 @@ version(mir_stat_test)
 {
     import mir.ndslice.slice: sliced;
     alias Entry = WeightedQuantileEntry!(double, WeightInterpretation.relative,
-        WeightedQuantileAlgo.inverseCDF);
+        QuantileAlgo.type1);
     double[4] values = [3, 1, 0, 2];
     ulong[4] weights = [1, 1, 1, 1];
     const double[9] levels = [0.75, 0, 1, 0.25, 0.5, 0.125, 0.875, 0.5, 1];
     Entry[4] rows;
     foreach (i, ref row; rows) row = Entry(values[i], weights[i]);
     WeightedBatchResult!double batch;
-    assert(!tryWeightedBatch!(WeightInterpretation.relative, WeightedQuantileAlgo.inverseCDF)(rows[].sliced, 1, levels[], batch));
-    assert(!tryWeightedBatch!(WeightInterpretation.relative, WeightedQuantileAlgo.inverseCDF)(rows[].sliced, 1, levels[0 .. 0], batch));
+    assert(!tryWeightedBatch!(WeightInterpretation.relative, QuantileAlgo.type1)(rows[].sliced, 1, levels[], batch));
+    assert(!tryWeightedBatch!(WeightInterpretation.relative, QuantileAlgo.type1)(rows[].sliced, 1, levels[0 .. 0], batch));
     auto result = rcWeightedQuantile(values, weights, levels);
     foreach (i, p; levels)
         assert(result[i] is rcWeightedQuantile(values, weights, p));
@@ -16291,7 +16281,7 @@ version(mir_stat_test)
     // The conservative maximum-times-length bound exceeds exact real sums.
     weights[0] = ulong.max;
     rows[0].cumulative = cast(real) weights[0];
-    assert(!tryWeightedBatch!(WeightInterpretation.relative, WeightedQuantileAlgo.inverseCDF)(rows[].sliced, cast(real) weights[0], levels[0 .. 2], batch));
+    assert(!tryWeightedBatch!(WeightInterpretation.relative, QuantileAlgo.type1)(rows[].sliced, cast(real) weights[0], levels[0 .. 2], batch));
     auto large = rcWeightedQuantile(values, weights, levels[0 .. 2]);
     foreach (i, p; levels[0 .. 2])
         assert(large[i] is rcWeightedQuantile(values, weights, p));
@@ -16299,7 +16289,7 @@ version(mir_stat_test)
     weights[] = 1;
     values[2] = -0.0;
     foreach (i, ref row; rows) row = Entry(values[i], weights[i]);
-    assert(!tryWeightedBatch!(WeightInterpretation.relative, WeightedQuantileAlgo.inverseCDF)(rows[].sliced, 1, levels[0 .. 2], batch));
+    assert(!tryWeightedBatch!(WeightInterpretation.relative, QuantileAlgo.type1)(rows[].sliced, 1, levels[0 .. 2], batch));
     auto signedZero = rcWeightedQuantile(values, weights, levels[0 .. 2]);
     assert(signedZero[1] is -0.0);
     foreach (i, p; levels[0 .. 2])
@@ -16312,7 +16302,7 @@ version(mir_stat_test)
 {
     import mir.ndslice.slice: sliced;
     alias Entry = WeightedQuantileEntry!(int, WeightInterpretation.relative,
-        WeightedQuantileAlgo.inverseCDF);
+        QuantileAlgo.type1);
     Entry[4] rows = [Entry(3, 4), Entry(1, 2), Entry(2, 3), Entry(0, 1)];
     WeightedBatchRequest!real[2] requests = [
         WeightedBatchRequest!real(0.1L, 0), WeightedBatchRequest!real(0.6L, 1)];
@@ -16331,7 +16321,7 @@ version(mir_stat_test)
     import std.experimental.allocator.mallocator: Mallocator;
     import std.math: nextafter;
 
-    alias A = WeightedQuantileAlgo;
+    alias A = QuantileAlgo;
     const int[4] values = [30, 10, 20, 20];
     const int[4] weights = [2, 1, 1, 2];
     const real edge = 4.0L / 6;
@@ -16340,9 +16330,9 @@ version(mir_stat_test)
     const real[8] levels = [edge, 2.0L / 6, nextafter(edge, 0.0L), 1.0L / 6,
         nextafter(edge, 1.0L), 1, edge, 0];
     const double[8] expected = [25, 20, 20, 15, 30, 30, 25, 10];
-    assert(weightedQuantile!(A.averagedInverseCDF)(values, weights, levels) == expected[]);
-    assert(rcWeightedQuantile!(A.averagedInverseCDF)(values, weights, levels) == expected[]);
-    auto custom = makeWeightedQuantile!(A.averagedInverseCDF)(Mallocator.instance, values, weights, levels);
+    assert(weightedQuantile!(A.type2)(values, weights, levels) == expected[]);
+    assert(rcWeightedQuantile!(A.type2)(values, weights, levels) == expected[]);
+    auto custom = makeWeightedQuantile!(A.type2)(Mallocator.instance, values, weights, levels);
     scope(exit) Mallocator.instance.dispose(custom.field);
     assert(custom == expected[]);
 }
@@ -16353,7 +16343,7 @@ version(mir_stat_test)
 {
     import mir.ndslice.slice: sliced;
     alias Entry = WeightedQuantileEntry!(int, WeightInterpretation.relative,
-        WeightedQuantileAlgo.averagedInverseCDF);
+        QuantileAlgo.type2);
     Entry[4] rows = [Entry(30, 2), Entry(10, 1), Entry(20, 1), Entry(20, 2)];
     alias Request = WeightedBatchRequest!real;
     Request[2] requests = [Request(0.5L, 0), Request(4.0L / 6, 1)];
@@ -16370,9 +16360,9 @@ version(mir_stat_test)
 @safe pure unittest
 {
     import mir.ndslice.slice: sliced;
-    alias A = WeightedQuantileAlgo;
+    alias A = QuantileAlgo;
     alias Entry = WeightedQuantileEntry!(int, WeightInterpretation.relative,
-        A.averagedInverseCDF);
+        A.type2);
     const int[4] values = [30, 10, 20, 20];
     const int[4] weights = [2, 1, 1, 2];
     const real[4] levels = [1.0L / 6, 0, 1.0L / 12, 1.0L / 6];
@@ -16382,10 +16372,10 @@ version(mir_stat_test)
         row = Entry(values[i], weights[i]);
     WeightedBatchResult!double batch;
     // Require selection to finish, so sorted fallback cannot hide a lost bound.
-    assert(tryWeightedBatch!(WeightInterpretation.relative, A.averagedInverseCDF)(rows[].sliced, 2, levels[], batch));
+    assert(tryWeightedBatch!(WeightInterpretation.relative, A.type2)(rows[].sliced, 2, levels[], batch));
     assert(batch.values[0 .. levels.length] == expected[]);
-    assert(weightedQuantile!(A.averagedInverseCDF)(values, weights, levels) == expected[]);
-    assert(rcWeightedQuantile!(A.averagedInverseCDF)(values, weights, levels) == expected[]);
+    assert(weightedQuantile!(A.type2)(values, weights, levels) == expected[]);
+    assert(rcWeightedQuantile!(A.type2)(values, weights, levels) == expected[]);
 }
 
 version(mir_stat_test)
@@ -16397,7 +16387,7 @@ version(mir_stat_test)
     import mir.math.common: approxEqual;
 
     alias W = WeightInterpretation;
-    alias A = WeightedQuantileAlgo;
+    alias A = QuantileAlgo;
     // In expanded order each value 0..63 occurs twice. The extra row has
     // zero weight, and whole-valued floating-point counts are accepted.
     int[65] values;
@@ -16461,7 +16451,7 @@ version(mir_stat_test)
 {
     import std.math: nextafter;
     alias W = WeightInterpretation;
-    alias A = WeightedQuantileAlgo;
+    alias A = QuantileAlgo;
     enum total = weightedQuantileMaxFrequency;
     enum quarter = total / 4;
     enum long unit = 1L << 50;
@@ -16497,7 +16487,7 @@ version(mir_stat_test)
 @safe pure unittest
 {
     alias W = WeightInterpretation;
-    alias A = WeightedQuantileAlgo;
+    alias A = QuantileAlgo;
     int[65] values;
     int[65] counts;
     foreach (i; 0 .. values.length)
@@ -16527,7 +16517,7 @@ version(mir_stat_test)
 {
     import mir.ndslice.slice: sliced;
     alias W = WeightInterpretation;
-    alias A = WeightedQuantileAlgo;
+    alias A = QuantileAlgo;
     static foreach (T; AliasSeq!(float, double))
     static foreach (algorithm; [A.type7, A.type8])
     {{
@@ -16558,7 +16548,7 @@ version(mir_stat_test)
 {
     import mir.ndslice.slice: sliced;
     alias W = WeightInterpretation;
-    alias A = WeightedQuantileAlgo;
+    alias A = QuantileAlgo;
     enum count = 2048;
     int[count] values, counts;
     foreach (i; 0 .. count)
@@ -16594,7 +16584,7 @@ version(mir_stat_test)
     import std.math: nextafter;
 
     enum meaning = WeightInterpretation.relative;
-    enum algorithm = WeightedQuantileAlgo.averagedInverseCDF;
+    enum algorithm = QuantileAlgo.type2;
     alias Entry = WeightedQuantileEntry!(int, meaning, algorithm);
     Entry[16] rows;
     int[17] values, weights;
@@ -16611,7 +16601,7 @@ version(mir_stat_test)
     assert(tryWeightedBatch!(meaning, algorithm)(rows[].sliced, 1, medianLevel[], batch));
     assert(batch.values[0] == 7.5);
 
-    enum inverse = WeightedQuantileAlgo.inverseCDF;
+    enum inverse = QuantileAlgo.type1;
     WeightedBatchResult!int inverseBatch;
     foreach (p; [0.0, 1.0])
         assert(!tryWeightedBatch!(meaning, inverse)(rows[].sliced, 1, p, inverseBatch));
@@ -16637,7 +16627,7 @@ version(mir_stat_test)
             assert(batch.values[0] == expected);
             assert(rcWeightedQuantile!algorithm(values, weights, level) == expected);
             assert(rcWeightedQuantile!algorithm(values, weights, single)[0] == expected);
-            // At the boundary inverseCDF returns the lower observation.
+            // At the boundary type1 returns the lower observation.
             const selected = level <= p ? cast(int) upper - 1 : cast(int) upper;
             assert(tryWeightedBatch!(meaning, inverse)(rows[].sliced, 1, level, inverseBatch));
             assert(inverseBatch.values[0] == selected);
@@ -16678,7 +16668,7 @@ version(mir_stat_test)
     import mir.ndslice.slice: sliced;
     import mir.ndslice.topology: map;
 
-    alias algorithm = WeightedQuantileAlgo.averagedInverseCDF;
+    alias algorithm = QuantileAlgo.type2;
     int[16] values, weights;
     foreach (i; 0 .. values.length)
     {
@@ -16710,15 +16700,15 @@ version(mir_stat_test)
 {
     import mir.ndslice.slice: sliced;
     alias W = WeightInterpretation;
-    alias A = WeightedQuantileAlgo;
+    alias A = QuantileAlgo;
     int[64] values;
     int[64] weights = 1;
     foreach (i, ref value; values)
         value = cast(int)(17 * i % values.length);
     const double[1] levels = [0.5];
-    static foreach (algorithm; [A.inverseCDF, A.type7, A.type8])
+    static foreach (algorithm; [A.type1, A.type7, A.type8])
     {{
-        enum meaning = algorithm == A.inverseCDF ? W.relative : W.frequency;
+        enum meaning = algorithm == A.type1 ? W.relative : W.frequency;
         static if (meaning == WeightInterpretation.frequency)
         {
             alias queryRcWeightedQuantile = rcFrequencyQuantile;
@@ -16737,7 +16727,7 @@ version(mir_stat_test)
         assert(tryWeightedBatch!(meaning, algorithm)(rows[].sliced, 1, levels[], batch));
         // Unit counts give the ordered sample 0..63: inverse CDF selects 31,
         // while types 7 and 8 interpolate halfway between 31 and 32.
-        enum expected = algorithm == A.inverseCDF ? 31.0 : 31.5;
+        enum expected = algorithm == A.type1 ? 31.0 : 31.5;
         assert(queryWeightedQuantile!(double, algorithm)(values, weights, levels)[0] == expected);
         assert(queryRcWeightedQuantile!(double, algorithm)(values, weights, levels)[0] == expected);
     }}

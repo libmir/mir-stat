@@ -2911,10 +2911,10 @@ package void testQuantileAxes(alias create, alias copy, alias make, alias counts
     import mir.ndslice.topology: stride, as;
     import mir.stat.descriptive.histogram.axis: isQuantileAxis;
     import mir.stat.descriptive.histogram.traits: AdaptiveCounts, isAxis;
-    import mir.stat.descriptive.univariate: QuantileAlgo, WeightedQuantileAlgo;
+    import mir.stat.descriptive.univariate: QuantileAlgo;
     import std.math: nextUp;
     alias W = WeightInterpretation;
-    alias Q = WeightedQuantileAlgo;
+    alias Q = QuantileAlgo;
     static assert(__traits(isSame, weightedCreate!(W.frequency, Q.type7), weightedCreate!(Q.type7, W.frequency)));
     static assert(__traits(isSame, weightedCreate!(W.frequency), weightedCreate!(W.frequency, Q.type7)));
     static assert(__traits(isSame, weightedCreate!(Q.type8), weightedCreate!(W.relative, Q.type8)));
@@ -3009,12 +3009,12 @@ package void testQuantileAxes(alias create, alias copy, alias make, alias counts
     auto frequencyDefaults = weightedMake!(W.frequency)(values, weights, levels);
     auto frequencyExplicit = weightedMake!(Q.type7, W.frequency)(values, weights, levels);
     assert(frequencyDefaults.counts == frequencyExplicit.counts);
-    static assert(!__traits(compiles, weightedCreate!(W.frequency, Q.inverseCDF)(values, weights, levels)));
+    static assert(!__traits(compiles, weightedCreate!(W.frequency, Q.type1)(values, weights, levels)));
     static assert(!__traits(compiles, weightedMake!(W.frequency, Q.harrellDavis)(values, weights, levels)));
     static foreach (quantileOptions; [
-        tuple(WeightInterpretation.relative, WeightedQuantileAlgo.inverseCDF),
-        tuple(WeightInterpretation.relative, WeightedQuantileAlgo.type7),
-        tuple(WeightInterpretation.frequency, WeightedQuantileAlgo.type8)])
+        tuple(WeightInterpretation.relative, QuantileAlgo.type1),
+        tuple(WeightInterpretation.relative, QuantileAlgo.type7),
+        tuple(WeightInterpretation.frequency, QuantileAlgo.type8)])
     {{
         enum interpretation = quantileOptions[0];
         enum algo = quantileOptions[1];

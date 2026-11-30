@@ -27,7 +27,7 @@ private import mir.stat.descriptive.weighting: WeightInterpretation;
 // Automatic weighted-percentogram resolution policy.
 public import mir.stat.descriptive.histogram.api.factory: WeightedBinCountBasis;
 
-private import mir.stat.descriptive.univariate: WeightedQuantileAlgo, QuantileAlgo;
+private import mir.stat.descriptive.univariate: QuantileAlgo;
 private import mir.stat.descriptive.histogram.axis: isQuantileAxis;
 
 // Joint numeric batches preserve pairing, numeric types, and axis lifetimes.
@@ -2182,10 +2182,10 @@ is retained for disposal even when duplicate boundaries are compacted.
 Params:
     Counts = numeric counter type, double by default
     interpretation = relative weights (default) or occurrence counts
-    algorithm = inverseCDF for relative weights by default, type7 for frequency counts
+    algorithm = type1 for relative weights by default, type7 for frequency counts
 +/
 template makeWeightedPercentogram(Counts, WeightInterpretation interpretation,
-    WeightedQuantileAlgo algorithm)
+    QuantileAlgo algorithm)
 {
     /++
     Params:
@@ -2239,13 +2239,13 @@ template makeWeightedPercentogram(Counts, WeightInterpretation interpretation,
 template makeWeightedPercentogram(Counts = double, WeightInterpretation interpretation = WeightInterpretation.relative)
 {
     static if (interpretation == WeightInterpretation.frequency)
-        alias makeWeightedPercentogram = .makeWeightedPercentogram!(Counts, interpretation, WeightedQuantileAlgo.type7);
+        alias makeWeightedPercentogram = .makeWeightedPercentogram!(Counts, interpretation, QuantileAlgo.type7);
     else
-        alias makeWeightedPercentogram = .makeWeightedPercentogram!(Counts, interpretation, WeightedQuantileAlgo.inverseCDF);
+        alias makeWeightedPercentogram = .makeWeightedPercentogram!(Counts, interpretation, QuantileAlgo.type1);
 }
 
 /// ditto
-template makeWeightedPercentogram(Counts, WeightedQuantileAlgo algorithm,
+template makeWeightedPercentogram(Counts, QuantileAlgo algorithm,
     WeightInterpretation interpretation = WeightInterpretation.relative)
 {
     alias makeWeightedPercentogram = .makeWeightedPercentogram!(Counts, interpretation, algorithm);
@@ -2253,7 +2253,7 @@ template makeWeightedPercentogram(Counts, WeightedQuantileAlgo algorithm,
 
 /// ditto
 template makeWeightedPercentogram(WeightInterpretation interpretation,
-    WeightedQuantileAlgo algorithm)
+    QuantileAlgo algorithm)
 {
     alias makeWeightedPercentogram = .makeWeightedPercentogram!(double, interpretation, algorithm);
 }
@@ -2265,7 +2265,7 @@ template makeWeightedPercentogram(WeightInterpretation interpretation)
 }
 
 /// ditto
-template makeWeightedPercentogram(WeightedQuantileAlgo algorithm,
+template makeWeightedPercentogram(QuantileAlgo algorithm,
     WeightInterpretation interpretation = WeightInterpretation.relative)
 {
     alias makeWeightedPercentogram = .makeWeightedPercentogram!(double, interpretation, algorithm);
@@ -2339,7 +2339,7 @@ version(mir_stat_test)
 {
     import std.experimental.allocator.mallocator: Mallocator;
     alias W = WeightInterpretation;
-    alias Q = WeightedQuantileAlgo;
+    alias Q = QuantileAlgo;
     static assert(__traits(isSame, makeWeightedQuantileAxis!(W.frequency), makeWeightedQuantileAxis!(Q.type7, W.frequency)));
     static assert(__traits(isSame, makeWeightedQuantileAxis!(Q.type8), makeWeightedQuantileAxis!(W.relative, Q.type8)));
     static assert(__traits(isSame, makeWeightedPercentogram!(uint, W.frequency, Q.type7), makeWeightedPercentogram!(uint, Q.type7, W.frequency)));
@@ -2356,8 +2356,8 @@ version(mir_stat_test)
     auto automatic = makeWeightedPercentogram!(Q.type7, W.frequency)(Mallocator.instance, values, counts);
     scope(exit) automatic.dispose(Mallocator.instance);
     assert(automatic.histogram.total == 4);
-    static assert(!__traits(compiles, makeWeightedQuantileAxis!(W.frequency, Q.inverseCDF)(Mallocator.instance, values, counts, 2)));
-    static assert(!__traits(compiles, makeWeightedPercentogram!(W.frequency, Q.inverseCDF)(Mallocator.instance, values, counts, 2)));
+    static assert(!__traits(compiles, makeWeightedQuantileAxis!(W.frequency, Q.type1)(Mallocator.instance, values, counts, 2)));
+    static assert(!__traits(compiles, makeWeightedPercentogram!(W.frequency, Q.type1)(Mallocator.instance, values, counts, 2)));
 }
 
 // Custom allocator attributes propagate to weighted construction and disposal.
@@ -2367,7 +2367,7 @@ unittest
 {
     SafeAllocator allocator;
     const int[3] values = [0, 10, 20], weights = [1, 1, 1];
-    auto p = makeWeightedPercentogram!(double, WeightedQuantileAlgo.type7)(allocator, values, weights);
+    auto p = makeWeightedPercentogram!(double, QuantileAlgo.type7)(allocator, values, weights);
     assert(p.histogram.total == 3);
     p.dispose(allocator);
     assert(allocator.allocations == allocator.releases);
@@ -2544,9 +2544,9 @@ auto makePercentogram(Counts = size_t, Allocator, Data, Axis)(
 
 /++
 Choose fixed quantile boundaries from a weighted reference sample. Observations
-come before weights. Algorithm semantics are those of WeightedQuantileAlgo;
-relative weights default to inverseCDF and frequency counts to type7.
-WeightInterpretation and WeightedQuantileAlgo may be supplied in either order.
+come before weights. Algorithm semantics are those of QuantileAlgo;
+relative weights default to type1 and frequency counts to type7.
+WeightInterpretation and QuantileAlgo may be supplied in either order.
 Supply probability levels or a positive bin count.
 Zero-weight observations are ignored. Inputs are unchanged.
 The axis can subsequently count a different sample with different weights.
@@ -2554,7 +2554,7 @@ The result exposes axis and requires dispose with the same allocator after
 all borrowed axes, histograms, and views are finished.
 +/
 template makeWeightedQuantileAxis(WeightInterpretation interpretation,
-    WeightedQuantileAlgo algorithm)
+    QuantileAlgo algorithm)
 {
     /// ditto
     auto makeWeightedQuantileAxis(Allocator, Data, Weights, P)(ref Allocator allocator, scope auto ref Data data, scope auto ref Weights weights, scope auto ref P probabilities)
@@ -2571,13 +2571,13 @@ template makeWeightedQuantileAxis(WeightInterpretation interpretation,
 template makeWeightedQuantileAxis(WeightInterpretation interpretation = WeightInterpretation.relative)
 {
     static if (interpretation == WeightInterpretation.frequency)
-        alias makeWeightedQuantileAxis = .makeWeightedQuantileAxis!(interpretation, WeightedQuantileAlgo.type7);
+        alias makeWeightedQuantileAxis = .makeWeightedQuantileAxis!(interpretation, QuantileAlgo.type7);
     else
-        alias makeWeightedQuantileAxis = .makeWeightedQuantileAxis!(interpretation, WeightedQuantileAlgo.inverseCDF);
+        alias makeWeightedQuantileAxis = .makeWeightedQuantileAxis!(interpretation, QuantileAlgo.type1);
 }
 
 /// ditto
-template makeWeightedQuantileAxis(WeightedQuantileAlgo algorithm,
+template makeWeightedQuantileAxis(QuantileAlgo algorithm,
     WeightInterpretation interpretation = WeightInterpretation.relative)
 {
     alias makeWeightedQuantileAxis = .makeWeightedQuantileAxis!(interpretation, algorithm);
@@ -2601,7 +2601,7 @@ unittest
     assert(p.relativeFrequency(0) == 0.75);
 }
 
-private template computeWeightedAxisQuantiles(WeightInterpretation interpretation, WeightedQuantileAlgo algorithm)
+private template computeWeightedAxisQuantiles(WeightInterpretation interpretation, QuantileAlgo algorithm)
 {
     auto computeWeightedAxisQuantiles(Allocator, Weights, Data, P)(
         ref Allocator allocator, scope auto ref Weights weights,

@@ -23,7 +23,7 @@ private import mir.stat.descriptive.weighting: WeightInterpretation;
 // Automatic weighted-percentogram resolution policy.
 public import mir.stat.descriptive.histogram.api.factory: WeightedBinCountBasis;
 
-private import mir.stat.descriptive.univariate: WeightedQuantileAlgo, QuantileAlgo;
+private import mir.stat.descriptive.univariate: QuantileAlgo;
 private import mir.stat.descriptive.histogram.axis: isQuantileAxis;
 
 // Joint numeric batches preserve pairing, numeric types, and axis lifetimes.
@@ -1046,9 +1046,9 @@ For example, reweight simulated outcomes to represent a different scenario:
 the weights move the quantile boundaries as well as changing the bar areas.
 Returns a relative-frequency accumulator with GC-owned boundaries and counts.
 
-The default relative interpretation with inverseCDF selects observed quantiles.
+The default relative interpretation with type1 selects observed quantiles.
 Choose WeightInterpretation.frequency with type7 (its default) or type8 for
-occurrence counts. WeightInterpretation and WeightedQuantileAlgo may appear in
+occurrence counts. WeightInterpretation and QuantileAlgo may appear in
 either order after the optional Counts type; either option may be supplied alone.
 Algorithm-only calls use relative weights. The same convention applies to the RC
 and custom-allocator variants and their weighted quantile-axis factories.
@@ -1100,10 +1100,10 @@ Later putWeighted calls update bin weights and the total without moving edges.
 Params:
     Counts = numeric counter type, double by default
     interpretation = relative weights (default) or occurrence counts
-    algorithm = inverseCDF for relative weights by default, type7 for frequency counts
+    algorithm = type1 for relative weights by default, type7 for frequency counts
 +/
 template weightedPercentogram(Counts, WeightInterpretation interpretation,
-    WeightedQuantileAlgo algorithm)
+    QuantileAlgo algorithm)
 {
     /++
     Params:
@@ -1138,13 +1138,13 @@ template weightedPercentogram(Counts, WeightInterpretation interpretation,
 template weightedPercentogram(Counts = double, WeightInterpretation interpretation = WeightInterpretation.relative)
 {
     static if (interpretation == WeightInterpretation.frequency)
-        alias weightedPercentogram = .weightedPercentogram!(Counts, interpretation, WeightedQuantileAlgo.type7);
+        alias weightedPercentogram = .weightedPercentogram!(Counts, interpretation, QuantileAlgo.type7);
     else
-        alias weightedPercentogram = .weightedPercentogram!(Counts, interpretation, WeightedQuantileAlgo.inverseCDF);
+        alias weightedPercentogram = .weightedPercentogram!(Counts, interpretation, QuantileAlgo.type1);
 }
 
 /// ditto
-template weightedPercentogram(Counts, WeightedQuantileAlgo algorithm,
+template weightedPercentogram(Counts, QuantileAlgo algorithm,
     WeightInterpretation interpretation = WeightInterpretation.relative)
 {
     alias weightedPercentogram = .weightedPercentogram!(Counts, interpretation, algorithm);
@@ -1152,7 +1152,7 @@ template weightedPercentogram(Counts, WeightedQuantileAlgo algorithm,
 
 /// ditto
 template weightedPercentogram(WeightInterpretation interpretation,
-    WeightedQuantileAlgo algorithm)
+    QuantileAlgo algorithm)
 {
     alias weightedPercentogram = .weightedPercentogram!(double, interpretation, algorithm);
 }
@@ -1164,7 +1164,7 @@ template weightedPercentogram(WeightInterpretation interpretation)
 }
 
 /// ditto
-template weightedPercentogram(WeightedQuantileAlgo algorithm,
+template weightedPercentogram(QuantileAlgo algorithm,
     WeightInterpretation interpretation = WeightInterpretation.relative)
 {
     alias weightedPercentogram = .weightedPercentogram!(double, interpretation, algorithm);
@@ -1300,15 +1300,15 @@ auto percentogram(Counts = size_t, Data, Axis)(
 
 /++
 Choose fixed quantile boundaries from a weighted reference sample. Observations
-come before weights. Algorithm semantics are those of WeightedQuantileAlgo;
-relative weights default to inverseCDF and frequency counts to type7.
-WeightInterpretation and WeightedQuantileAlgo may be supplied in either order.
+come before weights. Algorithm semantics are those of QuantileAlgo;
+relative weights default to type1 and frequency counts to type7.
+WeightInterpretation and QuantileAlgo may be supplied in either order.
 Supply probability levels or a positive bin count.
 Zero-weight observations are ignored. Inputs are unchanged.
 The axis can subsequently count a different sample with different weights.
 +/
 template weightedQuantileAxis(WeightInterpretation interpretation,
-    WeightedQuantileAlgo algorithm)
+    QuantileAlgo algorithm)
 {
     /// ditto
     auto weightedQuantileAxis(Data, Weights, P)(scope auto ref Data data, scope auto ref Weights weights, scope auto ref P probabilities)
@@ -1326,13 +1326,13 @@ template weightedQuantileAxis(WeightInterpretation interpretation,
 template weightedQuantileAxis(WeightInterpretation interpretation = WeightInterpretation.relative)
 {
     static if (interpretation == WeightInterpretation.frequency)
-        alias weightedQuantileAxis = .weightedQuantileAxis!(interpretation, WeightedQuantileAlgo.type7);
+        alias weightedQuantileAxis = .weightedQuantileAxis!(interpretation, QuantileAlgo.type7);
     else
-        alias weightedQuantileAxis = .weightedQuantileAxis!(interpretation, WeightedQuantileAlgo.inverseCDF);
+        alias weightedQuantileAxis = .weightedQuantileAxis!(interpretation, QuantileAlgo.type1);
 }
 
 /// ditto
-template weightedQuantileAxis(WeightedQuantileAlgo algorithm,
+template weightedQuantileAxis(QuantileAlgo algorithm,
     WeightInterpretation interpretation = WeightInterpretation.relative)
 {
     alias weightedQuantileAxis = .weightedQuantileAxis!(interpretation, algorithm);
@@ -1352,7 +1352,7 @@ unittest
     assert(p.relativeFrequency(0) == 0.75);
 }
 
-private template computeWeightedAxisQuantiles(WeightInterpretation interpretation, WeightedQuantileAlgo algorithm)
+private template computeWeightedAxisQuantiles(WeightInterpretation interpretation, QuantileAlgo algorithm)
 {
     auto computeWeightedAxisQuantiles(Weights, Data, P)(
         ref NoAllocationContext context, scope auto ref Weights weights,

@@ -2,6 +2,8 @@
 
 This document describes how ordinary, frequency-count, and relative-weight quantiles prepare storage, schedule queries, and select ranks or cumulative masses. Thresholds describe the implementation. The API documentation defines the statistical and ownership contracts.
 
+All three families take `QuantileAlgo`. Ordinary quantiles support types 1 through 9. Frequency quantiles support types 7 and 8. Relative quantiles support types 1, 2, 7, 8, Harrell–Davis, and trimmed Harrell–Davis. The ordinary and frequency defaults are type 7, and the relative default is type 1. Prepared tables have narrower support as described below.
+
 ## Entry points and shared implementation
 
 Both partition selection and sort-first evaluation copy flattened observations into scratch using whole-slice assignment. The selection path that also needs extrema collects them during its existing copy pass. Each caller owns its scratch through evaluation.
@@ -256,18 +258,18 @@ uses constant extra storage and takes at most linear time.
 
 ### Small relative inverse-CDF batches
 
-For `inverseCDF` and `averagedInverseCDF` batches of 2 through 8 directly stored
+For `type1` and `type2` batches of 2 through 8 directly stored
 probabilities, integer-typed relative weights can make selection cheaper than sorting. The GC, RC, and custom
 allocator calls share this decision in `prepareWeightedQuantileWorkspace`.
 Ascending and descending inputs take their existing paths first. Reusable
 weighted tables use the ordinary preparation.
 
-A single `inverseCDF` or `averagedInverseCDF` request can also use selection for
+A single `type1` or `type2` request can also use selection for
 integer-typed relative weights when its probability is strictly between 0 and 1.
 There is no minimum row count. For example, with values `[30, 10, 20]` and
 weights `[1, 1, 2]`, the lowest value, 10, holds exactly 25% of the weight.
 For a scalar `0.25` or a directly stored one-element batch `[0.25]`,
-`inverseCDF` selects 10 and `averagedInverseCDF` averages 10 and 20 to give 15.
+`type1` selects 10 and `type2` averages 10 and 20 to give 15.
 The same rule for choosing selection covers
 `weightedMedian` and its RC and custom-allocator variants at 0.5.
 The scalar form reads the probability after copying the observations, so a lazy
@@ -290,14 +292,14 @@ positions. If partitioning would visit more than eight times the original row
 count, preparation sorts the partially partitioned workspace and evaluates the
 entire batch from its cumulative weights.
 
-With `averagedInverseCDF`, a query exactly at the end of a group of equal
+With `type2`, a query exactly at the end of a group of equal
 values averages that value with the next distinct value. For example, with
 values `[10, 20, 20, 30]` and equal weights, probabilities 0.5 and 0.75
 return 20 and 25 respectively. At a boundary, selection scans the upper
 partition for its minimum, charging the scan to the same work budget. When
 the upper partition is empty, the nearest higher ancestor pivot supplies the
 successor. Repeated requests at that boundary share the midpoint. Plain
-`inverseCDF` omits this logic at compile time.
+`type1` omits this logic at compile time.
 
 ### Small frequency-weighted batches
 

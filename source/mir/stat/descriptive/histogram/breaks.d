@@ -648,6 +648,7 @@ version(mir_stat_test)
     import mir.ndslice.slice: sliced;
     import mir.math.common: pow;
     import mir.stat.descriptive.univariate: rcInterquartileRange;
+    import mir.stat.descriptive.univariate.quantiles: isHyndmanFanQuantile;
     long[2048] values, workspace;
     foreach (n; [1023, 1024, 2048])
     foreach (tailDivisor; [8, 64, 256, 512])
@@ -659,6 +660,7 @@ version(mir_stat_test)
             values[n - 1 - i] = long.max;
         }
         static foreach (member; __traits(allMembers, QuantileAlgo))
+        static if (isHyndmanFanQuantile!(__traits(getMember, QuantileAlgo, member)))
         {{
             enum algorithm = __traits(getMember, QuantileAlgo, member);
             double spread = 0, q;

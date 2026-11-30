@@ -78,13 +78,13 @@ interpretation, all six algorithms are unchanged by scaling all weights.
 For values [0, 10] with weights [2, 2], the first quartile is 0 under
 frequency type7 and 2.5 under relative-mass type7.))
 $(TR $(TD Weighted interquartile range) $(TD Subtract the weighted 25th percentile
-from the 75th percentile using WeightedQuantileAlgo. For values [0, 10] and
-weights [1, 3], inverseCDF gives 10; frequency type7 gives 2.5, matching the
+from the 75th percentile using QuantileAlgo. For values [0, 10] and
+weights [1, 3], type1 gives 10; frequency type7 gives 2.5, matching the
 expanded sample [0, 10, 10, 10]. No variance normalization option is needed.))
-$(TR $(TD Weighted median absolute deviation) $(TD Use the same WeightedQuantileAlgo
+$(TR $(TD Weighted median absolute deviation) $(TD Use the same QuantileAlgo
 for the center and the absolute deviations, keeping each observation's weight.
-The relative-weight default averagedInverseCDF matches weightedMedian. For [0, 10] with
-counts [1, 1], it gives 5; inverseCDF gives 0 and frequency type7 gives 5.
+The relative-weight default type2 matches weightedMedian. For [0, 10] with
+counts [1, 1], it gives 5; type1 gives 0 and frequency type7 gives 5.
 The result is raw MAD, without a normal-distribution scaling factor.))
 $(TR $(TD Weighted histograms) $(TD Bin totals add weights, so scaling all
 weights scales the totals. Relative frequencies divide by the total and stay
@@ -104,7 +104,7 @@ These choices do not make every kind of weight interchangeable. In particular,
 Relative sample correction is not a survey-design correction or the uncertainty of a mean
 formed using inverse-variance weights. See
 $(REF WeightInterpretation, mir, stat, descriptive, weighting)
-and $(REF WeightedQuantileAlgo, mir, stat, descriptive, univariate, quantiles)
+and $(REF QuantileAlgo, mir, stat, descriptive, univariate, quantiles)
 for each estimator's assumptions.
 
 Weight validity also depends on the function. Weighted means and sums allow
