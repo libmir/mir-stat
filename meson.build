@@ -104,6 +104,7 @@ sources_list = [
     'mir/stat/internal/shape_transform',
     'mir/stat/internal/bivariate_normal_rectangle',
     'mir/stat/internal/normal_rectangle_order',
+    'mir/stat/internal/normal_finite_box',
     'mir/stat/internal/normal_rectangle_integral',
     'mir/stat/internal/standardize',
     'mir/stat/internal/summation',
