@@ -25,7 +25,7 @@ module mir.stat.distribution.bernoulli;
 
 import mir.internal.utility: isFloatingPoint;
 import mir.bignum.fp: Fp;
-import mir.stat.internal.fp_probability: fpProbabilityValid, fpProbabilityComplement, fpProbabilityLess;
+import mir.stat.distribution.internal.fp_probability: fpProbabilityValid, fpProbabilityComplement, fpProbabilityLess;
 
 /++
 Computes the bernoulli probability mass function (PMF).
@@ -351,7 +351,7 @@ T bernoulliLPMF(T)(const bool x, const T p)
 {
     if (!p.coefficient) return T(x ? -double.infinity : 0);
     if (!fpProbabilityLess(p,T(1))) return T(x ? 0 : -double.infinity);
-    import mir.stat.internal.fp_probability_log: ProbabilityLog;
+    import mir.stat.distribution.internal.fp_probability_log: ProbabilityLog;
     enum bits = typeof(T.init.coefficient).sizeof * 8;
     alias L = ProbabilityLog!bits;
     auto result = (x ? L.probability(p) : L.complement(p)).finish!bits;

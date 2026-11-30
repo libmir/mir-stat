@@ -32,7 +32,7 @@ Copyright: 2022-3 Mir Stat Authors.
 module mir.stat.distribution.cornish_fisher;
 
 import mir.bignum.fp: Fp;
-import mir.stat.internal.fp_probability: fpProbabilityLess, fpProbabilityValid;
+import mir.stat.distribution.internal.fp_probability: fpProbabilityLess, fpProbabilityValid;
 import mir.internal.utility: isFloatingPoint;
 
 /++
@@ -390,9 +390,9 @@ Fp!bits correctedQuantile(uint bits)(Fp!bits p, Fp!bits mu, Fp!bits std,
     Fp!bits skewness, Fp!bits excessKurtosis)
 {
     import mir.stat.distribution.normal: normalInvCDF;
-    import mir.stat.internal.fp_location_scale: addOffset, half, position;
-    import mir.stat.internal.fp_normal: standardNormalQuantileMagnitude;
-    import mir.stat.internal.fp_shape_transform: ShapeTransform;
+    import mir.stat.distribution.internal.fp_location_scale: addOffset, half, position;
+    import mir.stat.distribution.internal.fp_normal: standardNormalQuantileMagnitude;
+    import mir.stat.distribution.internal.fp_shape_transform: ShapeTransform;
     alias T = Fp!bits;
     alias B = ShapeTransform!bits;
     alias Term = B.Term;

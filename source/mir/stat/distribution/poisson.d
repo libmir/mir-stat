@@ -35,7 +35,7 @@ module mir.stat.distribution.poisson;
 
 import mir.bignum.fp: Fp;
 import mir.internal.utility: isFloatingPoint;
-import mir.stat.internal.fp_probability: fpProbabilityValid;
+import mir.stat.distribution.internal.fp_probability: fpProbabilityValid;
 
 /++
 Algorithms used to calculate poisson distribution.
@@ -418,7 +418,7 @@ T fp_poissonPMF(T)(const size_t k, const T lambda)
     if (is(T == Fp!size, size_t size))
     in (!lambda.sign && (lambda.exponent == long.max ? !lambda.coefficient : !!lambda.coefficient), "lambda must be positive and not NaN")
 {
-    import mir.stat.internal.fp_poisson: fpPoisson;
+    import mir.stat.distribution.internal.fp_poisson: fpPoisson;
     return fpPoisson(k, lambda);
 }
 
@@ -719,7 +719,7 @@ PoissonTailResult!T poissonTailsChecked(T)(size_t k, const T lambda, size_t maxT
     in (!lambda.sign && (lambda.exponent == long.max ? !lambda.coefficient : !!lambda.coefficient),
         "lambda must be positive and not NaN")
 {
-    import mir.stat.internal.fp_poisson_tails: boundedPoissonTails;
+    import mir.stat.distribution.internal.fp_poisson_tails: boundedPoissonTails;
     return boundedPoissonTails(k, lambda, maxTerms);
 }
 
@@ -1335,7 +1335,7 @@ PoissonInverseResult poissonInvCDFChecked(uint bits)(Fp!bits q, Fp!bits lambda,
     in (!lambda.sign && (lambda.exponent == long.max ? !lambda.coefficient : !!lambda.coefficient),
         "lambda must be positive and not NaN")
 {
-    import mir.stat.internal.fp_poisson_tails: boundedPoissonInverse;
+    import mir.stat.distribution.internal.fp_poisson_tails: boundedPoissonInverse;
     return boundedPoissonInverse(q, lambda, maxTerms);
 }
 
@@ -1854,7 +1854,7 @@ T poissonLPMF(T)(const size_t k, const T lambda)
         result.sign = true;
         return result;
     }
-    import mir.stat.internal.fp_poisson_log: PoissonLog;
+    import mir.stat.distribution.internal.fp_poisson_log: PoissonLog;
     enum bits = typeof(T.init.coefficient).sizeof * 8;
     return PoissonLog!bits.mass(k,lambda);
 }

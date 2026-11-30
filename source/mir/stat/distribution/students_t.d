@@ -39,8 +39,8 @@ import mir.stat.internal.standardize: standardize, logDistance;
 
 import mir.internal.utility: isFloatingPoint;
 import mir.bignum.fp: Fp;
-import mir.stat.internal.fp_location_scale: position;
-import mir.stat.internal.fp_probability: fpProbabilityValid;
+import mir.stat.distribution.internal.fp_location_scale: position;
+import mir.stat.distribution.internal.fp_probability: fpProbabilityValid;
 
 /++
 Computes the Student's t probability density function (PDF).
@@ -234,7 +234,7 @@ T studentsTPDF(T)(const T x, const T nu, const T mean, const T stdDev)
 {
     import mir.stat.distribution.normal: normalPDF;
     import mir.stat.distribution.cauchy: cauchyPDF;
-    import mir.stat.internal.fp_students_t: studentDensity;
+    import mir.stat.distribution.internal.fp_students_t: studentDensity;
     if (nu.isInfinity) return normalPDF(x, mean, stdDev);
     if (!position(nu, T(1))) return cauchyPDF(x, mean, stdDev);
     return studentDensity!false(x, nu, mean, stdDev);
@@ -456,7 +456,7 @@ T studentsTCDF(T)(const T x, const T nu, const T mean, const T stdDev)
 {
     import mir.stat.distribution.normal: normalCDF;
     import mir.stat.distribution.cauchy: cauchyCDF;
-    import mir.stat.internal.fp_students_t: studentTail;
+    import mir.stat.distribution.internal.fp_students_t: studentTail;
     if (nu.isInfinity) return normalCDF(x, mean, stdDev);
     if (!position(nu, T(1))) return cauchyCDF(x, mean, stdDev);
     return studentTail!false(x, nu, mean, stdDev);
@@ -643,7 +643,7 @@ T studentsTCCDF(T)(const T x, const T nu, const T mean, const T stdDev)
 {
     import mir.stat.distribution.normal: normalCCDF;
     import mir.stat.distribution.cauchy: cauchyCCDF;
-    import mir.stat.internal.fp_students_t: studentTail;
+    import mir.stat.distribution.internal.fp_students_t: studentTail;
     if (nu.isInfinity) return normalCCDF(x, mean, stdDev);
     if (!position(nu, T(1))) return cauchyCCDF(x, mean, stdDev);
     return studentTail!true(x, nu, mean, stdDev);
@@ -909,7 +909,7 @@ T studentsTInvCDF(T)(const T p, const T nu, const T mean, const T stdDev)
 {
     import mir.stat.distribution.normal: normalInvCDF;
     import mir.stat.distribution.cauchy: cauchyInvCDF;
-    import mir.stat.internal.fp_students_t: studentQuantile;
+    import mir.stat.distribution.internal.fp_students_t: studentQuantile;
     if (nu.isInfinity) return normalInvCDF(p, mean, stdDev);
     if (!position(nu, T(1))) return cauchyInvCDF(p, mean, stdDev);
     return studentQuantile(p, nu, mean, stdDev);
@@ -1154,7 +1154,7 @@ T studentsTLPDF(T)(const T x, const T nu, const T mean, const T stdDev)
 {
     import mir.stat.distribution.normal: normalLPDF;
     import mir.stat.distribution.cauchy: cauchyLPDF;
-    import mir.stat.internal.fp_students_t: studentDensity;
+    import mir.stat.distribution.internal.fp_students_t: studentDensity;
     if (nu.isInfinity) return normalLPDF(x, mean, stdDev);
     if (!position(nu, T(1))) return cauchyLPDF(x, mean, stdDev);
     return studentDensity!true(x, nu, mean, stdDev);

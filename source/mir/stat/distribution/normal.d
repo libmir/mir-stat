@@ -34,7 +34,7 @@ Copyright: 2022-2026 Mir Stat Authors.
 module mir.stat.distribution.normal;
 
 import mir.bignum.fp: Fp;
-import mir.stat.internal.fp_probability: fpProbabilityValid;
+import mir.stat.distribution.internal.fp_probability: fpProbabilityValid;
 import mir.stat.internal.standardize: standardize;
 
 import mir.internal.utility: isFloatingPoint;
@@ -166,7 +166,7 @@ T normalPDF(T)(const T x, const T mean, const T stdDev)
     if (is(T == Fp!size, size_t size))
     in (!mean.isSpecial && !stdDev.isSpecial && !stdDev.sign && !!stdDev.coefficient)
 {
-    import mir.stat.internal.fp_normal: normalDensity;
+    import mir.stat.distribution.internal.fp_normal: normalDensity;
     return normalDensity!false(x, mean, stdDev);
 }
 
@@ -356,7 +356,7 @@ T normalCDF(T)(const T x, const T mean, const T stdDev)
     if (is(T == Fp!size, size_t size))
     in (!mean.isSpecial && !stdDev.isSpecial && !stdDev.sign && !!stdDev.coefficient)
 {
-    import mir.stat.internal.fp_normal: normalTail;
+    import mir.stat.distribution.internal.fp_normal: normalTail;
     return normalTail!false(x, mean, stdDev);
 }
 
@@ -543,7 +543,7 @@ T normalInvCDF(T)(const T p, const T mean, const T stdDev)
     in (fpProbabilityValid(p))
     in (!mean.isSpecial && !stdDev.isSpecial && !stdDev.sign && !!stdDev.coefficient)
 {
-    import mir.stat.internal.fp_normal: normalQuantile;
+    import mir.stat.distribution.internal.fp_normal: normalQuantile;
     return normalQuantile(p, mean, stdDev);
 }
 
@@ -636,7 +636,7 @@ T normalCCDF(T)(const T x, const T mean, const T stdDev)
     if (is(T == Fp!size, size_t size))
     in (!mean.isSpecial && !stdDev.isSpecial && !stdDev.sign && !!stdDev.coefficient)
 {
-    import mir.stat.internal.fp_normal: normalTail;
+    import mir.stat.distribution.internal.fp_normal: normalTail;
     return normalTail!true(x, mean, stdDev);
 }
 
@@ -815,7 +815,7 @@ T normalLPDF(T)(const T x, const T mean, const T stdDev)
     if (is(T == Fp!size, size_t size))
     in (!mean.isSpecial && !stdDev.isSpecial && !stdDev.sign && !!stdDev.coefficient)
 {
-    import mir.stat.internal.fp_normal: normalDensity;
+    import mir.stat.distribution.internal.fp_normal: normalDensity;
     return normalDensity!true(x, mean, stdDev);
 }
 

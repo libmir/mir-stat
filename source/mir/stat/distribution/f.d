@@ -30,7 +30,7 @@ Copyright: 2022-3 Mir Stat Authors.
 module mir.stat.distribution.f;
 
 import mir.bignum.fp: Fp;
-import mir.stat.internal.fp_location_scale: position;
+import mir.stat.distribution.internal.fp_location_scale: position;
 import mir.internal.utility: isFloatingPoint;
 
 /++
@@ -132,7 +132,7 @@ T fPDF(T)(const T x, const T df1, const T df2)
     in (df1.exponent != long.max && !df1.sign && !!df1.coefficient)
     in (df2.exponent != long.max && !df2.sign && !!df2.coefficient)
 {
-    import mir.stat.internal.fp_f: fDensity;
+    import mir.stat.distribution.internal.fp_f: fDensity;
     return fDensity!false(x, df1, df2);
 }
 
@@ -209,7 +209,7 @@ T fCDF(T)(const T x, const T df1, const T df2)
     in (df1.exponent != long.max && !df1.sign && !!df1.coefficient)
     in (df2.exponent != long.max && !df2.sign && !!df2.coefficient)
 {
-    import mir.stat.internal.fp_f: fTail;
+    import mir.stat.distribution.internal.fp_f: fTail;
     return fTail!false(x, df1, df2);
 }
 
@@ -287,7 +287,7 @@ T fCCDF(T)(const T x, const T df1, const T df2)
     in (df1.exponent != long.max && !df1.sign && !!df1.coefficient)
     in (df2.exponent != long.max && !df2.sign && !!df2.coefficient)
 {
-    import mir.stat.internal.fp_f: fTail;
+    import mir.stat.distribution.internal.fp_f: fTail;
     return fTail!true(x, df1, df2);
 }
 
@@ -431,7 +431,7 @@ T fInvCDF(T)(const T p, const T df1, const T df2)
     in (df1.exponent != long.max && !df1.sign && !!df1.coefficient)
     in (df2.exponent != long.max && !df2.sign && !!df2.coefficient)
 {
-    import mir.stat.internal.fp_f: fQuantile;
+    import mir.stat.distribution.internal.fp_f: fQuantile;
     return fQuantile(p, df1, df2);
 }
 
@@ -588,7 +588,7 @@ T fLPDF(T)(const T x, const T df1, const T df2)
     in (df1.exponent != long.max && !df1.sign && !!df1.coefficient)
     in (df2.exponent != long.max && !df2.sign && !!df2.coefficient)
 {
-    import mir.stat.internal.fp_f: fDensity;
+    import mir.stat.distribution.internal.fp_f: fDensity;
     return fDensity!true(x, df1, df2);
 }
 

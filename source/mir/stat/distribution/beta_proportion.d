@@ -47,7 +47,7 @@ DISTREF = $(REF_ALTTEXT $(TT $2), $2, mir, stat, distribution, $1)$(NBSP)
 module mir.stat.distribution.beta_proportion;
 
 import mir.bignum.fp: Fp;
-import mir.stat.internal.fp_location_scale: position;
+import mir.stat.distribution.internal.fp_location_scale: position;
 import mir.internal.utility: isFloatingPoint;
 
 /++
@@ -136,7 +136,7 @@ T betaProportionPDF(T)(const T x, const T mu, const T kappa)
     in (mu.exponent != long.max && !mu.sign && !!mu.coefficient && position(mu, T(1)) < 0)
     in (kappa.exponent != long.max && !kappa.sign && !!kappa.coefficient)
 {
-    import mir.stat.internal.fp_beta_proportion: betaProportion, BetaOperation;
+    import mir.stat.distribution.internal.fp_beta_proportion: betaProportion, BetaOperation;
     return betaProportion!(BetaOperation.pdf)(x, mu, kappa);
 }
 
@@ -230,7 +230,7 @@ T betaProportionCDF(T)(const T x, const T mu, const T kappa)
     in (mu.exponent != long.max && !mu.sign && !!mu.coefficient && position(mu, T(1)) < 0)
     in (kappa.exponent != long.max && !kappa.sign && !!kappa.coefficient)
 {
-    import mir.stat.internal.fp_beta_proportion: betaProportion, BetaOperation;
+    import mir.stat.distribution.internal.fp_beta_proportion: betaProportion, BetaOperation;
     return betaProportion!(BetaOperation.cdf)(x, mu, kappa);
 }
 
@@ -315,7 +315,7 @@ T betaProportionCCDF(T)(const T x, const T mu, const T kappa)
     in (mu.exponent != long.max && !mu.sign && !!mu.coefficient && position(mu, T(1)) < 0)
     in (kappa.exponent != long.max && !kappa.sign && !!kappa.coefficient)
 {
-    import mir.stat.internal.fp_beta_proportion: betaProportion, BetaOperation;
+    import mir.stat.distribution.internal.fp_beta_proportion: betaProportion, BetaOperation;
     return betaProportion!(BetaOperation.ccdf)(x, mu, kappa);
 }
 
@@ -399,7 +399,7 @@ T betaProportionInvCDF(T)(const T p, const T mu, const T kappa)
     in (mu.exponent != long.max && !mu.sign && !!mu.coefficient && position(mu, T(1)) < 0)
     in (kappa.exponent != long.max && !kappa.sign && !!kappa.coefficient)
 {
-    import mir.stat.internal.fp_beta_proportion: betaProportion, BetaOperation;
+    import mir.stat.distribution.internal.fp_beta_proportion: betaProportion, BetaOperation;
     return betaProportion!(BetaOperation.quantile)(p, mu, kappa);
 }
 
@@ -487,7 +487,7 @@ T betaProportionLPDF(T)(const T x, const T mu, const T kappa)
     in (mu.exponent != long.max && !mu.sign && !!mu.coefficient && position(mu, T(1)) < 0)
     in (kappa.exponent != long.max && !kappa.sign && !!kappa.coefficient)
 {
-    import mir.stat.internal.fp_beta_proportion: betaProportion, BetaOperation;
+    import mir.stat.distribution.internal.fp_beta_proportion: betaProportion, BetaOperation;
     return betaProportion!(BetaOperation.lpdf)(x, mu, kappa);
 }
 

@@ -33,7 +33,7 @@ module mir.stat.distribution.noncentral_chi2;
 import mir.internal.utility: isFloatingPoint;
 private import mir.stat.distribution.chi2;
 private import mir.bignum.fp: Fp;
-private import mir.stat.internal.fp_probability: fpProbabilityValid;
+private import mir.stat.distribution.internal.fp_probability: fpProbabilityValid;
 
 version(mir_stat_test) version = mir_stat_test_noncentral_chi2;
 
@@ -95,7 +95,7 @@ T noncentralChi2LPDF(T, I)(const T x, const I k, const T lambda)
     in (lambda.exponent != long.max && (!lambda.sign || !lambda.coefficient),
         "noncentrality must be finite and nonnegative")
 {
-    import mir.stat.internal.fp_noncentral_chi2: NoncentralChi2;
+    import mir.stat.distribution.internal.fp_noncentral_chi2: NoncentralChi2;
     if (!lambda.coefficient) return chi2LPDF(x, k);
     return NoncentralChi2!T.density!true(x, cast(uint)k, lambda);
 }
@@ -178,7 +178,7 @@ T noncentralChi2PDF(T, I)(const T x, const I k, const T lambda)
     in (lambda.exponent != long.max && (!lambda.sign || !lambda.coefficient),
         "noncentrality must be finite and nonnegative")
 {
-    import mir.stat.internal.fp_noncentral_chi2: NoncentralChi2;
+    import mir.stat.distribution.internal.fp_noncentral_chi2: NoncentralChi2;
     if (!lambda.coefficient) return chi2PDF(x, k);
     return NoncentralChi2!T.density!false(x, cast(uint)k, lambda);
 }
@@ -354,7 +354,7 @@ T noncentralChi2CDF(T, I)(const T x, const I k, const T lambda)
     in (lambda.exponent != long.max && (!lambda.sign || !lambda.coefficient),
         "noncentrality must be finite and nonnegative")
 {
-    import mir.stat.internal.fp_noncentral_chi2: NoncentralChi2;
+    import mir.stat.distribution.internal.fp_noncentral_chi2: NoncentralChi2;
     if (!lambda.coefficient) return chi2CDF(x, k);
     return NoncentralChi2!T.tail!false(x, cast(uint)k, lambda);
 }
@@ -449,7 +449,7 @@ T noncentralChi2CCDF(T, I)(const T x, const I k, const T lambda)
     in (lambda.exponent != long.max && (!lambda.sign || !lambda.coefficient),
         "noncentrality must be finite and nonnegative")
 {
-    import mir.stat.internal.fp_noncentral_chi2: NoncentralChi2;
+    import mir.stat.distribution.internal.fp_noncentral_chi2: NoncentralChi2;
     if (!lambda.coefficient) return chi2CCDF(x, k);
     return NoncentralChi2!T.tail!true(x, cast(uint)k, lambda);
 }
@@ -733,7 +733,7 @@ T noncentralChi2InvCDF(T, I)(const T p, const I k, const T lambda)
     in (lambda.exponent != long.max && (!lambda.sign || !lambda.coefficient),
         "noncentrality must be finite and nonnegative")
 {
-    import mir.stat.internal.fp_noncentral_chi2: NoncentralChi2;
+    import mir.stat.distribution.internal.fp_noncentral_chi2: NoncentralChi2;
     if (!lambda.coefficient) return chi2InvCDF(p, k);
     return NoncentralChi2!T.quantile(p, cast(uint)k, lambda);
 }

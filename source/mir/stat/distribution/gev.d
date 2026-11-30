@@ -37,8 +37,8 @@ Copyright: 2022-3 Mir Stat Authors.
 module mir.stat.distribution.gev;
 
 import mir.bignum.fp: Fp;
-import mir.stat.internal.fp_gev: gevSupported;
-import mir.stat.internal.fp_location_scale: position;
+import mir.stat.distribution.internal.fp_gev: gevSupported;
+import mir.stat.distribution.internal.fp_location_scale: position;
 import mir.stat.internal.standardize: standardize;
 
 import mir.internal.utility: isFloatingPoint;
@@ -156,7 +156,7 @@ T gevPDF(T)(const T x, const T mu, const T sigma, const T xi)
     in (!mu.isSpecial && !xi.isSpecial && !sigma.isSpecial && !sigma.sign && !!sigma.coefficient)
     in (gevSupported(x, mu, sigma, xi))
 {
-    import mir.stat.internal.fp_gev: gevDensity;
+    import mir.stat.distribution.internal.fp_gev: gevDensity;
     return gevDensity!false(x, mu, sigma, xi);
 }
 
@@ -290,7 +290,7 @@ T gevCDF(T)(const T x, const T mu, const T sigma, const T xi)
     in (!mu.isSpecial && !xi.isSpecial && !sigma.isSpecial && !sigma.sign && !!sigma.coefficient)
     in (gevSupported(x, mu, sigma, xi))
 {
-    import mir.stat.internal.fp_gev: gevTail;
+    import mir.stat.distribution.internal.fp_gev: gevTail;
     return gevTail!false(x, mu, sigma, xi);
 }
 
@@ -385,7 +385,7 @@ T gevCCDF(T)(const T x, const T mu, const T sigma, const T xi)
     in (xi >= 0 || x <= mu - sigma / xi, "if xi is less than zero, x must be less than or equal to mu - sigma / xi")
     in (xi <= 0 || x >= mu - sigma / xi, "if xi is greater than zero, xi must be greater than or equal to mu - sigma / xi")
 {
-    import mir.stat.internal.one_minus_exp: oneMinusExpNeg;
+    import mir.stat.distribution.internal.one_minus_exp: oneMinusExpNeg;
 
     // Evaluate the tail before the CDF can round to one.
     const T s = standardize(x, mu, sigma);
@@ -531,7 +531,7 @@ T gevCCDF(T)(const T x, const T mu, const T sigma, const T xi)
     in (!mu.isSpecial && !xi.isSpecial && !sigma.isSpecial && !sigma.sign && !!sigma.coefficient)
     in (gevSupported(x, mu, sigma, xi))
 {
-    import mir.stat.internal.fp_gev: gevTail;
+    import mir.stat.distribution.internal.fp_gev: gevTail;
     return gevTail!true(x, mu, sigma, xi);
 }
 
@@ -676,7 +676,7 @@ T gevInvCDF(T)(const T p, const T mu, const T sigma, const T xi)
     in (!mu.isSpecial && !xi.isSpecial && !sigma.isSpecial && !sigma.sign && !!sigma.coefficient)
     in (!p.isSpecial && position(p, T(0)) >= 0 && position(p, T(1)) <= 0)
 {
-    import mir.stat.internal.fp_gev: gevQuantile;
+    import mir.stat.distribution.internal.fp_gev: gevQuantile;
     return gevQuantile(p, mu, sigma, xi);
 }
 
@@ -957,7 +957,7 @@ T gevLPDF(T)(const T x, const T mu, const T sigma, const T xi)
     in (!mu.isSpecial && !xi.isSpecial && !sigma.isSpecial && !sigma.sign && !!sigma.coefficient)
     in (gevSupported(x, mu, sigma, xi))
 {
-    import mir.stat.internal.fp_gev: gevDensity;
+    import mir.stat.distribution.internal.fp_gev: gevDensity;
     return gevDensity!true(x, mu, sigma, xi);
 }
 

@@ -40,7 +40,7 @@ module mir.stat.distribution.geometric;
 
 import mir.internal.utility: isFloatingPoint;
 import mir.bignum.fp: Fp;
-import mir.stat.internal.fp_probability: fpProbabilityValid, fpProbabilityLess;
+import mir.stat.distribution.internal.fp_probability: fpProbabilityValid, fpProbabilityLess;
 
 // Tiny probabilities and counts whose successor is not an integer size_t.
 version(mir_stat_test)
@@ -110,7 +110,7 @@ T geometricPMF(T)(const size_t k, const T p)
     in (p <= 1, "p must be less than or equal to 1")
 {
     import mir.math.common: pow, exp;
-    import mir.stat.internal.neg_log1m: negLog1m;
+    import mir.stat.distribution.internal.neg_log1m: negLog1m;
     if (k == 0)
         return p;
     if (p == 0 || p == 1)
@@ -137,7 +137,7 @@ T geometricPMF(T)(const size_t k, const T p)
     if (is(T == Fp!size, size_t size))
     in (fpProbabilityValid(p), "p must be finite and between zero and one")
 {
-    import mir.stat.internal.fp_probability: fpGeometric;
+    import mir.stat.distribution.internal.fp_probability: fpGeometric;
     return fpGeometric(k, p);
 }
 
@@ -185,8 +185,8 @@ T geometricCDF(T)(const size_t k, const T p)
     in (p >= 0, "p must be greater than or equal to 0")
     in (p <= 1, "p must be less than or equal to 1")
 {
-    import mir.stat.internal.neg_log1m: negLog1m;
-    import mir.stat.internal.one_minus_exp: oneMinusExpNeg;
+    import mir.stat.distribution.internal.neg_log1m: negLog1m;
+    import mir.stat.distribution.internal.one_minus_exp: oneMinusExpNeg;
     if (k == 0 || p == 0 || p == 1)
         return p;
     // Convert before adding: k+1 need not fit in size_t.
@@ -199,7 +199,7 @@ T geometricCDF(T)(const size_t k, const T p)
     if (is(T == Fp!bits, uint bits))
     in (fpProbabilityValid(p), "p must be finite and between zero and one")
 {
-    import mir.stat.internal.fp_probability: fpGeometricTail;
+    import mir.stat.distribution.internal.fp_probability: fpGeometricTail;
     return fpGeometricTail!false(k, p);
 }
 
@@ -216,8 +216,8 @@ T geometricCDF(T)(const T x, const T p)
     // Avoid converting infinity or a count outside size_t to an integer.
     if (x >= cast(T)size_t.max) {
         import mir.math.common: floor;
-        import mir.stat.internal.neg_log1m: negLog1m;
-        import mir.stat.internal.one_minus_exp: oneMinusExpNeg;
+        import mir.stat.distribution.internal.neg_log1m: negLog1m;
+        import mir.stat.distribution.internal.one_minus_exp: oneMinusExpNeg;
         if (p == 0 || p == 1)
             return p;
         return oneMinusExpNeg((floor(x) + 1) * negLog1m(p));
@@ -276,7 +276,7 @@ T geometricCCDF(T)(const size_t k, const T p)
     in (p <= 1, "p must be less than or equal to 1")
 {
     import mir.math.common: exp;
-    import mir.stat.internal.neg_log1m: negLog1m;
+    import mir.stat.distribution.internal.neg_log1m: negLog1m;
     if (k == 0 || p == 0 || p == 1)
         return 1 - p;
     return exp(-(cast(T)k + 1) * negLog1m(p));
@@ -288,7 +288,7 @@ T geometricCCDF(T)(const size_t k, const T p)
     if (is(T == Fp!bits, uint bits))
     in (fpProbabilityValid(p), "p must be finite and between zero and one")
 {
-    import mir.stat.internal.fp_probability: fpGeometricTail;
+    import mir.stat.distribution.internal.fp_probability: fpGeometricTail;
     return fpGeometricTail!true(k, p);
 }
 
@@ -304,7 +304,7 @@ T geometricCCDF(T)(const T x, const T p)
         return 1;
     if (x >= cast(T)size_t.max) {
         import mir.math.common: floor, exp;
-        import mir.stat.internal.neg_log1m: negLog1m;
+        import mir.stat.distribution.internal.neg_log1m: negLog1m;
         if (p == 0 || p == 1)
             return 1 - p;
         return exp(-(floor(x) + 1) * negLog1m(p));
@@ -424,7 +424,7 @@ GeometricInverseResult geometricInvCDFChecked(uint bits)(Fp!bits q, Fp!bits p,
     in (fpProbabilityValid(p), "p must be finite and between zero and one")
     in (fpProbabilityValid(q), "q must be finite and between zero and one")
 {
-    import mir.stat.internal.fp_geometric_inverse: evaluate = geometricInvCDFChecked;
+    import mir.stat.distribution.internal.fp_geometric_inverse: evaluate = geometricInvCDFChecked;
     return evaluate(q,p,maxCount);
 }
 
@@ -532,7 +532,7 @@ T geometricInvCDF(T)(const T q, const T p)
     in (p <= 1, "p must be less than or equal to 1")
 {
     import mir.math.common: ceil;
-    import mir.stat.internal.neg_log1m: negLog1m;
+    import mir.stat.distribution.internal.neg_log1m: negLog1m;
     if (q == 1) {
         return T.infinity;
     }
@@ -581,7 +581,7 @@ private @safe pure nothrow @nogc
 bool geometricQuantileReached(T, F)(F k, T p, T q, F lp, F lq)
 {
     import std.math: fabs;
-    import mir.stat.internal.fp_probability: splitBinaryProbability;
+    import mir.stat.distribution.internal.fp_probability: splitBinaryProbability;
     import mir.bignum.integer: BigInt;
     const F value = (k + 1) * lp;
     if (k < 8192 && fabs(value - lq) <= 32 * F.epsilon * (value + lq)) {
@@ -719,7 +719,7 @@ T geometricLPMF(T)(const size_t k, const T p)
 {
     if (!p.coefficient) return T(-double.infinity);
     if (!fpProbabilityLess(p,T(1))) return T(k ? -double.infinity : 0);
-    import mir.stat.internal.fp_probability_log: ProbabilityLog;
+    import mir.stat.distribution.internal.fp_probability_log: ProbabilityLog;
     enum bits = typeof(T.init.coefficient).sizeof * 8;
     alias L = ProbabilityLog!bits;
     auto logarithm = L.probability(p);
@@ -890,7 +890,7 @@ version(mir_stat_test)
 @safe pure nothrow @nogc unittest
 {
     import mir.bignum.fixed: UInt;
-    import mir.stat.internal.fp_probability: fpProbabilityLess;
+    import mir.stat.distribution.internal.fp_probability: fpProbabilityLess;
     static foreach (bits; [64u, 128u, 256u]) {{
         alias T = Fp!bits;
         foreach (e; [-2L * bits - 67, -2L * bits - 66, -2L * bits - 65]) {

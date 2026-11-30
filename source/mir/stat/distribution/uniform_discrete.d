@@ -41,7 +41,7 @@ module mir.stat.distribution.uniform_discrete;
 import mir.internal.utility: isFloatingPoint;
 import mir.bignum.fp: Fp;
 import mir.bignum.fixed: UInt;
-import mir.stat.internal.fp_probability: fpProbabilityValid;
+import mir.stat.distribution.internal.fp_probability: fpProbabilityValid;
 
 /++
 Computes the discrete uniform probability mass function (PMF).
@@ -287,7 +287,7 @@ size_t uniformDiscreteInvCDF(T)(const T p, const size_t lower = 0, const size_t 
     in (p <= 1, "p must be less than or equal to 1")
     in (lower < upper, "lower must be less than upper")
 {
-    import mir.stat.internal.fp_probability: splitBinaryProbability;
+    import mir.stat.distribution.internal.fp_probability: splitBinaryProbability;
 
     if (p == 1) return upper;
     int shift;

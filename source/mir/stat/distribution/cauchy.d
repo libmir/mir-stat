@@ -25,7 +25,7 @@ Copyright: 2023 Mir Stat Authors.
 module mir.stat.distribution.cauchy;
 
 import mir.bignum.fp: Fp;
-import mir.stat.internal.fp_probability: fpProbabilityValid;
+import mir.stat.distribution.internal.fp_probability: fpProbabilityValid;
 import mir.stat.internal.standardize: standardize, logDistance;
 
 import mir.internal.utility: isFloatingPoint;
@@ -186,7 +186,7 @@ T cauchyPDF(T)(const T x, const T location, const T scale)
     if (is(T == Fp!size, size_t size))
     in (!location.isSpecial && !scale.isSpecial && !scale.sign && !!scale.coefficient)
 {
-    import mir.stat.internal.fp_cauchy: cauchyDensity;
+    import mir.stat.distribution.internal.fp_cauchy: cauchyDensity;
     return cauchyDensity!false(x, location, scale);
 }
 
@@ -385,7 +385,7 @@ T cauchyCDF(T)(const T x, const T location, const T scale)
     if (is(T == Fp!size, size_t size))
     in (!location.isSpecial && !scale.isSpecial && !scale.sign && !!scale.coefficient)
 {
-    import mir.stat.internal.fp_cauchy: cauchyTail;
+    import mir.stat.distribution.internal.fp_cauchy: cauchyTail;
     return cauchyTail!false(x, location, scale);
 }
 
@@ -555,7 +555,7 @@ T cauchyCCDF(T)(const T x, const T location, const T scale)
     if (is(T == Fp!size, size_t size))
     in (!location.isSpecial && !scale.isSpecial && !scale.sign && !!scale.coefficient)
 {
-    import mir.stat.internal.fp_cauchy: cauchyTail;
+    import mir.stat.distribution.internal.fp_cauchy: cauchyTail;
     return cauchyTail!true(x, location, scale);
 }
 
@@ -799,7 +799,7 @@ T cauchyInvCDF(T)(const T p, const T location, const T scale)
     in (fpProbabilityValid(p))
     in (!location.isSpecial && !scale.isSpecial && !scale.sign && !!scale.coefficient)
 {
-    import mir.stat.internal.fp_cauchy: cauchyQuantile;
+    import mir.stat.distribution.internal.fp_cauchy: cauchyQuantile;
     return cauchyQuantile(p, location, scale);
 }
 
@@ -1021,7 +1021,7 @@ T cauchyLPDF(T)(const T x, const T location, const T scale)
     if (is(T == Fp!size, size_t size))
     in (!location.isSpecial && !scale.isSpecial && !scale.sign && !!scale.coefficient)
 {
-    import mir.stat.internal.fp_cauchy: cauchyDensity;
+    import mir.stat.distribution.internal.fp_cauchy: cauchyDensity;
     return cauchyDensity!true(x, location, scale);
 }
 
