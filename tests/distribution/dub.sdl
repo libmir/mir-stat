@@ -1,0 +1,16 @@
+name "distribution-tests"
+description "Ordinary distribution unit tests for mir-stat"
+license "Apache-2.0"
+targetType "library"
+targetPath "../../build/distribution-tests"
+sourcePaths "../../source/mir/stat/distribution"
+importPaths "../../source"
+dependency "mir-algorithm" version=">=3.22.5"
+
+buildType "unittest" {
+    buildOptions "unittests" "debugMode" "debugInfo"
+    versions "mir_stat_test"
+    // Include shared helpers referenced by the distribution modules.
+    dflags "-lowmem" "-i=mir.stat" "-i=mir.math.internal" platform="dmd"
+    dflags "-lowmem" "-i=mir.stat" "-i=mir.math.internal" platform="ldc"
+}
