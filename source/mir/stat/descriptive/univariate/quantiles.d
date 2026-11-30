@@ -7361,6 +7361,21 @@ Params:
 auto weightedQuantileTable(WeightInterpretation interpretation = WeightInterpretation.relative,
     Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
 {
+    return weightedQuantileTableSortFirst!interpretation(data, weights);
+}
+
+/++ Prepare sorted rows and cumulative weights for read-only scalar queries.
+Params:
+    interpretation = relative (default) or frequency
+    data = one-dimensional observations, finite wherever the paired weight is positive
+    weights = equally many finite nonnegative masses or whole-number frequency counts,
+        at least one weight must be positive and the frequency total must fit the weighted quantile limit
+Returns:
+    A GC-managed sorted table owning the positive-weight rows. Copies share storage.
++/
+auto weightedQuantileTableSortFirst(WeightInterpretation interpretation = WeightInterpretation.relative,
+    Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
+{
     QuantileContext context;
     return allocatedWeightedQuantileTable!(QuantileAllocation.gc, interpretation)(context, data, weights);
 }
@@ -7370,9 +7385,32 @@ Use this variant for deterministic release without the garbage collector. +/
 auto rcWeightedQuantileTable(WeightInterpretation interpretation = WeightInterpretation.relative,
     Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
 {
+    return rcWeightedQuantileTableSortFirst!interpretation(data, weights);
+}
+
+/++ Prepare sorted rows and cumulative weights for read-only scalar queries.
+Params:
+    interpretation = relative (default) or frequency
+    data = one-dimensional observations, finite wherever the paired weight is positive
+    weights = equally many finite nonnegative masses or whole-number frequency counts,
+        at least one weight must be positive and the frequency total must fit the weighted quantile limit
+Returns:
+    A reference-counted sorted table owning the positive-weight rows. Copies share storage.
++/
+auto rcWeightedQuantileTableSortFirst(WeightInterpretation interpretation = WeightInterpretation.relative,
+    Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
+{
     QuantileContext context;
     return allocatedWeightedQuantileTable!(QuantileAllocation.rc, interpretation)(context, data, weights);
 }
+
+/// Query an explicitly sorted table through a const handle.
+@safe pure nothrow @nogc unittest
+{
+    const table = rcWeightedQuantileTableSortFirst([4, 1, 2], [0.25, 0.5, 0.25]);
+    assert(table.quantile(0.75) == 2);
+}
+
 
 /++ Like $(LREF weightedQuantileTable), using a custom allocator.
 Use this variant for an arena, pool, or another allocation policy. The caller
@@ -7381,6 +7419,24 @@ share that allocation and must not be used after disposal. Keep the allocator's
 backing state valid until disposal, and dispose the shared allocation only
 once, after all queries through any copy are finished. +/
 auto makeWeightedQuantileTable(WeightInterpretation interpretation = WeightInterpretation.relative,
+    Allocator, Data, Weights)(auto ref Allocator allocator,
+    scope auto ref Data data, scope auto ref Weights weights)
+{
+    return makeWeightedQuantileTableSortFirst!interpretation(allocator, data, weights);
+}
+
+/++ Prepare sorted rows and cumulative weights for read-only scalar queries.
+Params:
+    interpretation = relative (default) or frequency
+    allocator = allocator retained by the caller for disposal
+    data = one-dimensional observations, finite wherever the paired weight is positive
+    weights = equally many finite nonnegative masses or whole-number frequency counts,
+        at least one weight must be positive and the frequency total must fit the weighted quantile limit
+Returns:
+    A custom-allocated sorted table owning the positive-weight rows. Copies share storage.
+    Dispose once with the original allocator after all copies are finished.
++/
+auto makeWeightedQuantileTableSortFirst(WeightInterpretation interpretation = WeightInterpretation.relative,
     Allocator, Data, Weights)(auto ref Allocator allocator,
     scope auto ref Data data, scope auto ref Weights weights)
 {

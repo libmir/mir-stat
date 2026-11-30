@@ -367,4 +367,4 @@ quantiles, inverse-CDF queries, and Harrell-Davis calculations are unchanged.
 
 ## Choosing a weighted quantile query API
 
-Use a scalar call for one probability and a batch when the full set of probabilities is known. For separately arriving queries over the same data, the weighted table prepares sorted rows and cumulative weights once. See the [runnable weighted quantile comparison](../benchmarks/weighted-quantiles/README.md) for preparation and query costs across workloads.
+Use a scalar call for one probability and a batch when the full set of probabilities is known. For separately arriving queries over the same data, the weighted table prepares sorted rows and cumulative weights once. The explicit `weightedQuantileTableSortFirst`, `rcWeightedQuantileTableSortFirst`, and `makeWeightedQuantileTableSortFirst` factories perform this same preparation and return the same table type as their unsuffixed counterparts. See the [runnable weighted quantile comparison](../benchmarks/weighted-quantiles/README.md) for preparation and query costs across workloads.
