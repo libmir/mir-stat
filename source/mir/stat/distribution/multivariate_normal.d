@@ -117,7 +117,7 @@ evaluation count. $(LREF MultivariateNormalRectangleOptions) controls the
 tolerances, budget, and seed for built-in inputs. The $(D Fp) overload returns
 $(LREF FpMultivariateNormalRectangleResult) and evaluates products of independent
 marginal intervals and correlated pairs. Both overloads also support guarded
-quadrature for finite boxes with exactly three connected bounded coordinates.
+quadrature for finite boxes with three connected bounded coordinates, optionally accompanied by one independent marginal interval.
 
 $(H4 Probability ellipsoids)
 
@@ -295,7 +295,9 @@ Returns:
     Three connected bounded coordinates with finite endpoints can use
     tensor Gauss-Legendre quadrature when its truncation bound meets the
     requested tolerance within the evaluation budget, with an additional
-    allowance for double roundoff. Other connected groups, or budgets too
+    allowance for double roundoff. One independent marginal interval can multiply
+    the finite-box probability. Rule selection then uses the product error and tolerance.
+    Other connected groups, or budgets too
     small to reserve the starting panels for every pair, use seeded integration
     in groups of 16 evaluations.
     On that path an interval whose width loses precision during centering
@@ -481,15 +483,33 @@ MultivariateNormalRectangleResult multivariateNormalRectangleProbability(L, U, C
         return Result(met ? S.toleranceMet : S.budgetExhausted, probability, reportedError, evaluations);
     }
 
-    if (bounded == 3 && (options.absoluteTolerance > 0 || options.relativeTolerance > 0))
+    import mir.stat.internal.normal_finite_box: finiteBoxAxes, prepareFiniteNormalBox;
+    bool connected(size_t i, size_t j) { return cross(i, j) != 0; }
+    size_t[3] triple;
+    size_t marginalAxis;
+    if ((options.absoluteTolerance > 0 || options.relativeTolerance > 0) &&
+        finiteBoxAxes!connected(active[0 .. bounded], triple, marginalAxis))
     {
-        import mir.stat.internal.normal_finite_box: prepareFiniteNormalBox;
-        auto rule = prepareFiniteNormalBox(l, u, m, covariance, active[0 .. bounded],
-            options.absoluteTolerance, options.relativeTolerance, options.maxEvaluations);
-        if (rule.order)
+        if (marginalAxis != size_t.max && !(covariance.storage[marginalAxis, marginalAxis] > 0))
+            return Result(S.invalidCovariance);
+        double mass = 1;
+        bool exactMarginal = true;
+        if (marginalAxis != size_t.max)
         {
-            if (!validCovariance()) return Result(S.invalidCovariance);
-            return Result(S.toleranceMet, rule.evaluate(), rule.error, rule.evaluations);
+            const i = marginalAxis;
+            exactMarginal = (l[i] == m[i] && u[i] == double.infinity) ||
+                (l[i] == -double.infinity && u[i] == m[i]);
+            mass = exactMarginal ? 0.5 : marginalMass(i);
+        }
+        if (mass > 0 && mass <= 1)
+        {
+            auto rule = prepareFiniteNormalBox(l, u, m, covariance, triple[],
+                options.absoluteTolerance, options.relativeTolerance, options.maxEvaluations, mass, exactMarginal);
+            if (rule.order)
+            {
+                if (!validCovariance()) return Result(S.invalidCovariance);
+                return Result(S.toleranceMet, rule.workingMass(), rule.error, rule.evaluations);
+            }
         }
     }
 
@@ -945,10 +965,11 @@ Returns:
     A zero-width interval gives zero and a fully unbounded rectangle gives one.
     Exact zero cross-covariances separate the bounded coordinates into independent groups.
     Multiply marginal and bivariate group probabilities before narrowing to the result type.
-    Each correlated pair has an 8192-panel budget. When exactly three coordinates
-    are bounded and connected, finite boxes can use tensor Gauss-Legendre quadrature
+    Each correlated pair has an 8192-panel budget. A connected triple with finite endpoints can use tensor
+    Gauss-Legendre quadrature, alone or with one independent bounded coordinate,
     with up to 24 nodes per axis. The rule tries axis permutations until it finds
-    an admissible ordering. Its standardized Cholesky pivots must exceed
+    an admissible ordering. Any independent marginal mass is multiplied before rounding.
+    The triple's standardized Cholesky pivots must exceed
     1/16 before taking square roots, and the upper bound on the Gaussian exponent
     magnitude over the box must be at most four. If the truncation bound cannot
     resolve the requested width, or a larger connected group is needed, the
@@ -1053,12 +1074,24 @@ FpMultivariateNormalRectangleResult!(Element!L) multivariateNormalRectangleProba
         if (!entry(x, y).coefficient) continue;
         if (partner[x] != n || partner[y] != n)
         {
-            if (count == 3)
+            import mir.stat.internal.normal_finite_box: finiteBoxAxes, prepareFiniteNormalBox;
+            bool connected(size_t i, size_t j) { return !!entry(i, j).coefficient; }
+            size_t[3] triple;
+            size_t marginalAxis;
+            if (finiteBoxAxes!connected(active[0 .. count], triple, marginalAxis))
             {
-                import mir.stat.internal.normal_finite_box: prepareFiniteNormalBox;
-                auto rule = prepareFiniteNormalBox(lo, hi, mu, covariance, active[0 .. count],
-                    0, 0, 24*24*24);
-                if (rule.order) return evaluated(rule.evaluate());
+                auto rule = prepareFiniteNormalBox(lo, hi, mu, covariance, triple[], 0, 0, 24*24*24);
+                if (rule.order)
+                {
+                    F.V mass = rule.workingMass();
+                    if (marginalAxis != size_t.max)
+                    {
+                        auto ax = axis(marginalAxis);
+                        auto marginal = F.Marginal.make();
+                        mass = F.times(mass, marginal.mass(F.end(ax.lo), F.end(ax.hi), ax.width));
+                    }
+                    return evaluated(F.finish(mass));
+                }
             }
             return Result(Status.unresolved, F.nan());
         }
@@ -1238,6 +1271,89 @@ version(mir_stat_test_multivariate_normal)
     }
 }
 
+version(mir_stat_test_multivariate_normal)
+@safe pure unittest
+{
+    import mir.bignum.fixed: UInt;
+    import mir.bignum.fp: Fp;
+    import mir.ndslice.slice: sliced;
+    import std.math: abs;
+    import std.meta: AliasSeq;
+
+    // The finite triple uses the density-series reference above with width
+    // 1/64. Integrate the standard normal Taylor series from 0 to 5/8
+    // independently and multiply before rounding. Rounding the triple to
+    // 64 bits first changes the final coefficient by one.
+    foreach (T; AliasSeq!(double, Fp!64))
+    {
+        T[4] lo = [T(0), T(0), T(0), T(0)], mu = lo;
+        T[4] hi = [T(0.015625), T(0.625), T(0.015625), T(0.015625)];
+        T[16] entries = [T(2), T(0), T(0), T(0), T(0), T(1), T(0), T(0),
+            T(-0.5), T(0), T(2), T(0), T(-0.5), T(0), T(-0.5), T(2)];
+        auto metric = covarianceView!(TrianglePolicy.lower)(entries[].sliced(4, 4));
+        auto r = multivariateNormalRectangleProbability(lo, hi, mu, metric);
+        static if (is(T == double))
+        {
+            assert(r.status == MultivariateNormalRectangleStatus.toleranceMet && r.evaluations == 64);
+            assert(abs(r.probability - 0x1.8576477cb364ap-26) <= r.estimatedError);
+
+            // Splitting at the represented mean scales both the probability and
+            // its error by exactly one half. Either half uses the triple's rule.
+            MultivariateNormalRectangleOptions options;
+            options.relativeTolerance = 1e-10;
+            options.maxEvaluations = 1024;
+            mu[1] = 3;
+            lo[1] = -double.infinity;
+            hi[1] = double.infinity;
+            const triple = multivariateNormalRectangleProbability(lo, hi, mu, metric, options);
+            assert(triple.status == MultivariateNormalRectangleStatus.toleranceMet && triple.evaluations == 64);
+            foreach (upperHalf; [false, true])
+            {
+                lo[1] = upperHalf ? mu[1] : -double.infinity;
+                hi[1] = upperHalf ? double.infinity : mu[1];
+                r = multivariateNormalRectangleProbability(lo, hi, mu, metric, options);
+                assert(r.status == triple.status && r.evaluations == triple.evaluations);
+                assert(r.probability == triple.probability / 2 && r.estimatedError == triple.estimatedError / 2);
+            }
+            // This marginal rounds to one half but still needs the allowance
+            // for evaluating the interval away from the represented mean.
+            mu[1] = 0;
+            lo[1] = 0x1p-100;
+            options.relativeTolerance = 1e-8;
+            r = multivariateNormalRectangleProbability(lo, hi, mu, metric, options);
+            assert(r.evaluations == triple.evaluations && r.estimatedError > triple.estimatedError / 2);
+
+            lo[1] = 0;
+            // Only the product meets this absolute tolerance at order four.
+            hi[] = 1;
+            hi[1] = 0x1p-16;
+            options.absoluteTolerance = 1e-12;
+            options.relativeTolerance = 0;
+            r = multivariateNormalRectangleProbability(lo, hi, mu, metric, options);
+            assert(r.status == MultivariateNormalRectangleStatus.toleranceMet && r.evaluations == 64);
+            assert(r.estimatedError > 0 && r.estimatedError <= options.absoluteTolerance);
+        }
+        else
+        {
+            alias U = UInt!64;
+            assert(r.status == FpMultivariateNormalRectangleStatus.evaluated);
+            assert(r.probability == T(false, -89, U(0xc2bb23be59b25045UL)));
+            hi[1] = T(false, -2000, U(1));
+            r = multivariateNormalRectangleProbability(lo, hi, mu, metric);
+            assert(r.probability == T(false, -2088, U(0xa5fc841b54158d92UL)));
+            hi[1] = T(false, long.max, U(0));
+            r = multivariateNormalRectangleProbability(lo, hi, mu, metric);
+            assert(r.probability == T(false, -88, U(0xd00878990fe98c90UL)));
+            entries[4] = T(0.25);
+            r = multivariateNormalRectangleProbability(lo, hi, mu, metric);
+            assert(r.status == FpMultivariateNormalRectangleStatus.unresolved);
+        }
+        entries[5] = T(-1);
+        r = multivariateNormalRectangleProbability(lo, hi, mu, metric);
+        assert(r.status == typeof(r.status).invalidCovariance);
+    }
+}
+
 version(mir_stat_test_slow_numerics)
 @safe pure unittest
 {
@@ -1251,6 +1367,14 @@ version(mir_stat_test_slow_numerics)
     auto q = multivariateNormalRectangleProbability(lo, hi, mean, covarianceView(entries[].sliced(3, 3)));
     assert(q.status == FpMultivariateNormalRectangleStatus.evaluated);
     assert(q.probability == T(false, -133, UInt!128.fromHexString("88cdc04100c5160f3f0f98fc6c14cfff")));
+
+    T[4] lower = [T(0), T(0), T(0), T(0)], center = lower;
+    T[4] upper = [T(0.015625), T(0.015625), T(0.015625), T(0.625)];
+    T[16] matrix = [T(2), T(-0.5), T(-0.5), T(0), T(0), T(2), T(-0.5), T(0),
+        T(0), T(0), T(2), T(0), T(0), T(0), T(0), T(1)];
+    q = multivariateNormalRectangleProbability(lower, upper, center, covarianceView(matrix[].sliced(4, 4)));
+    assert(q.status == FpMultivariateNormalRectangleStatus.evaluated);
+    assert(q.probability == T(false, -153, UInt!128.fromHexString("c2bb23be59b250451ee5b8218a957236")));
 }
 
 version(mir_stat_test_multivariate_normal)
