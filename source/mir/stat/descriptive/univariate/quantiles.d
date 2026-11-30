@@ -1824,6 +1824,11 @@ enum QuantileAlgo {
     At that boundary, select the observation with the even one-based rank.
     Probabilities immediately below or above select rank k or k+1,
     respectively. Clamp to the first and last observations at the endpoints.
+
+    Mir compares the probability directly with the represented boundary to
+    keep the result monotonic. R's default rank tolerance can give a different
+    result just below a boundary. For observations 1 through 10, Mir selects
+    2 just below and exactly at p = 0.25, then 3 just above it.
     +/
     type3,
     /++
@@ -15434,6 +15439,12 @@ unittest
     testNearestEvenQuantileBoundaries!float();
     testNearestEvenQuantileBoundaries!double();
     testNearestEvenQuantileBoundaries!real();
+
+    import std.math: nextDown, nextUp;
+    const int[10] values = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    assert(quantileAssumeSorted!(QuantileAlgo.type3)(values, nextDown(0.25)) == 2);
+    assert(quantileAssumeSorted!(QuantileAlgo.type3)(values, 0.25) == 2);
+    assert(quantileAssumeSorted!(QuantileAlgo.type3)(values, nextUp(0.25)) == 3);
 }
 
 // Type 7 must preserve a positive interpolation fraction near probability zero.
