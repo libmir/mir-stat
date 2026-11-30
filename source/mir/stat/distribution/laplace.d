@@ -21,7 +21,7 @@ Copyright: 2023 Mir Stat Authors.
 module mir.stat.distribution.laplace;
 
 import mir.bignum.fp: Fp;
-import mir.stat.internal.fp_probability: fpProbabilityValid;
+import mir.stat.distribution.internal.fp_probability: fpProbabilityValid;
 import mir.stat.internal.standardize: standardize;
 
 import mir.internal.utility: isFloatingPoint;
@@ -267,7 +267,7 @@ T laplacePDF(T)(const T x, const T location, const T scale)
     in (!location.isSpecial, "location must be finite")
     in (!scale.isSpecial && !scale.sign && !!scale.coefficient, "scale must be finite and positive")
 {
-    import mir.stat.internal.fp_laplace: laplaceDensity;
+    import mir.stat.distribution.internal.fp_laplace: laplaceDensity;
     return laplaceDensity(x, location, scale);
 }
 
@@ -468,7 +468,7 @@ T laplaceCDF(T)(const T x, const T location, const T scale)
     in (!location.isSpecial, "location must be finite")
     in (!scale.isSpecial && !scale.sign && !!scale.coefficient, "scale must be finite and positive")
 {
-    import mir.stat.internal.fp_laplace: laplaceTail;
+    import mir.stat.distribution.internal.fp_laplace: laplaceTail;
     return laplaceTail!false(x, location, scale);
 }
 
@@ -615,7 +615,7 @@ T laplaceCCDF(T)(const T x, const T location, const T scale)
     in (!location.isSpecial, "location must be finite")
     in (!scale.isSpecial && !scale.sign && !!scale.coefficient, "scale must be finite and positive")
 {
-    import mir.stat.internal.fp_laplace: laplaceTail;
+    import mir.stat.distribution.internal.fp_laplace: laplaceTail;
     return laplaceTail!true(x, location, scale);
 }
 
@@ -878,7 +878,7 @@ T laplaceInvCDF(T)(const T p, const T location, const T scale)
     in (!location.isSpecial, "location must be finite")
     in (!scale.isSpecial && !scale.sign && !!scale.coefficient, "scale must be finite and positive")
 {
-    import mir.stat.internal.fp_laplace: laplaceQuantile;
+    import mir.stat.distribution.internal.fp_laplace: laplaceQuantile;
     return laplaceQuantile(p, location, scale);
 }
 
@@ -1099,7 +1099,7 @@ T laplaceLPDF(T)(const T x, const T location, const T scale)
     in (!location.isSpecial, "location must be finite")
     in (!scale.isSpecial && !scale.sign && !!scale.coefficient, "scale must be finite and positive")
 {
-    import mir.stat.internal.fp_laplace: laplaceLogDensity;
+    import mir.stat.distribution.internal.fp_laplace: laplaceLogDensity;
     return laplaceLogDensity(x, location, scale);
 }
 

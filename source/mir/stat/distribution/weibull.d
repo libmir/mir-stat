@@ -22,7 +22,7 @@ module mir.stat.distribution.weibull;
 
 import mir.bignum.fp: Fp;
 import mir.internal.utility: isFloatingPoint;
-import mir.stat.internal.fp_probability: fpProbabilityValid;
+import mir.stat.distribution.internal.fp_probability: fpProbabilityValid;
 
 /++
 Computes the Weibull probability density function (PDF).
@@ -133,7 +133,7 @@ T weibullPDF(T)(const T x, const T shape, const T scale = T(1))
     in (validParameter(shape), "shape must be finite and positive")
     in (validParameter(scale), "scale must be finite and positive")
 {
-    import mir.stat.internal.fp_weibull: weibullDensity;
+    import mir.stat.distribution.internal.fp_weibull: weibullDensity;
     return weibullDensity!false(x, shape, scale);
 }
 
@@ -201,7 +201,7 @@ T weibullCDF(T)(const T x, const T shape, const T scale = 1)
     in (scale > 0, "scale must be greater than zero")
 {
     import mir.math.common: pow;
-    import mir.stat.internal.one_minus_exp: oneMinusExpNeg;
+    import mir.stat.distribution.internal.one_minus_exp: oneMinusExpNeg;
 
     return oneMinusExpNeg(pow(x / scale, shape));
 }
@@ -246,7 +246,7 @@ T weibullCDF(T)(const T x, const T shape, const T scale = T(1))
     in (validParameter(shape), "shape must be finite and positive")
     in (validParameter(scale), "scale must be finite and positive")
 {
-    import mir.stat.internal.fp_weibull: weibullTail;
+    import mir.stat.distribution.internal.fp_weibull: weibullTail;
     return weibullTail!false(x, shape, scale);
 }
 
@@ -335,7 +335,7 @@ T weibullCCDF(T)(const T x, const T shape, const T scale = T(1))
     in (validParameter(shape), "shape must be finite and positive")
     in (validParameter(scale), "scale must be finite and positive")
 {
-    import mir.stat.internal.fp_weibull: weibullTail;
+    import mir.stat.distribution.internal.fp_weibull: weibullTail;
     return weibullTail!true(x, shape, scale);
 }
 
@@ -467,7 +467,7 @@ T weibullInvCDF(T)(const T p, const T shape, const T scale = 1)
     in (scale > 0, "scale must be greater than zero")
 {
     import mir.math.common: pow;
-    import mir.stat.internal.neg_log1m: negLog1m;
+    import mir.stat.distribution.internal.neg_log1m: negLog1m;
 
     return scale * pow(negLog1m(p), T(1) / shape);
 }
@@ -516,7 +516,7 @@ T weibullInvCDF(T)(const T p, const T shape, const T scale = T(1))
     in (validParameter(shape), "shape must be finite and positive")
     in (validParameter(scale), "scale must be finite and positive")
 {
-    import mir.stat.internal.fp_weibull: weibullQuantile;
+    import mir.stat.distribution.internal.fp_weibull: weibullQuantile;
     return weibullQuantile(p, shape, scale);
 }
 
@@ -722,7 +722,7 @@ T weibullLPDF(T)(const T x, const T shape, const T scale = T(1))
     in (validParameter(shape), "shape must be finite and positive")
     in (validParameter(scale), "scale must be finite and positive")
 {
-    import mir.stat.internal.fp_weibull: weibullDensity;
+    import mir.stat.distribution.internal.fp_weibull: weibullDensity;
     return weibullDensity!true(x, shape, scale);
 }
 

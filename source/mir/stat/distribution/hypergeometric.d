@@ -45,7 +45,7 @@ module mir.stat.distribution.hypergeometric;
 
 import mir.bignum.fp: Fp;
 import mir.internal.utility: isFloatingPoint;
-import mir.stat.internal.fp_probability: fpProbabilityValid;
+import mir.stat.distribution.internal.fp_probability: fpProbabilityValid;
 
 /++
 Algorithms used to calculate hypergeometric distribution.
@@ -679,7 +679,7 @@ HypergeometricTailResult!T hypergeometricTailsChecked(T)(
     in (k <= K && k <= n && n-k <= N-K, "k must lie within the support")
     in (maxSupport <= 1024, "maxSupport must be at most 1024")
 {
-    import mir.stat.internal.fp_hypergeometric_tails: exactHypergeometricTails;
+    import mir.stat.distribution.internal.fp_hypergeometric_tails: exactHypergeometricTails;
     enum bits = typeof(T.init.coefficient).sizeof * 8;
     return exactHypergeometricTails!bits(k,N,K,n,maxSupport);
 }
@@ -1353,7 +1353,7 @@ HypergeometricInverseResult hypergeometricInvCDFChecked(uint bits)(
     in (fpProbabilityValid(q), "q must be a finite probability in [0,1]")
     in (maxSupport <= 1024, "maxSupport must be at most 1024")
 {
-    import mir.stat.internal.fp_hypergeometric_tails: exactHypergeometricInverse;
+    import mir.stat.distribution.internal.fp_hypergeometric_tails: exactHypergeometricInverse;
     return exactHypergeometricInverse(q,N,K,n,maxSupport);
 }
 
@@ -1906,7 +1906,7 @@ T hypergeometricLPMF(T)(const size_t k, const size_t N, const size_t K, const si
     if (n == 0 || K == 0 || n == N || K == N)
         return T(0);
 
-    import mir.stat.internal.fp_log_factorial: CountLog;
+    import mir.stat.distribution.internal.fp_log_factorial: CountLog;
     enum bits = typeof(T.init.coefficient).sizeof * 8;
     alias C = CountLog!bits;
     alias f = C.factorialFixed;

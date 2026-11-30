@@ -175,13 +175,13 @@ public import mir.stat.covariance_views: CovarianceMetric, CovarianceRepresentat
 private import mir.stat.covariance_views: isCovarianceMetric, labelCovariance;
 private import mir.stat.internal.linearAlgebra.types: isObservationSelection, ObservationColumns, observationColumns,
     asView, compatible, fpArray, matrix, vector, Element;
-private import mir.stat.internal.fp_multivariate_normal: factorDensity, rawDensity;
+private import mir.stat.distribution.internal.fp_multivariate_normal: factorDensity, rawDensity;
 
 private enum fpDensityInputs(X, C, M, size_t rank = 1) = isCovarianceMetric!M &&
     fpArray!(X, rank) && fpArray!(C, 1) && is(Element!X == Element!C) &&
     is(Element!X == Element!(typeof(M.init.storage)));
 
-private import mir.stat.distance: mahalanobisWithWorkspace;
+private import mir.stat.internal.mahalanobis: mahalanobisWithWorkspace, mahalanobisBatchWithWorkspace;
 private import mir.stat.internal.linearAlgebra.cholesky: tryCholeskyDecomposeInto, logDeterminantFromCholesky;
 private import mir.stat.internal.linearAlgebra.allocation: Allocation, AllocatedSlice, allocate;
 
@@ -318,12 +318,12 @@ MultivariateNormalRectangleResult multivariateNormalRectangleProbability(L, U, C
 {
     import mir.math.common : sqrt;
     import mir.ndslice.slice : sliced;
-    import mir.stat.internal.bivariate_normal_rectangle : normalIntervalMass, rectangleCorrelation,
+    import mir.stat.distribution.internal.bivariate_normal_rectangle : normalIntervalMass, rectangleCorrelation,
         RectangleCorrelation, covarianceRectangleEstimate, rectanglePairStartBudget, factorScale,
         scaledSubnormalIntervalMass;
-    import mir.stat.internal.normal_rectangle_integral : integrateNormalRectangle, rectangleMaxDimension,
+    import mir.stat.distribution.internal.normal_rectangle_integral : integrateNormalRectangle, rectangleMaxDimension,
         rectangleMinEvaluations, RectangleIntegralStatus;
-    import mir.stat.internal.normal_rectangle_order : orderNormalRectangle, RectangleOrderStatus;
+    import mir.stat.distribution.internal.normal_rectangle_order : orderNormalRectangle, RectangleOrderStatus;
     import mir.stat.internal.standardize : standardize;
     import std.math : isFinite, isNaN;
 
@@ -483,7 +483,7 @@ MultivariateNormalRectangleResult multivariateNormalRectangleProbability(L, U, C
         return Result(met ? S.toleranceMet : S.budgetExhausted, probability, reportedError, evaluations);
     }
 
-    import mir.stat.internal.normal_finite_box: finiteBoxAxes, prepareFiniteNormalBox;
+    import mir.stat.distribution.internal.normal_finite_box: finiteBoxAxes, prepareFiniteNormalBox;
     bool connected(size_t i, size_t j) { return cross(i, j) != 0; }
     size_t[3] triple;
     size_t marginalAxis;
@@ -983,11 +983,11 @@ FpMultivariateNormalRectangleResult!(Element!L) multivariateNormalRectangleProba
     if (fpArray!(U, 1) && is(Element!L == Element!U) && fpDensityInputs!(L, C, M) &&
         M.form == CovarianceRepresentation.covariance)
 {
-    import mir.stat.internal.fp_bivariate_normal: BivariateNormal;
-    import mir.stat.internal.fp_location_scale: position;
-    import mir.stat.internal.fp_multivariate_normal: factorRawMetric;
-    import mir.stat.internal.fp_scaled_probability: scaledSqrt;
-    import mir.stat.internal.normal_rectangle_integral: rectangleMaxDimension;
+    import mir.stat.distribution.internal.fp_bivariate_normal: BivariateNormal;
+    import mir.stat.distribution.internal.fp_location_scale: position;
+    import mir.stat.distribution.internal.fp_multivariate_normal: factorRawMetric;
+    import mir.stat.distribution.internal.fp_scaled_probability: scaledSqrt;
+    import mir.stat.distribution.internal.normal_rectangle_integral: rectangleMaxDimension;
     alias T = Element!L;
     alias F = BivariateNormal!T;
     alias Status = FpMultivariateNormalRectangleStatus;
@@ -1074,7 +1074,7 @@ FpMultivariateNormalRectangleResult!(Element!L) multivariateNormalRectangleProba
         if (!entry(x, y).coefficient) continue;
         if (partner[x] != n || partner[y] != n)
         {
-            import mir.stat.internal.normal_finite_box: finiteBoxAxes, prepareFiniteNormalBox;
+            import mir.stat.distribution.internal.normal_finite_box: finiteBoxAxes, prepareFiniteNormalBox;
             bool connected(size_t i, size_t j) { return !!entry(i, j).coefficient; }
             size_t[3] triple;
             size_t marginalAxis;
@@ -1615,8 +1615,10 @@ struct MultivariateNormal(T, Allocation policy = Allocation.gc)
         auto center = data[0 .. k];
         auto storage = data[k .. $].sliced(k, k);
         if (precision)
-            return evaluateDistance(x, center, precisionCholeskyView!(TrianglePolicy.lower)(storage), buffers);
-        return evaluateDistance(x, center, covarianceCholeskyView!(TrianglePolicy.lower)(storage), buffers);
+            return evaluateDistance!(CovarianceRepresentation.inverseCovarianceCholesky, TrianglePolicy.lower)(
+                x, center, storage, buffers);
+        return evaluateDistance!(CovarianceRepresentation.covarianceCholesky, TrianglePolicy.lower)(
+            x, center, storage, buffers);
     }
 
     /++
@@ -1660,7 +1662,6 @@ struct MultivariateNormal(T, Allocation policy = Allocation.gc)
         scope auto ref W work) const
         if (matrix!X && vector!R && matrix!W && is(Element!X == T) && is(Element!R == T) && is(Element!W == T))
     {
-        import mir.stat.distance: mahalanobisBatchWithWorkspace;
         distances!mahalanobisBatchWithWorkspace(columns, result, work);
         foreach (j; 0 .. result.length)
             result[j] = terms.fromDistance(result[j]);
@@ -3011,7 +3012,7 @@ Element!X multivariateNormalLPDFWithWorkspace(X, C, M, W)(
         vector!W && is(Element!X == Element!W))
 {
     auto observation = x.asView;
-    const distance = mahalanobisWithWorkspace(observation, mean, factor, work);
+    const distance = mahalanobisWithWorkspace!(M.form, M.triangle)(observation, mean, factor.storage, work);
     return logDensityTerms(factor).fromDistance(distance);
 }
 
@@ -3839,10 +3840,9 @@ void multivariateNormalLPDFBatchWithWorkspace(X, C, M, R, W)(
     scope auto ref R result, scope auto ref W work)
     if (isCovarianceMetric!M && prepared!(M.form) && batchBuffers!(X, C, typeof(factor.storage), R, W))
 {
-    import mir.stat.distance: mahalanobisBatchWithWorkspace;
     auto values = result.asView;
     auto columns = x.asView;
-    mahalanobisBatchWithWorkspace(columns, mean, factor, values, work);
+    mahalanobisBatchWithWorkspace!(M.form, M.triangle)(columns, mean, factor.storage, values, work);
     const terms = logDensityTerms(factor);
     foreach (j; 0 .. values.length)
         values[j] = terms.fromDistance(values[j]);

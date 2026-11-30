@@ -24,7 +24,7 @@ Copyright: 2022-3 Mir Stat Authors.
 module mir.stat.distribution.beta;
 
 import mir.bignum.fp: Fp;
-import mir.stat.internal.fp_location_scale: position;
+import mir.stat.distribution.internal.fp_location_scale: position;
 import mir.internal.utility: isFloatingPoint;
 
 /++
@@ -186,7 +186,7 @@ T betaPDF(T)(const T x, const T alpha, const T beta)
     in (alpha.exponent != long.max && !alpha.sign && !!alpha.coefficient)
     in (beta.exponent != long.max && !beta.sign && !!beta.coefficient)
 {
-    import mir.stat.internal.fp_beta: betaDensity;
+    import mir.stat.distribution.internal.fp_beta: betaDensity;
     return betaDensity!false(x, alpha, beta);
 }
 
@@ -294,7 +294,7 @@ T betaCDF(T)(const T x, const T alpha, const T beta)
     in (alpha.exponent != long.max && !alpha.sign && !!alpha.coefficient)
     in (beta.exponent != long.max && !beta.sign && !!beta.coefficient)
 {
-    import mir.stat.internal.fp_beta: betaTail;
+    import mir.stat.distribution.internal.fp_beta: betaTail;
     return betaTail!false(x, alpha, beta);
 }
 
@@ -404,7 +404,7 @@ T betaCCDF(T)(const T x, const T alpha, const T beta)
     in (alpha.exponent != long.max && !alpha.sign && !!alpha.coefficient)
     in (beta.exponent != long.max && !beta.sign && !!beta.coefficient)
 {
-    import mir.stat.internal.fp_beta: betaTail;
+    import mir.stat.distribution.internal.fp_beta: betaTail;
     return betaTail!true(x, alpha, beta);
 }
 
@@ -793,7 +793,7 @@ T betaInvCDF(T)(const T p, const T alpha, const T beta)
     in (alpha.exponent != long.max && !alpha.sign && !!alpha.coefficient)
     in (beta.exponent != long.max && !beta.sign && !!beta.coefficient)
 {
-    import mir.stat.internal.fp_beta: betaQuantile;
+    import mir.stat.distribution.internal.fp_beta: betaQuantile;
     return betaQuantile(p, alpha, beta);
 }
 
@@ -956,7 +956,7 @@ T betaLPDF(T)(const T x, const T alpha, const T beta)
     in (alpha.exponent != long.max && !alpha.sign && !!alpha.coefficient)
     in (beta.exponent != long.max && !beta.sign && !!beta.coefficient)
 {
-    import mir.stat.internal.fp_beta: betaDensity;
+    import mir.stat.distribution.internal.fp_beta: betaDensity;
     return betaDensity!true(x, alpha, beta);
 }
 

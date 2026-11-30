@@ -31,8 +31,8 @@ Copyright: 2022-3 Mir Stat Authors.
 module mir.stat.distribution.generalized_pareto;
 
 import mir.bignum.fp: Fp;
-import mir.stat.internal.fp_generalized_pareto: supported;
-import mir.stat.internal.fp_location_scale: position;
+import mir.stat.distribution.internal.fp_generalized_pareto: supported;
+import mir.stat.distribution.internal.fp_location_scale: position;
 import mir.internal.utility: isFloatingPoint;
 import mir.stat.internal.shape_transform: log1pScaled, expm1Scaled;
 import mir.stat.internal.standardize: standardize, logDistance;
@@ -225,7 +225,7 @@ T generalizedParetoPDF(T)(const T x, const T mu, const T sigma, const T xi)
     in (!mu.isSpecial && !xi.isSpecial && !sigma.isSpecial && !sigma.sign && !!sigma.coefficient)
     in (supported(x, mu, sigma, xi))
 {
-    import mir.stat.internal.fp_generalized_pareto: paretoDensity;
+    import mir.stat.distribution.internal.fp_generalized_pareto: paretoDensity;
     return paretoDensity!false(x, mu, sigma, xi);
 }
 
@@ -314,7 +314,7 @@ T generalizedParetoCDF(T)(const T x, const T mu, const T sigma, const T xi)
     in (x >= mu, "x must be greater than or equal to mu")
     in (xi >= 0 || (xi < 0 && x <= (mu - sigma / xi)), "if xi is less than zero, x must be less than mu - sigma / xi")
 {
-    import mir.stat.internal.one_minus_exp: oneMinusExpNeg;
+    import mir.stat.distribution.internal.one_minus_exp: oneMinusExpNeg;
 
     const T z = standardize(x, mu, sigma);
     if (z == T.infinity && xi > 0 && x <= T.max && mu >= -T.max)
@@ -358,7 +358,7 @@ T generalizedParetoCDF(T)(const T x, const T mu, const T sigma, const T xi)
     in (!mu.isSpecial && !xi.isSpecial && !sigma.isSpecial && !sigma.sign && !!sigma.coefficient)
     in (supported(x, mu, sigma, xi))
 {
-    import mir.stat.internal.fp_generalized_pareto: paretoTail;
+    import mir.stat.distribution.internal.fp_generalized_pareto: paretoTail;
     return paretoTail!false(x, mu, sigma, xi);
 }
 
@@ -491,7 +491,7 @@ T generalizedParetoCCDF(T)(const T x, const T mu, const T sigma, const T xi)
     in (!mu.isSpecial && !xi.isSpecial && !sigma.isSpecial && !sigma.sign && !!sigma.coefficient)
     in (supported(x, mu, sigma, xi))
 {
-    import mir.stat.internal.fp_generalized_pareto: paretoTail;
+    import mir.stat.distribution.internal.fp_generalized_pareto: paretoTail;
     return paretoTail!true(x, mu, sigma, xi);
 }
 
@@ -585,7 +585,7 @@ T generalizedParetoInvCDF(T)(const T p, const T mu, const T sigma, const T xi)
     in (p <= 1, "p must be less than or equal to 1")
     in (sigma > 0, "sigma must be greater than zero")
 {
-    import mir.stat.internal.neg_log1m: negLog1m;
+    import mir.stat.distribution.internal.neg_log1m: negLog1m;
 
     return mu + sigma * expm1Scaled(negLog1m(p), xi);
 }
@@ -622,7 +622,7 @@ T generalizedParetoInvCDF(T)(const T p, const T mu, const T sigma, const T xi)
     in (!mu.isSpecial && !xi.isSpecial && !sigma.isSpecial && !sigma.sign && !!sigma.coefficient)
     in (!p.isSpecial && position(p, T(0)) >= 0 && position(p, T(1)) <= 0)
 {
-    import mir.stat.internal.fp_generalized_pareto: paretoQuantile;
+    import mir.stat.distribution.internal.fp_generalized_pareto: paretoQuantile;
     return paretoQuantile(p, mu, sigma, xi);
 }
 
@@ -910,7 +910,7 @@ T generalizedParetoLPDF(T)(const T x, const T mu, const T sigma, const T xi)
     in (!mu.isSpecial && !xi.isSpecial && !sigma.isSpecial && !sigma.sign && !!sigma.coefficient)
     in (supported(x, mu, sigma, xi))
 {
-    import mir.stat.internal.fp_generalized_pareto: paretoDensity;
+    import mir.stat.distribution.internal.fp_generalized_pareto: paretoDensity;
     return paretoDensity!true(x, mu, sigma, xi);
 }
 

@@ -22,7 +22,7 @@ Copyright: 2023 Mir Stat Authors.
 module mir.stat.distribution.logistic;
 
 import mir.bignum.fp: Fp;
-import mir.stat.internal.fp_probability: fpProbabilityValid;
+import mir.stat.distribution.internal.fp_probability: fpProbabilityValid;
 import mir.stat.internal.standardize: standardize;
 
 import mir.internal.utility: isFloatingPoint;
@@ -256,7 +256,7 @@ T logisticPDF(T)(const T x, const T location, const T scale)
     in (!location.isSpecial, "location must be finite")
     in (!scale.isSpecial && !scale.sign && !!scale.coefficient, "scale must be finite and positive")
 {
-    import mir.stat.internal.fp_logistic: logisticDensity;
+    import mir.stat.distribution.internal.fp_logistic: logisticDensity;
     return logisticDensity(x, location, scale);
 }
 
@@ -429,7 +429,7 @@ T logisticCDF(T)(const T x, const T location, const T scale)
     in (!location.isSpecial, "location must be finite")
     in (!scale.isSpecial && !scale.sign && !!scale.coefficient, "scale must be finite and positive")
 {
-    import mir.stat.internal.fp_logistic: logisticTail;
+    import mir.stat.distribution.internal.fp_logistic: logisticTail;
     return logisticTail!false(x, location, scale);
 }
 
@@ -582,7 +582,7 @@ T logisticCCDF(T)(const T x, const T location, const T scale)
     in (!location.isSpecial, "location must be finite")
     in (!scale.isSpecial && !scale.sign && !!scale.coefficient, "scale must be finite and positive")
 {
-    import mir.stat.internal.fp_logistic: logisticTail;
+    import mir.stat.distribution.internal.fp_logistic: logisticTail;
     return logisticTail!true(x, location, scale);
 }
 
@@ -797,7 +797,7 @@ T logisticInvCDF(T)(const T p, const T location, const T scale)
     in (!location.isSpecial, "location must be finite")
     in (!scale.isSpecial && !scale.sign && !!scale.coefficient, "scale must be finite and positive")
 {
-    import mir.stat.internal.fp_logistic: logisticQuantile;
+    import mir.stat.distribution.internal.fp_logistic: logisticQuantile;
     return logisticQuantile(p, location, scale);
 }
 
@@ -1031,7 +1031,7 @@ T logisticLPDF(T)(const T x, const T location, const T scale)
     in (!location.isSpecial, "location must be finite")
     in (!scale.isSpecial && !scale.sign && !!scale.coefficient, "scale must be finite and positive")
 {
-    import mir.stat.internal.fp_logistic: logisticLogDensity;
+    import mir.stat.distribution.internal.fp_logistic: logisticLogDensity;
     return logisticLogDensity(x, location, scale);
 }
 

@@ -170,7 +170,7 @@ T exponentialPDF(T)(const T x, const T lambda)
     in (validRate(lambda), "lambda must be finite and positive")
     in (validObservation(x), "x must be nonnegative")
 {
-    import mir.stat.internal.fp_exponential: exponentialDecay;
+    import mir.stat.distribution.internal.fp_exponential: exponentialDecay;
     return exponentialDecay!true(x, lambda);
 }
 
@@ -300,7 +300,7 @@ T exponentialCDF(T)(const T x, const T lambda)
     in (validRate(lambda), "lambda must be finite and positive")
     in (validObservation(x), "x must be nonnegative")
 {
-    import mir.stat.internal.fp_exponential: exponentialLower;
+    import mir.stat.distribution.internal.fp_exponential: exponentialLower;
     return exponentialLower(x, lambda);
 }
 
@@ -410,7 +410,7 @@ T exponentialCCDF(T)(const T x, const T lambda)
     in (validRate(lambda), "lambda must be finite and positive")
     in (validObservation(x), "x must be nonnegative")
 {
-    import mir.stat.internal.fp_exponential: exponentialDecay;
+    import mir.stat.distribution.internal.fp_exponential: exponentialDecay;
     return exponentialDecay!false(x, lambda);
 }
 
@@ -528,7 +528,7 @@ T exponentialInvCDF(T)(const T p, const T lambda)
     in (validRate(lambda), "lambda must be finite and positive")
     in (validQuantileProbability(p), "p must be in [0, 1)")
 {
-    import mir.stat.internal.fp_exponential: exponentialQuantile;
+    import mir.stat.distribution.internal.fp_exponential: exponentialQuantile;
     return exponentialQuantile(p, lambda);
 }
 
@@ -654,7 +654,7 @@ T exponentialLPDF(T)(const T x, const T lambda)
     in (validRate(lambda), "lambda must be finite and positive")
     in (validObservation(x), "x must be nonnegative")
 {
-    import mir.stat.internal.fp_exponential: exponentialLogDensity;
+    import mir.stat.distribution.internal.fp_exponential: exponentialLogDensity;
     return exponentialLogDensity(x, lambda);
 }
 
@@ -721,7 +721,7 @@ private bool validRate(uint bits)(Fp!bits rate) @safe pure nothrow @nogc
 
 private bool validQuantileProbability(uint bits)(Fp!bits p) @safe pure nothrow @nogc
 {
-    import mir.stat.internal.fp_probability: fpProbabilityValid, fpProbabilityLess;
+    import mir.stat.distribution.internal.fp_probability: fpProbabilityValid, fpProbabilityLess;
     return fpProbabilityValid(p) && fpProbabilityLess(p, Fp!bits(1));
 }
 

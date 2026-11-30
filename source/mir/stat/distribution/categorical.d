@@ -55,8 +55,8 @@ import mir.math.sum: elementType, sumType, sum;
 import mir.ndslice.slice: Slice, SliceKind;
 import std.traits: CommonType, Unqual;
 import mir.bignum.fp: Fp;
-import mir.stat.internal.fp_probability: fpProbabilityValid;
-import mir.stat.internal.fp_categorical: categoricalSum, categoricalInverse, categoricalValid;
+import mir.stat.distribution.internal.fp_probability: fpProbabilityValid;
+import mir.stat.distribution.internal.fp_categorical: categoricalSum, categoricalInverse, categoricalValid;
 
 /++
 Computes the Categorical probability mass function (PMF).
@@ -599,9 +599,9 @@ Unqual!(elementType!(Slice!(Iterator, 1, kind))) categoricalLPMF(Iterator, Slice
     enum bits = typeof(elementType!(typeof(p)).init.coefficient).sizeof * 8;
     alias T = Unqual!(elementType!(typeof(p)));
     if (!p[x].coefficient) return T(true, long.max, typeof(T.init.coefficient).init);
-    import mir.stat.internal.fp_probability: fpProbabilityLess;
+    import mir.stat.distribution.internal.fp_probability: fpProbabilityLess;
     if (!fpProbabilityLess(p[x], T(1))) return T(0);
-    import mir.stat.internal.fp_probability_log: ProbabilityLog;
+    import mir.stat.distribution.internal.fp_probability_log: ProbabilityLog;
     auto result = ProbabilityLog!bits.probability(p[x]).finish!bits;
     result.sign = !!result.coefficient;
     return result;

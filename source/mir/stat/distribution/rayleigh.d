@@ -25,7 +25,7 @@ module mir.stat.distribution.rayleigh;
 
 import mir.internal.utility: isFloatingPoint;
 import mir.bignum.fp: Fp;
-import mir.stat.internal.fp_probability: fpProbabilityValid;
+import mir.stat.distribution.internal.fp_probability: fpProbabilityValid;
 
 /++
 Computes the Rayleigh probability density function (PDF).
@@ -175,7 +175,7 @@ T rayleighPDF(T)(const T x, const T scale)
     in (validScale(scale), "scale must be finite and positive")
     in (validObservation(x), "x must be nonnegative")
 {
-    import mir.stat.internal.fp_rayleigh: rayleighDensity;
+    import mir.stat.distribution.internal.fp_rayleigh: rayleighDensity;
     return rayleighDensity(x, scale);
 }
 
@@ -235,7 +235,7 @@ See_also:
 T rayleighCDF(T)(const T x)
     if (isFloatingPoint!T)
 {
-    import mir.stat.internal.one_minus_exp: oneMinusExpNeg;
+    import mir.stat.distribution.internal.one_minus_exp: oneMinusExpNeg;
 
     return oneMinusExpNeg(0.5 * x * x);
 }
@@ -330,7 +330,7 @@ T rayleighCDF(T)(const T x, const T scale)
     in (validScale(scale), "scale must be finite and positive")
     in (validObservation(x), "x must be nonnegative")
 {
-    import mir.stat.internal.fp_rayleigh: rayleighTail;
+    import mir.stat.distribution.internal.fp_rayleigh: rayleighTail;
     return rayleighTail!false(x, scale);
 }
 
@@ -489,7 +489,7 @@ T rayleighCCDF(T)(const T x, const T scale)
     in (validScale(scale), "scale must be finite and positive")
     in (validObservation(x), "x must be nonnegative")
 {
-    import mir.stat.internal.fp_rayleigh: rayleighTail;
+    import mir.stat.distribution.internal.fp_rayleigh: rayleighTail;
     return rayleighTail!true(x, scale);
 }
 
@@ -547,7 +547,7 @@ T rayleighInvCDF(T)(const T p)
     in (p <= 1, "p must be less than or equal to 1")
 {
     import mir.math.common: sqrt;
-    import mir.stat.internal.neg_log1m: negLog1m;
+    import mir.stat.distribution.internal.neg_log1m: negLog1m;
 
     return sqrt(2 * negLog1m(p));
 }
@@ -649,7 +649,7 @@ T rayleighInvCDF(T)(const T p, const T scale)
     in (validScale(scale), "scale must be finite and positive")
     in (fpProbabilityValid(p), "p must be in [0, 1]")
 {
-    import mir.stat.internal.fp_rayleigh: rayleighQuantile;
+    import mir.stat.distribution.internal.fp_rayleigh: rayleighQuantile;
     return rayleighQuantile(p, scale);
 }
 
@@ -826,7 +826,7 @@ T rayleighLPDF(T)(const T x, const T scale)
     in (validScale(scale), "scale must be finite and positive")
     in (validObservation(x), "x must be nonnegative")
 {
-    import mir.stat.internal.fp_rayleigh: rayleighLogDensity;
+    import mir.stat.distribution.internal.fp_rayleigh: rayleighLogDensity;
     return rayleighLogDensity(x, scale);
 }
 

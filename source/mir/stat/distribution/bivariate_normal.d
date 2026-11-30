@@ -32,7 +32,7 @@ private import mir.math.constant: PI;
 private import mir.stat.constant: LOGSQRT2PI;
 private import mir.stat.internal.linearAlgebra.types: asView, Element, vector;
 private import mir.bignum.fp: Fp;
-private import mir.stat.internal.fp_bivariate_normal: BivariateNormal;
+private import mir.stat.distribution.internal.fp_bivariate_normal: BivariateNormal;
 private import mir.stat.distribution.normal: normalCDF;
 
 @safe pure nothrow @nogc:
@@ -666,7 +666,7 @@ Element!L bivariateStandardNormalRectangleProbability(L, U, R)(
     in (lower.length == 2 && upper.length == 2)
     in (cast(Element!L)rho >= -1 && cast(Element!L)rho <= 1)
 {
-    import mir.stat.internal.bivariate_normal_rectangle: rectangleEstimate;
+    import mir.stat.distribution.internal.bivariate_normal_rectangle: rectangleEstimate;
     alias T = Element!L;
     static if (is(T == float)) alias W = double;
     else alias W = T;
@@ -843,7 +843,7 @@ Element!L bivariateNormalRectangleProbability(L, U, M, S, R)(scope auto ref L lo
     in (lower.length == 2 && upper.length == 2 && mean.length == 2 && stdDev.length == 2)
     in (cast(Element!L)rho >= -1 && cast(Element!L)rho <= 1)
 {
-    import mir.stat.internal.bivariate_normal_rectangle: originalRectangleProbability;
+    import mir.stat.distribution.internal.bivariate_normal_rectangle: originalRectangleProbability;
     alias T = Element!L;
     static if (is(T == float)) alias W = double;
     else alias W = T;
@@ -1117,7 +1117,7 @@ private auto fpCoordinates(P, M, S)(scope auto ref P point, scope auto ref M mea
 
 private bool orderedBounds(T)(T lo, T hi)
 {
-    import mir.stat.internal.fp_location_scale: position;
+    import mir.stat.distribution.internal.fp_location_scale: position;
     if (lo.isNaN || hi.isNaN) return true;
     if (lo.isInfinity) return lo.sign || (hi.isInfinity && !hi.sign);
     if (hi.isInfinity) return !hi.sign;

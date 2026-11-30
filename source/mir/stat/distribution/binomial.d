@@ -32,7 +32,7 @@ Copyright: 2022-3 Mir Stat Authors.
 module mir.stat.distribution.binomial;
 
 import mir.bignum.fp: Fp;
-import mir.stat.internal.fp_probability: fpProbabilityValid;
+import mir.stat.distribution.internal.fp_probability: fpProbabilityValid;
 import mir.internal.utility: isFloatingPoint;
 import mir.stat.distribution.poisson: PoissonAlgo;
 
@@ -451,7 +451,7 @@ T fp_binomialPMF(T)(const size_t k, const size_t n, const T p)
     in (fpProbabilityValid(p), "p must be finite and between zero and one")
 {
     import mir.math.internal.fp_powi: fp_powi;
-    import mir.stat.internal.fp_probability: fpProbabilityComplement, fpProbabilityCoefficient;
+    import mir.stat.distribution.internal.fp_probability: fpProbabilityComplement, fpProbabilityCoefficient;
     enum bits = typeof(p.coefficient).sizeof * 8;
 
     if (n == 0)
@@ -469,7 +469,7 @@ T fp_binomialPMF(T)(const size_t k, const size_t n, const T p)
             return T(1);
         if (k > 1)
             return T(0);
-        import mir.stat.internal.fp_binomial_tails: roundedBinomialProductBelow;
+        import mir.stat.distribution.internal.fp_binomial_tails: roundedBinomialProductBelow;
         return roundedBinomialProductBelow(n, p);
     }
     // Keep the extra precision through the entire expression, including the
@@ -911,7 +911,7 @@ BinomialTailResult!T binomialTailsChecked(T)(size_t k, size_t n, const T p,
     in (k <= n, "k must be less than or equal to n")
     in (fpProbabilityValid(p), "p must be finite and between zero and one")
 {
-    import mir.stat.internal.fp_binomial_tails: exactBinomialTails;
+    import mir.stat.distribution.internal.fp_binomial_tails: exactBinomialTails;
     return exactBinomialTails(k, n, p, maxTerms, maxScale);
 }
 
@@ -1339,7 +1339,7 @@ bool binomialExactQuantileReached(T)(size_t k, size_t n, T p, T q,
 {
     import mir.bignum.fixed: UInt;
     import mir.bignum.integer: BigInt;
-    import mir.stat.internal.fp_probability: splitBinaryProbability;
+    import mir.stat.distribution.internal.fp_probability: splitBinaryProbability;
 
     enum maxBits = 8192;
     alias Integer = BigInt!(2 * maxBits / 64);
@@ -1481,7 +1481,7 @@ BinomialInverseResult binomialInvCDFChecked(uint bits)(
     in (fpProbabilityValid(q), "q must be a finite probability in [0,1]")
     in (fpProbabilityValid(p), "p must be a finite probability in [0,1]")
 {
-    import mir.stat.internal.fp_binomial_tails: exactBinomialInverse;
+    import mir.stat.distribution.internal.fp_binomial_tails: exactBinomialInverse;
     return exactBinomialInverse(q, n, p, maxTerms, maxScale);
 }
 
@@ -2216,14 +2216,14 @@ T binomialLPMF(T)(const size_t k, const size_t n, const T p)
     in (k <= n, "k must be less than or equal to n")
     in (fpProbabilityValid(p), "p must be a finite probability in [0, 1]")
 {
-    import mir.stat.internal.fp_probability: fpProbabilityLess;
+    import mir.stat.distribution.internal.fp_probability: fpProbabilityLess;
     if (!n) return T(0);
     if (!p.coefficient) return T(k ? -double.infinity : 0);
     if (!fpProbabilityLess(p,T(1))) return T(k == n ? 0 : -double.infinity);
     enum bits = typeof(T.init.coefficient).sizeof * 8;
     if (!k || k == n)
     {
-        import mir.stat.internal.fp_probability_log: ProbabilityLog;
+        import mir.stat.distribution.internal.fp_probability_log: ProbabilityLog;
         alias L = ProbabilityLog!bits;
         // Keep the exponent separate so tiny log(1-p) survives multiplication
         // by the full count, including when p is an Fp subnormal.
@@ -2243,7 +2243,7 @@ T binomialLPMF(T)(const size_t k, const size_t n, const T p)
         result.sign = true;
         return result;
     }
-    import mir.stat.internal.fp_binomial_log: BinomialLog;
+    import mir.stat.distribution.internal.fp_binomial_log: BinomialLog;
     return BinomialLog!bits.mass(k,n,p);
 }
 
@@ -2696,7 +2696,7 @@ version(mir_stat_test)
         assert(binomialTailsChecked(2048, 4096, half, 0, 0).status == BinomialTailStatus.workLimit);
         // At even n the median CDF exceeds half; the previous CDF is below it.
         foreach (n; [size_t(2), size_t(3)]) {
-            import mir.stat.internal.fp_probability: fpProbabilityLess;
+            import mir.stat.distribution.internal.fp_probability: fpProbabilityLess;
             const prior = binomialTailsChecked(n / 2 - 1, n, half);
             const current = binomialTailsChecked(n / 2, n, half);
             assert(prior.status == BinomialTailStatus.found && current.status == BinomialTailStatus.found);

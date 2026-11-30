@@ -33,7 +33,7 @@ Copyright: 2022-3 Mir Stat Authors.
 module mir.stat.distribution.log_normal;
 
 import mir.bignum.fp: Fp;
-import mir.stat.internal.fp_probability: fpProbabilityValid;
+import mir.stat.distribution.internal.fp_probability: fpProbabilityValid;
 import mir.internal.utility: isFloatingPoint;
 
 /++
@@ -201,7 +201,7 @@ T logNormalPDF(T)(const T x, const T mean, const T stdDev)
     in (!x.isNaN && (!x.sign || (!x.isSpecial && !x.coefficient)))
     in (!mean.isSpecial && !stdDev.isSpecial && !stdDev.sign && !!stdDev.coefficient)
 {
-    import mir.stat.internal.fp_log_normal: logNormalDensity;
+    import mir.stat.distribution.internal.fp_log_normal: logNormalDensity;
     return logNormalDensity!false(x, mean, stdDev);
 }
 
@@ -371,7 +371,7 @@ T logNormalCDF(T)(const T x, const T mean, const T stdDev)
     in (!x.isNaN && (!x.sign || (!x.isSpecial && !x.coefficient)))
     in (!mean.isSpecial && !stdDev.isSpecial && !stdDev.sign && !!stdDev.coefficient)
 {
-    import mir.stat.internal.fp_log_normal: logNormalTail;
+    import mir.stat.distribution.internal.fp_log_normal: logNormalTail;
     return logNormalTail!false(x, mean, stdDev);
 }
 
@@ -548,7 +548,7 @@ T logNormalCCDF(T)(const T x, const T mean, const T stdDev)
     in (!x.isNaN && (!x.sign || (!x.isSpecial && !x.coefficient)))
     in (!mean.isSpecial && !stdDev.isSpecial && !stdDev.sign && !!stdDev.coefficient)
 {
-    import mir.stat.internal.fp_log_normal: logNormalTail;
+    import mir.stat.distribution.internal.fp_log_normal: logNormalTail;
     return logNormalTail!true(x, mean, stdDev);
 }
 
@@ -723,7 +723,7 @@ T logNormalInvCDF(T)(const T p, const T mean, const T stdDev)
     in (fpProbabilityValid(p))
     in (!mean.isSpecial && !stdDev.isSpecial && !stdDev.sign && !!stdDev.coefficient)
 {
-    import mir.stat.internal.fp_log_normal: logNormalQuantile;
+    import mir.stat.distribution.internal.fp_log_normal: logNormalQuantile;
     return logNormalQuantile(p, mean, stdDev);
 }
 
@@ -970,7 +970,7 @@ T logNormalLPDF(T)(const T x, const T mean, const T stdDev)
     in (!x.isNaN && (!x.sign || (!x.isSpecial && !x.coefficient)))
     in (!mean.isSpecial && !stdDev.isSpecial && !stdDev.sign && !!stdDev.coefficient)
 {
-    import mir.stat.internal.fp_log_normal: logNormalDensity;
+    import mir.stat.distribution.internal.fp_log_normal: logNormalDensity;
     return logNormalDensity!true(x, mean, stdDev);
 }
 

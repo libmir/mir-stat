@@ -27,7 +27,7 @@ version(mir_stat_test) version = mir_stat_test_gamma_integer_shape;
 
 import mir.internal.utility: isFloatingPoint;
 import mir.bignum.fp: Fp;
-private import mir.stat.internal.fp_probability: fpProbabilityValid;
+private import mir.stat.distribution.internal.fp_probability: fpProbabilityValid;
 
 /++
 Computes the gamma probability density function (PDF).
@@ -74,7 +74,7 @@ T gammaPDF(T)(const T x, const T shape, const T scale = 1)
     in (scale > 0, "scale must be greater than zero")
 {
     import mir.math.common: exp, pow, log, fabs;
-    import mir.stat.internal.gamma: centeredGammaLPDF;
+    import mir.stat.distribution.internal.gamma: centeredGammaLPDF;
     import std.mathspecial: gamma, logGamma;
     
     if (x == 0) {
@@ -114,7 +114,7 @@ T gammaPDF(T)(const T x, const size_t shape, const T scale = 1)
     in (scale > 0, "scale must be greater than zero")
 {
     import mir.math.common: exp, log, pow, fabs;
-    import mir.stat.internal.gamma: centeredGammaLPDF;
+    import mir.stat.distribution.internal.gamma: centeredGammaLPDF;
     import mir.math.numeric: factorial;
     import mir.math.internal.log_binomial: logFactorial;
 
@@ -246,7 +246,7 @@ T gammaPDF(T)(const T x, const T shape, const T scale = T(1))
     in (!shape.sign && !!shape.coefficient && shape.exponent != long.max, "shape must be finite and positive")
     in (!scale.sign && !!scale.coefficient && scale.exponent != long.max, "scale must be finite and positive")
 {
-    import mir.stat.internal.fp_gamma: gammaDensity;
+    import mir.stat.distribution.internal.fp_gamma: gammaDensity;
     return gammaDensity!false(x, shape, scale);
 }
 
@@ -426,7 +426,7 @@ T gammaCDF(T)(const T x, const T shape, const T scale = T(1))
     in (!shape.sign && !!shape.coefficient && shape.exponent != long.max, "shape must be finite and positive")
     in (!scale.sign && !!scale.coefficient && scale.exponent != long.max, "scale must be finite and positive")
 {
-    import mir.stat.internal.fp_gamma: gammaTail;
+    import mir.stat.distribution.internal.fp_gamma: gammaTail;
     return gammaTail!false(x, shape, scale);
 }
 
@@ -579,7 +579,7 @@ T gammaCCDF(T)(const T x, const T shape, const T scale = T(1))
     in (!shape.sign && !!shape.coefficient && shape.exponent != long.max, "shape must be finite and positive")
     in (!scale.sign && !!scale.coefficient && scale.exponent != long.max, "scale must be finite and positive")
 {
-    import mir.stat.internal.fp_gamma: gammaTail;
+    import mir.stat.distribution.internal.fp_gamma: gammaTail;
     return gammaTail!true(x, shape, scale);
 }
 
@@ -973,7 +973,7 @@ T gammaInvCDF(T)(const T p, const T shape, const T scale = T(1))
     in (!shape.sign && !!shape.coefficient && shape.exponent != long.max, "shape must be finite and positive")
     in (!scale.sign && !!scale.coefficient && scale.exponent != long.max, "scale must be finite and positive")
 {
-    import mir.stat.internal.fp_gamma: gammaQuantile;
+    import mir.stat.distribution.internal.fp_gamma: gammaQuantile;
     return gammaQuantile(p, shape, scale);
 }
 
@@ -1070,7 +1070,7 @@ T gammaLPDF(T)(const T x, const T shape, const T scale = 1)
     in (scale > 0, "scale must be greater than zero")
 {
     import mir.math.common: log, fabs;
-    import mir.stat.internal.gamma: centeredGammaLPDF;
+    import mir.stat.distribution.internal.gamma: centeredGammaLPDF;
     import std.mathspecial: logGamma;
 
     if (x == 0) {
@@ -1102,7 +1102,7 @@ T gammaLPDF(T)(const T x, const size_t shape, const T scale = 1)
     in (scale > 0, "scale must be greater than zero")
 {
     import mir.math.common: log, fabs;
-    import mir.stat.internal.gamma: centeredGammaLPDF;
+    import mir.stat.distribution.internal.gamma: centeredGammaLPDF;
     import mir.stat.distribution.poisson: poissonLPMF;
 
     if (x == 0) {
@@ -1195,7 +1195,7 @@ T gammaLPDF(T)(const T x, const T shape, const T scale = T(1))
     in (!shape.sign && !!shape.coefficient && shape.exponent != long.max, "shape must be finite and positive")
     in (!scale.sign && !!scale.coefficient && scale.exponent != long.max, "scale must be finite and positive")
 {
-    import mir.stat.internal.fp_gamma: gammaDensity;
+    import mir.stat.distribution.internal.fp_gamma: gammaDensity;
     return gammaDensity!true(x, shape, scale);
 }
 

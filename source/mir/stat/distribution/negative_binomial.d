@@ -34,7 +34,7 @@ Copyright: 2022-3 Mir Stat Authors.
 module mir.stat.distribution.negative_binomial;
 
 import mir.bignum.fp: Fp;
-import mir.stat.internal.fp_probability: fpProbabilityValid, fpProbabilityComplement;
+import mir.stat.distribution.internal.fp_probability: fpProbabilityValid, fpProbabilityComplement;
 import mir.internal.utility: isFloatingPoint;
 
 /++
@@ -194,7 +194,7 @@ T negativeBinomialPMF(T)(const size_t k, const size_t r, const T p)
     in (r > 0, "number of successes must be larger than zero")
     in (fpProbabilityValid(p), "p must be finite and between zero and one")
 {
-    import mir.stat.internal.fp_probability: fpNegativeBinomial;
+    import mir.stat.distribution.internal.fp_probability: fpNegativeBinomial;
     return fpNegativeBinomial(k, r, p);
 }
 
@@ -418,7 +418,7 @@ NegativeBinomialTailResult!T negativeBinomialTailsChecked(T)(size_t k, size_t r,
     in (r > 0, "number of successes must be larger than zero")
     in (fpProbabilityValid(p), "p must be finite and between zero and one")
 {
-    import mir.stat.internal.fp_probability: fpProbabilityLess;
+    import mir.stat.distribution.internal.fp_probability: fpProbabilityLess;
     import mir.stat.distribution.binomial: binomialTailsChecked, BinomialTailStatus;
     alias Result = NegativeBinomialTailResult!T;
     enum found = NegativeBinomialTailStatus.found;
@@ -686,7 +686,7 @@ T negativeBinomialCCDF(T)(const size_t k, const size_t r, const T p)
     in (p <= 1, "p must be less than or equal to 1")
 {
     import mir.math.common: log;
-    import mir.stat.internal.one_minus_exp: oneMinusExpNeg;
+    import mir.stat.distribution.internal.one_minus_exp: oneMinusExpNeg;
     import std.mathspecial: betaIncomplete;
 
     if (p == 0 || p == 1)
@@ -851,7 +851,7 @@ NegativeBinomialInverseResult negativeBinomialInvCDFChecked(uint bits)(
     in (fpProbabilityValid(q), "q must be a finite probability in [0,1]")
     in (fpProbabilityValid(p), "p must be a finite probability in [0,1]")
 {
-    import mir.stat.internal.fp_binomial_tails: exactNegativeBinomialInverse;
+    import mir.stat.distribution.internal.fp_binomial_tails: exactNegativeBinomialInverse;
     return exactNegativeBinomialInverse(q, r, p, maxTerms, maxScale);
 }
 
@@ -1310,8 +1310,8 @@ T negativeBinomialLPMF(T)(const size_t k, const size_t r, const T p)
 {
     import mir.stat.distribution.geometric: geometricLPMF;
     import mir.stat.distribution.binomial: binomialLPMF;
-    import mir.stat.internal.fp_binomial_log: BinomialLog;
-    import mir.stat.internal.fp_probability: fpProbabilityLess;
+    import mir.stat.distribution.internal.fp_binomial_log: BinomialLog;
+    import mir.stat.distribution.internal.fp_probability: fpProbabilityLess;
 
     if (r == 1) return geometricLPMF(k,p);
     if (k == 0) return binomialLPMF(r,r,p); // All r trials succeed.

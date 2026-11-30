@@ -22,7 +22,7 @@ Copyright: 2022-3 Mir Stat Authors.
 module mir.stat.distribution.pareto;
 
 import mir.bignum.fp: Fp;
-import mir.stat.internal.fp_probability: fpProbabilityLess, fpProbabilityValid;
+import mir.stat.distribution.internal.fp_probability: fpProbabilityLess, fpProbabilityValid;
 import mir.internal.utility: isFloatingPoint;
 
 /++
@@ -143,7 +143,7 @@ T paretoPDF(T)(const T x, const T xMin, const T alpha)
     in (validParameter(alpha), "alpha must be finite and positive")
     in (!x.isNaN && !x.sign && (x.isInfinity || !fpProbabilityLess(x, xMin)), "x must be at least xMin")
 {
-    import mir.stat.internal.fp_pareto: paretoDensity;
+    import mir.stat.distribution.internal.fp_pareto: paretoDensity;
     return paretoDensity(x, xMin, alpha);
 }
 
@@ -240,7 +240,7 @@ T paretoCDF(T)(const T x, const T xMin, const T alpha)
     in (xMin > 0, "xMin must be greater than zero")
     in (alpha > 0, "alpha must be greater than zero")
 {
-    import mir.stat.internal.one_minus_exp: oneMinusExpNeg;
+    import mir.stat.distribution.internal.one_minus_exp: oneMinusExpNeg;
 
     return oneMinusExpNeg(alpha * paretoLogRatio(x, xMin));
 }
@@ -276,7 +276,7 @@ T paretoCDF(T)(const T x, const T xMin, const T alpha)
     in (validParameter(alpha), "alpha must be finite and positive")
     in (!x.isNaN && !x.sign && (x.isInfinity || !fpProbabilityLess(x, xMin)), "x must be at least xMin")
 {
-    import mir.stat.internal.fp_pareto: paretoTail;
+    import mir.stat.distribution.internal.fp_pareto: paretoTail;
     return paretoTail!false(x, xMin, alpha);
 }
 
@@ -384,7 +384,7 @@ T paretoCCDF(T)(const T x, const T xMin, const T alpha)
     in (validParameter(alpha), "alpha must be finite and positive")
     in (!x.isNaN && !x.sign && (x.isInfinity || !fpProbabilityLess(x, xMin)), "x must be at least xMin")
 {
-    import mir.stat.internal.fp_pareto: paretoTail;
+    import mir.stat.distribution.internal.fp_pareto: paretoTail;
     return paretoTail!true(x, xMin, alpha);
 }
 
@@ -466,7 +466,7 @@ T paretoInvCDF(T)(const T p, const T xMin, const T alpha)
     in (alpha > 0, "alpha must be greater than zero")
 {
     import mir.math.common: exp, log;
-    import mir.stat.internal.neg_log1m: negLog1m;
+    import mir.stat.distribution.internal.neg_log1m: negLog1m;
 
     if (p == 0)
         return xMin;
@@ -509,7 +509,7 @@ T paretoInvCDF(T)(const T p, const T xMin, const T alpha)
     in (validParameter(alpha), "alpha must be finite and positive")
     in (fpProbabilityValid(p), "p must be in [0, 1]")
 {
-    import mir.stat.internal.fp_pareto: paretoQuantile;
+    import mir.stat.distribution.internal.fp_pareto: paretoQuantile;
     return paretoQuantile(p, xMin, alpha);
 }
 
@@ -626,7 +626,7 @@ T paretoLPDF(T)(const T x, const T xMin, const T alpha)
     in (validParameter(alpha), "alpha must be finite and positive")
     in (!x.isNaN && !x.sign && (x.isInfinity || !fpProbabilityLess(x, xMin)), "x must be at least xMin")
 {
-    import mir.stat.internal.fp_pareto: paretoLogDensity;
+    import mir.stat.distribution.internal.fp_pareto: paretoLogDensity;
     return paretoLogDensity(x, xMin, alpha);
 }
 
@@ -684,7 +684,7 @@ private @safe pure nothrow @nogc
 T paretoLogRatio(T)(const T x, const T xMin)
 {
     import mir.math.common: log;
-    import mir.stat.internal.neg_log1m: negLog1m;
+    import mir.stat.distribution.internal.neg_log1m: negLog1m;
     const T distance = x - xMin;
     if (distance <= xMin)
         return negLog1m(distance / x);

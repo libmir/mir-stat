@@ -590,7 +590,7 @@ version(mir_stat_test)
 private @safe pure nothrow @nogc
 T chi2CenteredLPDF(T)(const T x, const T k)
 {
-    import mir.stat.internal.gamma: centeredGammaLPDF;
+    import mir.stat.distribution.internal.gamma: centeredGammaLPDF;
     return centeredGammaLPDF(k * T(0.5), (x - k) / k,
         T(0.693147180559945309417232121458176568L));
 }

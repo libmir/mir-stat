@@ -602,8 +602,7 @@ Element!X mahalanobisWithWorkspace(Summation summation = Summation.kbn, X, C, M,
         vector!W && is(Element!X == Element!W) &&
         M.form != CovarianceRepresentation.covariance && summation == Summation.kbn)
 {
-    return impl.prepared!(false, M.form, M.triangle)(
-        x.asView, center.asView, metric.storage.asView, work.asView);
+    return impl.mahalanobisWithWorkspace!(M.form, M.triangle)(x, center, metric.storage, work);
 }
 
 /// Reuse a scratch vector with a prepared precision factor.
@@ -912,8 +911,7 @@ void mahalanobisBatchWithWorkspace(Summation summation = Summation.kbn, X, C, M,
         vector!R && matrix!W && is(Element!X == Element!R) && is(Element!X == Element!W) &&
         M.form != CovarianceRepresentation.covariance && summation != Summation.fast)
 {
-    impl.preparedBatch!(false, M.form, M.triangle, summation)(
-        x.asView, center.asView, metric.storage.asView, result.asView, work.asView);
+    impl.mahalanobisBatchWithWorkspace!(M.form, M.triangle, summation)(x, center, metric.storage, result, work);
 }
 
 /// Write one result per column using caller-owned scratch.

@@ -35,8 +35,8 @@ Copyright: 2022-3 Mir Stat Authors.
 module mir.stat.distribution.uniform;
 
 import mir.bignum.fp: Fp;
-import mir.stat.internal.fp_probability: fpProbabilityValid, fpProbabilityComplement;
-import mir.stat.internal.fp_uniform: uniformPointValid, uniformBoundsValid;
+import mir.stat.distribution.internal.fp_probability: fpProbabilityValid, fpProbabilityComplement;
+import mir.stat.distribution.internal.fp_uniform: uniformPointValid, uniformBoundsValid;
 import mir.internal.utility: isFloatingPoint;
 
 /++
@@ -105,7 +105,7 @@ T uniformPDF(T)(const T x, const T lower, const T upper = T(1))
     if (is(T == Fp!size, size_t size))
     in (uniformPointValid(x, lower, upper), "require finite lower <= x <= upper and lower < upper")
 {
-    import mir.stat.internal.fp_uniform: uniformRatio;
+    import mir.stat.distribution.internal.fp_uniform: uniformRatio;
     return uniformRatio(T(0), T(1), lower, upper);
 }
 
@@ -207,7 +207,7 @@ T uniformCDF(T)(const T x, const T lower, const T upper = T(1))
     if (is(T == Fp!size, size_t size))
     in (uniformPointValid(x, lower, upper), "require finite lower <= x <= upper and lower < upper")
 {
-    import mir.stat.internal.fp_uniform: uniformRatio;
+    import mir.stat.distribution.internal.fp_uniform: uniformRatio;
     return uniformRatio(lower, x, lower, upper);
 }
 
@@ -336,7 +336,7 @@ T uniformCCDF(T)(const T x, const T lower, const T upper = T(1))
     if (is(T == Fp!size, size_t size))
     in (uniformPointValid(x, lower, upper), "require finite lower <= x <= upper and lower < upper")
 {
-    import mir.stat.internal.fp_uniform: uniformRatio;
+    import mir.stat.distribution.internal.fp_uniform: uniformRatio;
     return uniformRatio(x, upper, lower, upper);
 }
 
@@ -477,7 +477,7 @@ T uniformInvCDF(T)(const T p, const T lower, const T upper = T(1))
     in (fpProbabilityValid(p), "p must be finite and in [0, 1]")
     in (uniformBoundsValid(lower, upper), "require finite lower < upper")
 {
-    import mir.stat.internal.fp_uniform: uniformQuantile;
+    import mir.stat.distribution.internal.fp_uniform: uniformQuantile;
     return uniformQuantile(p, lower, upper);
 }
 
@@ -619,7 +619,7 @@ T uniformLPDF(T)(const T x, const T lower, const T upper = T(1))
     if (is(T == Fp!size, size_t size))
     in (uniformPointValid(x, lower, upper), "require finite lower <= x <= upper and lower < upper")
 {
-    import mir.stat.internal.fp_uniform: uniformLogDensity;
+    import mir.stat.distribution.internal.fp_uniform: uniformLogDensity;
     return uniformLogDensity(lower, upper);
 }
 
