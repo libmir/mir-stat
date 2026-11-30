@@ -8067,6 +8067,10 @@ struct WeightedQuantileTable(Iterator, bool customAllocated = false,
     }
 }
 
+/// Owning table for repeated queries over occurrence counts.
+alias FrequencyQuantileTable(Iterator, bool customAllocated = false) =
+    WeightedQuantileTable!(Iterator, customAllocated, WeightInterpretation.frequency);
+
 /// Prepare once, then ask for several summaries with their usual defaults.
 @safe pure nothrow
 unittest
@@ -8088,13 +8092,25 @@ unittest
 {
     import mir.math.common: approxEqual;
     alias A = WeightedQuantileAlgo;
-    const table = weightedQuantileTable!(WeightInterpretation.frequency)([0, 10], [1, 3]);
+    const table = frequencyQuantileTable([0, 10], [1, 3]);
     // The represented sample is [0, 10, 10, 10], but only two rows are stored.
     assert(table.length == 2);
     assert(table.quantile(0.25) == 7.5);
     assert(table.quantile!(A.type8)(0.25).approxEqual(25.0 / 6));
     assert(table.median == 10);
     assert(table.interquartileRange == 2.5);
+}
+
+/++ Prepare a reusable expanded-sample quantile table.
+Params:
+    data = one-dimensional observations, finite wherever the count is positive
+    counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
+Returns:
+    A GC-managed table for read-only type 7 and type 8 queries over sorted rows and cumulative counts.
++/
+auto frequencyQuantileTable(Data, Counts)(scope auto ref Data data, scope auto ref Counts counts)
+{
+    return frequencyQuantileTableSortFirst(data, counts);
 }
 
 /++
@@ -8115,6 +8131,19 @@ auto weightedQuantileTable(WeightInterpretation interpretation = WeightInterpret
     return weightedQuantileTableSortFirst!interpretation(data, weights);
 }
 
+/++ Prepare a reusable expanded-sample quantile table.
+Params:
+    data = one-dimensional observations, finite wherever the count is positive
+    counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
+Returns:
+    A GC-managed table for read-only type 7 and type 8 queries over sorted rows and cumulative counts.
++/
+auto frequencyQuantileTableSortFirst(Data, Counts)(scope auto ref Data data, scope auto ref Counts counts)
+{
+    QuantileContext context;
+    return allocatedWeightedQuantileTable!(QuantileAllocation.gc, WeightInterpretation.frequency)(context, data, counts);
+}
+
 /++ Prepare sorted rows and cumulative weights for read-only scalar queries.
 Params:
     interpretation = relative (default) or frequency
@@ -8131,12 +8160,37 @@ auto weightedQuantileTableSortFirst(WeightInterpretation interpretation = Weight
     return allocatedWeightedQuantileTable!(QuantileAllocation.gc, interpretation)(context, data, weights);
 }
 
+/++ Prepare a reusable expanded-sample quantile table.
+Params:
+    data = one-dimensional observations, finite wherever the count is positive
+    counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
+Returns:
+    An owning reference-counted table for read-only type 7 and type 8 queries over sorted rows and cumulative counts.
++/
+auto rcFrequencyQuantileTable(Data, Counts)(scope auto ref Data data, scope auto ref Counts counts)
+{
+    return rcFrequencyQuantileTableSortFirst(data, counts);
+}
+
 /++ Like $(LREF weightedQuantileTable), using reference-counted storage.
 Use this variant for deterministic release without the garbage collector. +/
 auto rcWeightedQuantileTable(WeightInterpretation interpretation = WeightInterpretation.relative,
     Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
 {
     return rcWeightedQuantileTableSortFirst!interpretation(data, weights);
+}
+
+/++ Prepare a reusable expanded-sample quantile table.
+Params:
+    data = one-dimensional observations, finite wherever the count is positive
+    counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
+Returns:
+    An owning reference-counted table for read-only type 7 and type 8 queries over sorted rows and cumulative counts.
++/
+auto rcFrequencyQuantileTableSortFirst(Data, Counts)(scope auto ref Data data, scope auto ref Counts counts)
+{
+    QuantileContext context;
+    return allocatedWeightedQuantileTable!(QuantileAllocation.rc, WeightInterpretation.frequency)(context, data, counts);
 }
 
 /++ Prepare sorted rows and cumulative weights for read-only scalar queries.
@@ -8163,6 +8217,19 @@ auto rcWeightedQuantileTableSortFirst(WeightInterpretation interpretation = Weig
 }
 
 
+/++ Prepare a reusable expanded-sample quantile table.
+Params:
+    allocator = allocator for scratch and any batch result
+    data = one-dimensional observations, finite wherever the count is positive
+    counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
+Returns:
+    An owning custom-allocated table for read-only type 7 and type 8 queries over sorted rows and cumulative counts. Dispose once with the original allocator after all copies are finished.
++/
+auto makeFrequencyQuantileTable(Allocator, Data, Counts)(auto ref Allocator allocator, scope auto ref Data data, scope auto ref Counts counts)
+{
+    return makeFrequencyQuantileTableSortFirst(allocator, data, counts);
+}
+
 /++ Like $(LREF weightedQuantileTable), using a custom allocator.
 Use this variant for an arena, pool, or another allocation policy. The caller
 must release the table with `table.dispose(allocator)` when finished; copies
@@ -8174,6 +8241,19 @@ auto makeWeightedQuantileTable(WeightInterpretation interpretation = WeightInter
     scope auto ref Data data, scope auto ref Weights weights)
 {
     return makeWeightedQuantileTableSortFirst!interpretation(allocator, data, weights);
+}
+
+/++ Prepare a reusable expanded-sample quantile table.
+Params:
+    allocator = allocator for scratch and any batch result
+    data = one-dimensional observations, finite wherever the count is positive
+    counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
+Returns:
+    An owning custom-allocated table for read-only type 7 and type 8 queries over sorted rows and cumulative counts. Dispose once with the original allocator after all copies are finished.
++/
+auto makeFrequencyQuantileTableSortFirst(Allocator, Data, Counts)(auto ref Allocator allocator, scope auto ref Data data, scope auto ref Counts counts)
+{
+    return allocatedWeightedQuantileTable!(QuantileAllocation.custom, WeightInterpretation.frequency)(allocator, data, counts);
 }
 
 /++ Prepare sorted rows and cumulative weights for read-only scalar queries.
@@ -8293,6 +8373,19 @@ version(mir_stat_test)
 private enum weightedTableDefault(WeightInterpretation interpretation) =
     interpretation == WeightInterpretation.frequency ? WeightedQuantileAlgo.type7 : WeightedQuantileAlgo.inverseCDF;
 
+/++ Prepare a reusable expanded-sample quantile table.
+Params:
+    data = one-dimensional observations, finite wherever the count is positive; zeros with the same positive count must have the same sign
+    counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
+Returns:
+    A GC-managed table for mutable partition queries. Copies share rows and query progress.
++/
+auto frequencyQuantileTableByPartition(Data, Counts)(scope auto ref Data data, scope auto ref Counts counts)
+{
+    QuantileContext context;
+    return allocatePartitionTable!(QuantileAllocation.gc)(context, data, counts);
+}
+
 /++ Copy positive-count rows for repeated frequency queries. Each query partitions
 only the rows needed to locate its ranks. Copies share mutable query state.
 Params:
@@ -8300,7 +8393,7 @@ Params:
     data = finite one-dimensional observations wherever the paired count is positive.
         Zero observations with the same positive count must have the same sign.
     weights = equally many nonnegative whole-number counts with a positive total
-        within the frequency limit of $(LREF weightedQuantile)
+        within the limit documented by $(LREF frequencyQuantile)
 Returns:
     An owning GC-managed frequency table with mutable queries.
 +/
@@ -8308,8 +8401,7 @@ auto weightedQuantileTableByPartition(WeightInterpretation interpretation,
     Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
     if (interpretation == WeightInterpretation.frequency)
 {
-    QuantileContext context;
-    return allocatePartitionTable!(QuantileAllocation.gc)(context, data, weights);
+    return frequencyQuantileTableByPartition(data, weights);
 }
 
 /// Queries through copies reuse the same partitions.
@@ -8322,6 +8414,19 @@ auto weightedQuantileTableByPartition(WeightInterpretation interpretation,
     assert(copy.quantile(1.0) == 7);
 }
 
+/++ Prepare a reusable expanded-sample quantile table.
+Params:
+    data = one-dimensional observations, finite wherever the count is positive; zeros with the same positive count must have the same sign
+    counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
+Returns:
+    An owning reference-counted table for mutable partition queries. Copies share rows and query progress.
++/
+auto rcFrequencyQuantileTableByPartition(Data, Counts)(scope auto ref Data data, scope auto ref Counts counts)
+{
+    QuantileContext context;
+    return allocatePartitionTable!(QuantileAllocation.rc)(context, data, counts);
+}
+
 /++ Copy positive-count rows for repeated frequency queries. Each query partitions
 only the rows needed to locate its ranks. Copies share mutable query state.
 Params:
@@ -8329,7 +8434,7 @@ Params:
     data = finite one-dimensional observations wherever the paired count is positive.
         Zero observations with the same positive count must have the same sign.
     weights = equally many nonnegative whole-number counts with a positive total
-        within the frequency limit of $(LREF weightedQuantile)
+        within the limit documented by $(LREF frequencyQuantile)
 Returns:
     An owning reference-counted frequency table with mutable queries.
 +/
@@ -8337,8 +8442,7 @@ auto rcWeightedQuantileTableByPartition(WeightInterpretation interpretation,
     Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
     if (interpretation == WeightInterpretation.frequency)
 {
-    QuantileContext context;
-    return allocatePartitionTable!(QuantileAllocation.rc)(context, data, weights);
+    return rcFrequencyQuantileTableByPartition(data, weights);
 }
 
 version (mir_stat_test)
@@ -8383,6 +8487,19 @@ version (mir_stat_test)
         assert(table.quantile!real(p) is sorted.quantile!real(p));
 }
 
+/++ Prepare a reusable expanded-sample quantile table.
+Params:
+    allocator = allocator for scratch and any batch result
+    data = one-dimensional observations, finite wherever the count is positive; zeros with the same positive count must have the same sign
+    counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
+Returns:
+    An owning custom-allocated table for mutable partition queries. Copies share rows and query progress. Dispose once with the original allocator after all copies are finished.
++/
+auto makeFrequencyQuantileTableByPartition(Allocator, Data, Counts)(auto ref Allocator allocator, scope auto ref Data data, scope auto ref Counts counts)
+{
+    return allocatePartitionTable!(QuantileAllocation.custom)(allocator, data, counts);
+}
+
 /++ Copy positive-count rows for repeated frequency queries. Each query partitions
 only the rows needed to locate its ranks. Copies share mutable query state.
 Params:
@@ -8390,7 +8507,7 @@ Params:
     data = finite one-dimensional observations wherever the paired count is positive.
         Zero observations with the same positive count must have the same sign.
     weights = equally many nonnegative whole-number counts with a positive total
-        within the frequency limit of $(LREF weightedQuantile)
+        within the limit documented by $(LREF frequencyQuantile)
     allocator = allocator used for construction and disposal
 Returns:
     An owning custom-allocated frequency table with mutable queries. Dispose it once after all copies are finished.
@@ -8400,7 +8517,7 @@ auto makeWeightedQuantileTableByPartition(WeightInterpretation interpretation,
     scope auto ref Data data, scope auto ref Weights weights)
     if (interpretation == WeightInterpretation.frequency)
 {
-    return allocatePartitionTable!(QuantileAllocation.custom)(allocator, data, weights);
+    return makeFrequencyQuantileTableByPartition(allocator, data, weights);
 }
 
 version (mir_stat_test)
@@ -8783,44 +8900,50 @@ struct PartitionedWeightedQuantileTable(Iterator, StateIterator, bool customAllo
         auto rows = entries.lightScope;
         if (length == 1) return cast(F) rows[0].value;
         auto cache = nodes.lightScope;
-        static if (interpretation == WeightInterpretation.relative)
-        {
-            const lower = findWeightedPartition(rows, cache, total, cast(real) probability);
-            const value = rows[lower.first].value;
-            static if (algorithm == A.averagedInverseCDF)
-            {
-                const boundary = lower.through / total;
-                if (probability == boundary && probability > 0 && probability < 1)
-                {
-                    import std.math: nextafter;
-                    const upper = findWeightedPartition(rows, cache, total, nextafter(boundary, 1.0L));
-                    return interpolateQuantile!F(value, rows[upper.first].value, 0.5L);
-                }
-            }
-            return cast(F) value;
-        }
+        static if (interpretation == WeightInterpretation.frequency)
+            return frequencyPartitionQuantile!(F, algorithm)(rows, cache, probability);
         else
+            return relativePartitionQuantile!(F, algorithm)(rows, cache, probability);
+    }
+
+    private F frequencyPartitionQuantile(F, A algorithm, Rows, Cache, P)(Rows rows, Cache cache, P probability)
+    {
+        const rank = probability == 0 ? FrequencyQuantileRank(0, 0) :
+            probability == 1 ? FrequencyQuantileRank(total - 1, 0) :
+            frequencyQuantileRank!algorithm(total, cast(real) probability);
+        const lower = findWeightedPartition(rows, cache, total, rank.index + 1);
+        const value = rows[lower.first].value;
+        if (!rank.fraction) return cast(F) value;
+        if (rank.index + 1 == lower.through)
         {
-            const rank = probability == 0 ? FrequencyQuantileRank(0, 0) :
-                probability == 1 ? FrequencyQuantileRank(total - 1, 0) :
-                frequencyQuantileRank!algorithm(total, cast(real) probability);
-            const lower = findWeightedPartition(rows, cache, total, rank.index + 1);
-            const value = rows[lower.first].value;
-            if (!rank.fraction) return cast(F) value;
-            if (rank.index + 1 == lower.through)
-            {
-                const upper = findWeightedPartition(rows, cache, total, rank.index + 2);
-                return interpolateQuantile!F(value, rows[upper.first].value, rank.fraction);
-            }
-            if (lower.end - lower.first > 1)
-            {
-                const interpolated = interpolateQuantile!F(value, value, rank.fraction);
-                if (interpolated !is cast(F) value &&
-                    frequencyRowBoundary(rows[lower.first .. lower.end], rank.index + 1 - lower.before))
-                    return interpolated;
-            }
-            return cast(F) value;
+            const upper = findWeightedPartition(rows, cache, total, rank.index + 2);
+            return interpolateQuantile!F(value, rows[upper.first].value, rank.fraction);
         }
+        if (lower.end - lower.first > 1)
+        {
+            const interpolated = interpolateQuantile!F(value, value, rank.fraction);
+            if (interpolated !is cast(F) value &&
+                frequencyRowBoundary(rows[lower.first .. lower.end], rank.index + 1 - lower.before))
+                return interpolated;
+        }
+        return cast(F) value;
+    }
+
+    private F relativePartitionQuantile(F, A algorithm, Rows, Cache, P)(Rows rows, Cache cache, P probability)
+    {
+        const lower = findWeightedPartition(rows, cache, total, cast(real) probability);
+        const value = rows[lower.first].value;
+        static if (algorithm == A.averagedInverseCDF)
+        {
+            const boundary = lower.through / total;
+            if (probability == boundary && probability > 0 && probability < 1)
+            {
+                import std.math: nextafter;
+                const upper = findWeightedPartition(rows, cache, total, nextafter(boundary, 1.0L));
+                return interpolateQuantile!F(value, rows[upper.first].value, 0.5L);
+            }
+        }
+        return cast(F) value;
     }
 
     /// ditto
@@ -8888,6 +9011,10 @@ struct PartitionedWeightedQuantileTable(Iterator, StateIterator, bool customAllo
         }
     }
 }
+
+/// Owning table for repeated queries over occurrence counts.
+alias PartitionedFrequencyQuantileTable(Iterator, StateIterator, bool customAllocated = false) =
+    PartitionedWeightedQuantileTable!(Iterator, StateIterator, customAllocated, WeightInterpretation.frequency);
 
 private auto allocatePartitionTable(QuantileAllocation allocation,
     WeightInterpretation interpretation = WeightInterpretation.frequency, Context, Data, Weights)(
@@ -14992,6 +15119,19 @@ version(mir_stat_test) unittest
     auto customMAD = makeFrequencyMedianAbsoluteDeviation!int(allocator, pair, equalCounts);
     static assert(is(typeof(customMAD) == double));
     assert(customMAD == 0.5);
+
+    static foreach (prepare; AliasSeq!(frequencyQuantileTable, rcFrequencyQuantileTable,
+        frequencyQuantileTableByPartition, rcFrequencyQuantileTableByPartition))
+    {{
+        auto table = prepare(data, counts);
+        assert(table.quantile(0.5) == 5 && table.interquartileRange == 10);
+    }}
+    static foreach (prepare; AliasSeq!(makeFrequencyQuantileTable, makeFrequencyQuantileTableByPartition))
+    {{
+        auto table = prepare(allocator, data, counts);
+        scope(exit) table.dispose(allocator);
+        assert(table.quantile(0.5) == 5 && table.interquartileRange == 10);
+    }}
 }
 
 version(mir_stat_test) @safe pure nothrow @nogc unittest
