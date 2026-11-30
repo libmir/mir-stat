@@ -201,15 +201,12 @@ $(TR $(TH Module) $(TH Public declarations))
             $(REF WeightedQuantileTable, mir, stat, descriptive, univariate, quantiles)$(NBSP)
             $(REF weightedQuantileTable, mir, stat, descriptive, univariate, quantiles)$(NBSP)
             $(REF weightedQuantileTableSortFirst, mir, stat, descriptive, univariate, quantiles)$(NBSP)
-            $(REF weightedQuantileTableByPartition, mir, stat, descriptive, univariate, quantiles)$(NBSP)
             $(REF tryWeightedQuantileTableByPartition, mir, stat, descriptive, univariate, quantiles)$(NBSP)
             $(REF rcWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles)$(NBSP)
             $(REF rcWeightedQuantileTableSortFirst, mir, stat, descriptive, univariate, quantiles)$(NBSP)
-            $(REF rcWeightedQuantileTableByPartition, mir, stat, descriptive, univariate, quantiles)$(NBSP)
             $(REF tryRcWeightedQuantileTableByPartition, mir, stat, descriptive, univariate, quantiles)$(NBSP)
             $(REF makeWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles)$(NBSP)
             $(REF makeWeightedQuantileTableSortFirst, mir, stat, descriptive, univariate, quantiles)$(NBSP)
-            $(REF makeWeightedQuantileTableByPartition, mir, stat, descriptive, univariate, quantiles)$(NBSP)
             $(REF tryMakeWeightedQuantileTableByPartition, mir, stat, descriptive, univariate, quantiles)$(NBSP)
             $(BR)
             $(B Spread:)
@@ -228,6 +225,42 @@ $(TR $(TH Module) $(TH Public declarations))
             $(LEGACY_ANCHOR medianAbsoluteDeviation)$(REF medianAbsoluteDeviation, mir, stat, descriptive, univariate, quantiles)$(NBSP)
             $(REF rcMedianAbsoluteDeviation, mir, stat, descriptive, univariate, quantiles)$(NBSP)
             $(REF makeMedianAbsoluteDeviation, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(BR)
+            $(B Frequency counts:)
+            $(REF FrequencyQuantileTable, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF PartitionedFrequencyQuantileTable, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF frequencyMedian, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF frequencyMedianAssumeSorted, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF rcFrequencyMedian, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF makeFrequencyMedian, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF frequencyQuantile, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF rcFrequencyQuantile, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF frequencyQuantileSortFirst, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF frequencyQuantileAssumeSorted, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF rcFrequencyQuantileSortFirst, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF rcFrequencyQuantileAssumeSorted, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF makeFrequencyQuantileSortFirst, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF makeFrequencyQuantileAssumeSorted, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF makeFrequencyQuantile, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF frequencyQuantileSortFirstInto, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF frequencyQuantileAssumeSortedInto, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF frequencyQuantileScratchLength, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF frequencyQuantileTable, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF frequencyQuantileTableSortFirst, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF frequencyQuantileTableByPartition, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF rcFrequencyQuantileTable, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF rcFrequencyQuantileTableSortFirst, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF rcFrequencyQuantileTableByPartition, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF makeFrequencyQuantileTable, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF makeFrequencyQuantileTableSortFirst, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF makeFrequencyQuantileTableByPartition, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF frequencyInterquartileRange, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF frequencyInterquartileRangeAssumeSorted, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF rcFrequencyInterquartileRange, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF makeFrequencyInterquartileRange, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF frequencyMedianAbsoluteDeviation, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF rcFrequencyMedianAbsoluteDeviation, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF makeFrequencyMedianAbsoluteDeviation, mir, stat, descriptive, univariate, quantiles)$(NBSP)
             $(BR)
             $(B Algorithms:)
             $(LEGACY_ANCHOR QuantileAlgo)$(REF QuantileAlgo, mir, stat, descriptive, univariate, quantiles)$(NBSP)
@@ -503,4 +536,32 @@ unittest
     double[2] x = [0, 10], w = [1, 3];
     assert(spread.weightedVariance!(spread.WeightInterpretation.frequency)(x, w) ==
         spread.weightedVariance!(policy.WeightInterpretation.frequency)(x, w));
+}
+
+// Generic callers infer the table parameters from each factory result.
+version(mir_stat_test) @safe pure nothrow unittest
+{
+    static auto relativeMedian(I, bool custom)(WeightedQuantileTable!(I, custom) table)
+    {
+        return table.median;
+    }
+    static auto frequencyMedianOf(I, bool custom)(FrequencyQuantileTable!(I, custom) table)
+    {
+        return table.median;
+    }
+    static auto relativePartitionMedian(I, N, bool custom)(PartitionedWeightedQuantileTable!(I, N, custom) table)
+    {
+        return table.median;
+    }
+    static auto frequencyPartitionMedian(I, N, bool custom)(PartitionedFrequencyQuantileTable!(I, N, custom) table)
+    {
+        return table.median;
+    }
+
+    const int[2] data = [0, 10], weights = [1, 1];
+    assert(relativeMedian(weightedQuantileTable(data, weights)) == 5);
+    assert(frequencyMedianOf(frequencyQuantileTable(data, weights)) == 5);
+    auto relative = tryWeightedQuantileTableByPartition(data, weights);
+    assert(!relative.isNull && relativePartitionMedian(relative.get) == 5);
+    assert(frequencyPartitionMedian(frequencyQuantileTableByPartition(data, weights)) == 5);
 }

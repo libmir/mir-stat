@@ -2607,8 +2607,11 @@ private template computeWeightedAxisQuantiles(WeightInterpretation interpretatio
         ref Allocator allocator, scope auto ref Weights weights,
         scope auto ref Data data, scope auto ref P probabilities)
     {
-        import mir.stat.descriptive.univariate: makeWeightedQuantile;
-        return makeWeightedQuantile!(interpretation, algorithm)(
+        static if (interpretation == WeightInterpretation.frequency)
+            import mir.stat.descriptive.univariate: query = makeFrequencyQuantile;
+        else
+            import mir.stat.descriptive.univariate: query = makeWeightedQuantile;
+        return query!algorithm(
             allocator, data, weights, probabilities);
     }
 }
