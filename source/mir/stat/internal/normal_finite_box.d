@@ -142,20 +142,50 @@ private struct BoxRule(T)
     double error;
     size_t evaluations() const { return order * order * order; }
 
-    T evaluate()
+    auto workingMass()
     {
         assert(order);
         const result = norm * boxAverage(order, center, slope);
         static if (is(T == double)) return result;
-        else return N.F.finish(result.v);
+        else return result.v;
     }
+}
+
+// Called after the independent marginal/pair path has declined. A fourth
+// active axis factors out only when its covariance with every other active
+// axis is exactly zero. Keep the triple in increasing storage-index order.
+package(mir.stat) bool finiteBoxAxes(alias connected)(scope const(size_t)[] active,
+    ref size_t[3] triple, out size_t marginal)
+{
+    marginal = size_t.max;
+    if (active.length == 3)
+    {
+        triple[] = active;
+        return true;
+    }
+    if (active.length != 4) return false;
+    bool[4] linked;
+    foreach (j; 1 .. 4) foreach (i; 0 .. j)
+        if (connected(active[i], active[j])) linked[i] = linked[j] = true;
+    size_t count;
+    foreach (i, axis; active)
+    {
+        if (linked[i])
+        {
+            if (count == 3) return false;
+            triple[count++] = axis;
+        }
+        else marginal = axis;
+    }
+    return count == 3;
 }
 
 // Exactly three active, connected coordinates, in increasing index order.
 // The caller validates the full selected covariance before accepting a result.
 package(mir.stat) auto prepareFiniteNormalBox(L, U, C, M)(scope L lo, scope U hi, scope C mu,
     scope auto ref M metric, scope const(size_t)[] axes,
-    double absoluteTolerance, double relativeTolerance, size_t budget)
+    double absoluteTolerance, double relativeTolerance, size_t budget, double marginalMass = 1,
+    bool exactMarginal = true)
 {
     import mir.stat.covariance_views: TrianglePolicy;
     import mir.stat.internal.linearAlgebra.types: Element;
@@ -195,14 +225,16 @@ package(mir.stat) auto prepareFiniteNormalBox(L, U, C, M)(scope L lo, scope U hi
             mean[i] = mu[a];
             foreach (j; 0 .. i + 1) permuted[i][j] = covariance[k][order[j]];
         }
-        auto rule = prepareBoxOrder(lower, upper, mean, permuted, absoluteTolerance, relativeTolerance, budget);
+        auto rule = prepareBoxOrder(lower, upper, mean, permuted, absoluteTolerance, relativeTolerance,
+            budget, marginalMass, exactMarginal);
         if (rule.order) return rule;
     }
     return BoxRule!T.init;
 }
 
 private BoxRule!T prepareBoxOrder(T)(ref T[3] lo, ref T[3] hi, ref T[3] mu,
-    ref T[3][3] covariance, double absoluteTolerance, double relativeTolerance, size_t budget)
+    ref T[3][3] covariance, double absoluteTolerance, double relativeTolerance, size_t budget,
+    double marginalMass, bool exactMarginal)
 {
     import std.math: isFinite;
     alias Result = BoxRule!T;
@@ -266,7 +298,8 @@ private BoxRule!T prepareBoxOrder(T)(ref T[3] lo, ref T[3] hi, ref T[3] mu,
     {
         import std.math: PI;
         enum double twoPi = 2 * PI;
-        const norm = volume / (twoPi * root(twoPi));
+        // Scale both the estimate and its error before selecting the rule.
+        const norm = (volume / (twoPi * root(twoPi))) * marginalMass;
         if (!(norm >= 64*double.min_normal && isFinite(norm))) return Result.init;
     }
     else
@@ -297,7 +330,10 @@ private BoxRule!T prepareBoxOrder(T)(ref T[3] lo, ref T[3] hi, ref T[3] mu,
             import std.algorithm: max;
             // Reserve room for rounding in the solve, rule and sums,
             // even when the quadrature truncation term is negligible.
-            error = norm * (bound + 4096 * double.epsilon);
+            // For a product also allow for standardization, tail subtraction
+            // in the marginal interval, and the final multiplication.
+            const allowance = exactMarginal ? 4096 : 32768;
+            error = norm * (bound + allowance * double.epsilon);
             if (error > max(absoluteTolerance, relativeTolerance * (norm / 64))) continue;
         }
         else
