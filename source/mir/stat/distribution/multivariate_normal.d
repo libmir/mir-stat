@@ -181,7 +181,7 @@ private enum fpDensityInputs(X, C, M, size_t rank = 1) = isCovarianceMetric!M &&
     fpArray!(X, rank) && fpArray!(C, 1) && is(Element!X == Element!C) &&
     is(Element!X == Element!(typeof(M.init.storage)));
 
-private import mir.stat.distance: mahalanobisWithWorkspace;
+private import mir.stat.internal.mahalanobis: mahalanobisWithWorkspace, mahalanobisBatchWithWorkspace;
 private import mir.stat.internal.linearAlgebra.cholesky: tryCholeskyDecomposeInto, logDeterminantFromCholesky;
 private import mir.stat.internal.linearAlgebra.allocation: Allocation, AllocatedSlice, allocate;
 
@@ -1615,8 +1615,10 @@ struct MultivariateNormal(T, Allocation policy = Allocation.gc)
         auto center = data[0 .. k];
         auto storage = data[k .. $].sliced(k, k);
         if (precision)
-            return evaluateDistance(x, center, precisionCholeskyView!(TrianglePolicy.lower)(storage), buffers);
-        return evaluateDistance(x, center, covarianceCholeskyView!(TrianglePolicy.lower)(storage), buffers);
+            return evaluateDistance!(CovarianceRepresentation.inverseCovarianceCholesky, TrianglePolicy.lower)(
+                x, center, storage, buffers);
+        return evaluateDistance!(CovarianceRepresentation.covarianceCholesky, TrianglePolicy.lower)(
+            x, center, storage, buffers);
     }
 
     /++
@@ -1660,7 +1662,6 @@ struct MultivariateNormal(T, Allocation policy = Allocation.gc)
         scope auto ref W work) const
         if (matrix!X && vector!R && matrix!W && is(Element!X == T) && is(Element!R == T) && is(Element!W == T))
     {
-        import mir.stat.distance: mahalanobisBatchWithWorkspace;
         distances!mahalanobisBatchWithWorkspace(columns, result, work);
         foreach (j; 0 .. result.length)
             result[j] = terms.fromDistance(result[j]);
@@ -3011,7 +3012,7 @@ Element!X multivariateNormalLPDFWithWorkspace(X, C, M, W)(
         vector!W && is(Element!X == Element!W))
 {
     auto observation = x.asView;
-    const distance = mahalanobisWithWorkspace(observation, mean, factor, work);
+    const distance = mahalanobisWithWorkspace!(M.form, M.triangle)(observation, mean, factor.storage, work);
     return logDensityTerms(factor).fromDistance(distance);
 }
 
@@ -3839,10 +3840,9 @@ void multivariateNormalLPDFBatchWithWorkspace(X, C, M, R, W)(
     scope auto ref R result, scope auto ref W work)
     if (isCovarianceMetric!M && prepared!(M.form) && batchBuffers!(X, C, typeof(factor.storage), R, W))
 {
-    import mir.stat.distance: mahalanobisBatchWithWorkspace;
     auto values = result.asView;
     auto columns = x.asView;
-    mahalanobisBatchWithWorkspace(columns, mean, factor, values, work);
+    mahalanobisBatchWithWorkspace!(M.form, M.triangle)(columns, mean, factor.storage, values, work);
     const terms = logDensityTerms(factor);
     foreach (j; 0 .. values.length)
         values[j] = terms.fromDistance(values[j]);
