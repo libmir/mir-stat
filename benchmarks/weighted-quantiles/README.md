@@ -2,9 +2,9 @@
 
 | Workload | Starting point |
 |---|---|
-| One probability | Call scalar `weightedQuantile`. |
-| Several probabilities known together | Pass them to one `weightedQuantile` batch, including when they form an evenly spaced grid. |
-| Probabilities arrive separately for the same observations and weights | Compare repeated scalar calls with `weightedQuantileTable`. The table pays once to order rows and accumulate weights. Later queries search the cumulative weights. |
+| One probability | Use `frequencyQuantile` for occurrence counts or `weightedQuantile` for relative weights. |
+| Several probabilities known together | Pass them to one batch in the same family, including when they form an evenly spaced grid. |
+| Probabilities arrive separately for the same observations and weights | Compare repeated scalar calls with `frequencyQuantileTableSortFirst` or `weightedQuantileTableSortFirst`. The table pays once to order rows and accumulate weights. Later queries search the cumulative weights. |
 
 Use total time to decide whether reuse repays construction for your expected number of queries. If preparation can happen before queries arrive, use `prepared_sequence_ns` to estimate the cost of querying an already prepared table.
 

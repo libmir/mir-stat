@@ -1897,7 +1897,11 @@ unittest
         enum interpretation = quantileOptions[0];
         enum choice = quantileOptions[1];
         auto p = rcWeightedPercentogram!(double, interpretation, choice)(values, weights, levels);
-        assert(p.bins()[0].bin.high == rcWeightedQuantile!(interpretation, choice)(values, weights, 0.5));
+        static if (interpretation == WeightInterpretation.frequency)
+            import mir.stat.descriptive.univariate: expected = rcFrequencyQuantile;
+        else
+            alias expected = rcWeightedQuantile;
+        assert(p.bins()[0].bin.high == expected!choice(values, weights, 0.5));
         assert(p.total == 10);
     }}
     static auto fromLocal()
@@ -2108,8 +2112,11 @@ private template computeWeightedAxisQuantiles(WeightInterpretation interpretatio
         ref NoAllocationContext context, scope auto ref Weights weights,
         scope auto ref Data data, scope auto ref P probabilities)
     {
-        import mir.stat.descriptive.univariate: rcWeightedQuantile;
-        return rcWeightedQuantile!(interpretation, algorithm)(
+        static if (interpretation == WeightInterpretation.frequency)
+            import mir.stat.descriptive.univariate: query = rcFrequencyQuantile;
+        else
+            import mir.stat.descriptive.univariate: query = rcWeightedQuantile;
+        return query!algorithm(
             data, weights, probabilities);
     }
 }

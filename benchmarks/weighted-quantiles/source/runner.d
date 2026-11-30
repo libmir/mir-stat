@@ -50,11 +50,11 @@ void main(string[] args)
         foreach_reverse (i; 1 .. levels.length)
             swap(levels[i], levels[uniform(size_t(0), i + 1, rng)]);
 
-    void measure(WeightInterpretation interpretation, W)(W[] masses)
+    void measure(alias query, alias sortedTable, W)(W[] masses)
     {
         auto expected = new double[queries];
         foreach (i, p; levels)
-            expected[i] = weightedQuantile!interpretation(values, weights, p);
+            expected[i] = query(values, weights, p);
         auto results = new double[queries];
         // Time whole sequences together so short queries span many clock ticks.
         const sequences = 1 + 4095 / levels.length;
@@ -73,17 +73,17 @@ void main(string[] args)
                 auto clock = StopWatch(AutoStart.yes);
                 if (method == "scalar")
                     foreach (i, p; levels)
-                        results[i] = weightedQuantile!interpretation(values, masses, p);
+                        results[i] = query(values, masses, p);
                 else if (method == "batch")
                 {
-                    auto batch = weightedQuantile!interpretation(values, masses, levels);
+                    auto batch = query(values, masses, levels);
                     clock.stop();
                     foreach (i, ref result; results)
                         result = batch[i];
                 }
                 else
                 {
-                    const table = weightedQuantileTable!interpretation(values, masses);
+                    const table = sortedTable(values, masses);
                     build = clock.peek.total!"nsecs";
                     foreach (i, p; levels)
                         results[i] = table.quantile(p);
@@ -109,16 +109,16 @@ void main(string[] args)
     switch (weightCase)
     {
         case "frequency":
-            measure!(WeightInterpretation.frequency)(weights);
+            measure!(frequencyQuantile, frequencyQuantileTableSortFirst)(weights);
             break;
         case "relative-integer":
-            measure!(WeightInterpretation.relative)(weights);
+            measure!(weightedQuantile, weightedQuantileTableSortFirst)(weights);
             break;
         case "relative-fractional":
             auto fractions = new double[rows];
             foreach (i, weight; weights)
                 fractions[i] = weight / 8.0;
-            measure!(WeightInterpretation.relative)(fractions);
+            measure!(weightedQuantile, weightedQuantileTableSortFirst)(fractions);
             break;
         default:
             throw new Exception("Unknown weight case: " ~ weightCase);

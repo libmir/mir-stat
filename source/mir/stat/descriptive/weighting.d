@@ -25,15 +25,10 @@ Weighted kurtosis takes isPopulation before isRaw, matching unweighted kurtosis.
 An old weightedKurtosis(x, w, true) call requesting raw population kurtosis
 therefore becomes weightedKurtosis(x, w, true, true).
 
-Weighted quantiles, interquartile range, and median absolute deviation also use
-WeightInterpretation, separately from their quantile algorithm. Relative weights
-describe emphasis on the supplied rows; frequency weights describe repeated
-observations in an expanded sample. Frequency interpretation defaults to type7
-and also supports type8. See
-$(REF WeightedQuantileAlgo, mir, stat, descriptive, univariate, quantiles)
-for examples and the different defaults for relative weights. These functions
-have no population/sample correction. Dedicated weightedMedian keeps its fixed
-averaged-inverse-CDF convention without an interpretation selector.
+Quantiles, interquartile range, and median absolute deviation select the
+weight meaning by function name. Use $(REF weightedQuantile, mir, stat, descriptive, univariate, quantiles)
+for relative weights and $(REF frequencyQuantile, mir, stat, descriptive, univariate, quantiles)
+for occurrence counts. Neither family takes a population/sample correction.
 
 Mean and correlation retain their existing APIs. Neither needs a sample
 normalization selector: the mean has no such correction, and the common
@@ -47,8 +42,6 @@ algorithm in either order. An explicit result type stays first; for accumulators
 the required element type stays first. Any trailing summation option on variance
 and covariance stays last. Supplying only an algorithm uses relative weights;
 supplying only an interpretation uses the function's default algorithm.
-Weighted quantile, interquartile range, and median absolute deviation follow the
-same ordering rule for interpretation and algorithm across allocation variants.
 Weighted histogram factories use these options when computing new boundaries.
 
 Prefer interpretation first when explaining what the weights represent. Algorithm

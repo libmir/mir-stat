@@ -1,8 +1,6 @@
-# Ordinary quantile selection
+# Quantile selection
 
-These diagrams describe how ordinary quantile calls prepare storage and select observations. They document internal implementation choices, including performance thresholds, rather than API guarantees. Weighted quantiles, scalar median functions, and persistent quantile tables are outside these diagrams' scope.
-
-Later sections describe weighted selection and cumulative-weight preparation for sorted workspaces.
+This document describes how ordinary, frequency-count, and relative-weight quantiles prepare storage, schedule queries, and select ranks or cumulative masses. Thresholds describe the implementation. The API documentation defines the statistical and ownership contracts.
 
 ## Entry points and shared implementation
 
@@ -90,7 +88,7 @@ Type and storage eligibility is checked by `allocatedQuantile` before it calls t
 For example, 100 integer observations and probabilities `[0, 0.5, 1]` use the copy to record the minimum and maximum, then select only the median. `[0.5, 0, 1]` retains ordinary caller-order selection. The shortcut does not apply to `real` mixed batches or to `allowModifySlice=true`.
 At 256 or more integer observations, `[0.5, 0, 1]` instead uses adaptive caching
 and the interior-first, endpoints-last schedule; `[0, 0.5, 1]` still takes the
-earlier copy-and-extrema shortcut when copying is required.
+copy-and-extrema shortcut when copying is required.
 
 ## Request scheduling
 
@@ -198,12 +196,9 @@ The queries retain caller order. `preparedQuantileSpread` uses
 `selectQuantileImpl` with sparse requested-rank state, and `partitionQuantileRank`
 restricts each subsequent rank selection to its nearest established boundaries.
 Each quantile needs at most two ranks, so four entries suffice. Unlike the bitmap,
-this buffer records only requested ranks, not intermediate pivots. Selection
-remains rank-guided and the interpolation and spread arithmetic are unchanged.
+this buffer records only requested ranks, not intermediate pivots. Selection uses rank-guided pivots.
 
-The buffer allocates no GC, RC, or custom-allocator storage. Existing observation
-copy ownership and `allowModifySlice` behavior are preserved. Quantile tables
-and repeated histogram queries continue to use their persistent bitmaps.
+The buffer lives on the stack. Quantile tables and repeated histogram queries use persistent bitmaps.
 
 ## Type differences and fallbacks
 
@@ -230,6 +225,12 @@ Cached rank selection and strategy dispatch are implemented in [internal/partiti
 
 Update this page when changing eligibility rules, thresholds, scheduling, allocation behavior, or helper boundaries. Keep numerical definitions and public contracts in the API documentation. Mermaid diagrams render directly on GitHub; edit their source here rather than maintaining separate image copies.
 
+## Choosing a weighted quantile query API
+
+Choose the function family by what a row represents. With values `[0, 10]` and counts `[1, 1]`, `frequencyQuantile(values, counts, 0.5)` returns 5, the ordinary type 7 median of the represented sample. With the same inputs, `weightedQuantile(values, weights, 0.5)` returns 0, the first observation whose cumulative relative weight reaches one half. Integral weight storage works with either family. Public calls select the estimator with an optional algorithm argument. The function name determines how to interpret the weights.
+
+The frequency family supports type 7 (default) and type 8. Counts accumulate exactly and the algorithms use the represented sample size without expanding observations. The same naming extends to median, interquartile range, median absolute deviation, explicit ordering, caller storage, and GC, RC, and custom allocation. For example, `frequencyQuantileAssumeSortedInto` reads ordered observation/count pairs, while `frequencyQuantileSortFirstInto` sorts the supplied pairs in place. Both write the batch into caller storage.
+
 ## Ordering weighted observations
 
 `weightedQuantileSortFirstInto` borrows writable observation and weight views. It validates the inputs, output length and scratch capacity before moving rows. It compacts positive rows in input order by swapping complete pairs, then uses the same ordering rules as owning preparation to retain, reverse, or sort that prefix. Zero-weight rows remain paired at the tail. Scratch contains only cumulative masses and any required upper-tail masses for the positive prefix. Both caller-storage APIs share the cumulative preparation and output loop; only assume-sorted input needs a mapping across skipped rows.
@@ -245,7 +246,7 @@ ruled out, preparation finishes copying the rows and normally sorts them.
 
 The explicit `weightedQuantileAssumeSorted`, `rcWeightedQuantileAssumeSorted`, and `makeWeightedQuantileAssumeSorted` entry points require positive-weight rows ordered by observation value and then raw weight. Each copies those rows in order and calls the shared cumulative-weight preparation directly. It never partitions, reverses, or sorts the workspace. A Phobos `SortedRange` describes only the observations; callers still supply ordered weights within ties. `assumeWeightedSorted(values, weights)` borrows both aligned inputs in a `SortedWeightedObservations`. The three owning assume-sorted functions also accept this pair and unpack it for their two-input overloads. Passing that pair to `weightedQuantile`, `rcWeightedQuantile`, or `makeWeightedQuantile` dispatches to the corresponding sorted path. The allocation policy owns the positive-row workspace and any batch output. Custom scratch is released on return or failure; the caller disposes a successful custom batch result with the same allocator. Selected zeros follow the ordinary weighted convention: opposite signs compare equal.
 
-`weightedMedianAssumeSorted` uses the relative averaged inverse CDF at probability 0.5. `weightedInterquartileRangeAssumeSorted` prepares one sorted workspace for both quartiles and retains their existing spread arithmetic. Both use GC-managed scratch and accept the same observation and weight slice conversions as weighted quantiles. Observation conversions must preserve the element type unless the caller supplies the converted slice explicitly. The ordinary, RC, and custom allocator weighted median and IQR functions accept an `assumeWeightedSorted` pair and apply the same ordering contract with their respective scratch policies. The GC weighted median and IQR overloads forward ordered pairs to their respective assume-sorted functions. Each unpacks the pair and calls its two-input overload. Sorted IQR shares estimator defaults and result type inference with ordinary IQR. Defaulted and reordered options resolve to the same public template as their explicit canonical spelling. The scalar results own no storage. With assertions enabled, the custom allocator overloads check ordering during the existing input validation pass, before allocating scratch. The GC and RC overloads check ordering as they copy the positive-weight rows.
+`weightedMedianAssumeSorted` uses the relative averaged inverse CDF at probability 0.5. `weightedInterquartileRangeAssumeSorted` prepares one sorted workspace for both quartiles and retains their existing spread arithmetic. Both use GC-managed scratch and accept the same observation and weight slice conversions as weighted quantiles. Observation conversions must preserve the element type unless the caller supplies the converted slice explicitly. The ordinary, RC, and custom allocator weighted median and IQR functions accept an `assumeWeightedSorted` pair and apply the same ordering contract with their respective scratch policies. The GC weighted median and IQR overloads forward ordered pairs to their respective assume-sorted functions. Each unpacks the pair and calls its two-input overload. Sorted IQR shares estimator defaults and result type inference with ordinary IQR. The scalar results own no storage. With assertions enabled, the custom allocator overloads check ordering during the existing input validation pass, before allocating scratch. The GC and RC overloads check ordering as they copy the positive-weight rows.
 
 The direct `weightedQuantileAssumeSortedInto` batch API accepts separate observations and weights or their ordered pair. It borrows the observations and writes into caller output. Both the query and its sizing helper accept the algorithm first, defaulting to relative weights, as in the owning sorted API. The caller supplies numeric scratch: `ulong` for frequency counts or `real` for relative weights. `weightedQuantileScratchLength` computes an exact size from the row and positive-row counts, or a worst-case size from the row count alone. An unrepresentable element count raises `OutOfMemoryError` in all build modes. Positive rows use one cumulative mass each, plus an upper-tail mass for relative estimators requiring effective sample size. For one or two zero weights, the existing weight-copy pass records how many positive rows precede each skipped row. These two ranks suffice to recover source indices without any index scratch. With three or more zero weights, scratch stores a source index for each positive row. Accessing a cumulative mass or upper-tail mass reads only numeric scratch. The borrowed view resolves the source row when an estimator requests its observation value. Owning and borrowed paths share cumulative preparation and estimator evaluation. Output follows probability order and scratch can be reused without clearing.
 
@@ -307,11 +308,6 @@ between 0 and 1 and the unordered workspace contains at least 32 positive-weight
 count stored positive-weight observations, regardless of the sum of their
 occurrence counts. GC, RC, and custom allocator calls share this path.
 
-The single-probability cutoff reflects the cost of preparing ranks versus
-sorting the observations. Selection was faster on shuffled inputs in benchmarks,
-while sorting was faster on ascending inputs with one adjacent pair out of order.
-Fully ordered inputs and reusable tables follow their existing preparation.
-
 `frequencyQuantileRank` supplies the same zero-based rank and interpolation
 fraction for sorted lookup and batch selection, including the compensated
 calculation for large totals. Each probability requests its rank and, for a
@@ -336,16 +332,14 @@ quantile calls and weighted tables. Its forward prefix pass uses
 `cumulativeSumInto` over a writable view of the existing cumulative-weight field:
 
 - Frequency counts use `ulong` and `Summation.naive`, preserving exact integer
-  addition after the existing frequency validation.
-- Relative inverse-CDF definitions apply the existing power-of-two normalization
-  lazily, then insert each mass into the existing Kahan accumulator.
-- Effective-size definitions lazily divide each mass by the existing maximum,
+  addition after validating the counts.
+- Relative inverse-CDF definitions apply power-of-two normalization
+  lazily, then insert each mass into the Kahan accumulator.
+- Effective-size definitions lazily divide each mass by the maximum positive weight,
   using that same Kahan accumulation order and retaining its final state.
 
 These views allocate no temporary arrays and add no traversal. Each raw weight
 is read and normalized before its field is replaced by the inclusive prefix.
-The reverse suffix/squared-weight pass, precision fallback, sorting order, and
-query algorithms are unchanged.
 
 ## Relative type 7 and type 8 query intervals
 
@@ -362,14 +356,13 @@ resulting observation interval. They retain ascending observation order, the
 existing overlap expressions, Kahan accumulation, and final clamping. Boundary
 searches add no storage. Query cost is O(log n + k), where k is the number of
 observations in the selected interval; broad windows can still require O(n).
-The separate compensated tiny-weight fallback retains its full scan. Frequency
-quantiles, inverse-CDF queries, and Harrell-Davis calculations are unchanged.
+The compensated tiny-weight fallback scans the full range.
 
-## Choosing a weighted quantile query API
+## Reusable weighted quantile tables
 
-Use a scalar call for one probability and a batch when the full set of probabilities is known. For separately arriving queries over the same data, the weighted table prepares sorted rows and cumulative weights once. The explicit `weightedQuantileTableSortFirst`, `rcWeightedQuantileTableSortFirst`, and `makeWeightedQuantileTableSortFirst` factories perform this same preparation and return the same table type as their unsuffixed counterparts. See the [runnable weighted quantile comparison](../benchmarks/weighted-quantiles/README.md) for preparation and query costs across workloads.
+Use a scalar call for one probability and a batch when the full set of probabilities is known. The sorted table types are `WeightedQuantileTable` for relative masses and `FrequencyQuantileTable` for counts. The corresponding partition types are `PartitionedWeightedQuantileTable` and `PartitionedFrequencyQuantileTable`. Each public struct stores its shared implementation by value, so generic functions can infer the iterator and allocation parameters from the table type. For separately arriving queries over the same data, the weighted table prepares sorted rows and cumulative weights once. The explicit `weightedQuantileTableSortFirst`, `rcWeightedQuantileTableSortFirst`, and `makeWeightedQuantileTableSortFirst` factories perform this same preparation and return the same table type as their unsuffixed counterparts. See the [runnable weighted quantile comparison](../benchmarks/weighted-quantiles/README.md) for preparation and query costs across workloads.
 
-The explicit `weightedQuantileTableByPartition!frequency` family copies positive-count rows and retains up to 64 partitions shared by copies of the table. The GC, RC and custom factories allocate rows at construction. A single positive-count row needs no cache. Larger tables reserve one node per positive-count row up to the 64-node limit. Once the cache fills, further queries partition unresolved row intervals without saving additional nodes. Type 7 and type 8 select the requested ranks from raw counts. When interpolation within a tied value would round differently from conversion, a second partition by count within that group identifies boundaries between rows in their sorted count order. When a zero pivot groups both signs of zero, a partition by raw count resolves their sorted rank order. Zero observations with the same positive count must have the same sign because sorted preparation can permute those rows. Zero-count rows are ignored.
+The explicit `frequencyQuantileTableByPartition` family copies positive-count rows and retains up to 64 partitions shared by copies of the table. The GC, RC and custom factories allocate rows at construction. A single positive-count row needs no cache. Larger tables reserve one node per positive-count row up to the 64-node limit. Once the cache fills, further queries partition unresolved row intervals without saving additional nodes. Type 7 and type 8 select the requested ranks from raw counts. When interpolation within a tied value would round differently from conversion, a second partition by count within that group identifies boundaries between rows in their sorted count order. When a zero pivot groups both signs of zero, a partition by raw count resolves their sorted rank order. Zero observations with the same positive count must have the same sign because sorted preparation can permute those rows. Zero-count rows are ignored.
 
 For relative weights, `tryWeightedQuantileTableByPartition`, `tryRcWeightedQuantileTableByPartition`, and `tryMakeWeightedQuantileTableByPartition` return a nullable table. The validation traversal expresses the positive weights as integers on a common power-of-two grid. The integer total must fit in the smaller of the `real` significand and 64 bits. This makes every partial mass exact regardless of partition order. Positive-weight observations containing both signs of zero also decline. A single positive-weight row always qualifies. A decline allocates no storage; the caller can choose `SortFirst` for ordered accumulation. Eligibility can depend on the target precision of `real`.
 
