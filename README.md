@@ -56,6 +56,19 @@ void main()
 See [the benchmark subpackage](benchmarks/README.md) for selectable statistical
 benchmarks and their command-line runner.
 
+#### Distribution tests
+
+Run the ordinary distribution tests and their shared helpers from the
+repository root with DMD or LDC.
+
+```sh
+dub test mir-stat:distribution-tests
+```
+
+Run `dub test` for the full library suite, including callers outside
+distributions. For the slower numerical reference sweeps, run
+`dub test mir-stat:slow-numerics --build=unittest-optimized`.
+
 #### Extreme numerical tests
 
 Gamma inverse-CDF tests with very large shapes run by default with a DMD

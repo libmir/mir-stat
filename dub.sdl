@@ -11,6 +11,7 @@ toolchainRequirements frontend=">=2.097"
 
 subPackage "benchmarks"
 subPackage "tests/benchmark_helpers"
+subPackage "tests/distribution"
 subPackage "tests/slow_numerics"
 
 configuration "library" {

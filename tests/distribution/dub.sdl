@@ -1,0 +1,34 @@
+name "distribution-tests"
+description "Ordinary distribution unit tests for mir-stat"
+license "Apache-2.0"
+targetPath "../../build/distribution-tests"
+sourcePaths "../../source/mir/stat/distribution"
+
+// List shared sources once so per-file builds link a single copy of each module.
+sourceFiles "../../source/mir/stat/constant.d"
+sourceFiles "../../source/mir/stat/covariance_views.d"
+sourceFiles "../../source/mir/stat/internal/mahalanobis.d"
+sourceFiles "../../source/mir/stat/internal/shape_transform.d"
+sourceFiles "../../source/mir/stat/internal/standardize.d"
+sourceFiles "../../source/mir/stat/internal/uint_sqrt.d"
+sourcePaths "../../source/mir/stat/internal/linearAlgebra"
+excludedSourceFiles "../../source/mir/stat/internal/linearAlgebra/package.d"
+excludedSourceFiles "../../source/mir/stat/internal/linearAlgebra/crossproducts.d"
+excludedSourceFiles "../../source/mir/stat/internal/linearAlgebra/gc.d"
+excludedSourceFiles "../../source/mir/stat/internal/linearAlgebra/rc.d"
+excludedSourceFiles "../../source/mir/stat/internal/linearAlgebra/custom.d"
+sourcePaths "../../source/mir/math/internal"
+excludedSourceFiles "../../source/mir/math/internal/benchmark.d"
+excludedSourceFiles "../../source/mir/math/internal/powi.d"
+importPaths "../../source"
+dependency "mir-algorithm" version=">=3.22.5"
+versions "mir_stat_test"
+
+dflags "-lowmem" platform="dmd"
+dflags "-lowmem" platform="ldc"
+
+configuration "unittest" {
+    targetType "executable"
+    // Keep the runner path short in Windows coverage report names.
+    mainSourceFile "runner.d"
+}

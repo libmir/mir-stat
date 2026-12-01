@@ -222,20 +222,6 @@ package(mir.stat.distribution) struct NoncentralChi2(T : Fp!bits, uint bits)
         return finish(value);
     }
 
-    version(mir_stat_test)
-    static if (bits == 64)
-    @safe pure nothrow @nogc unittest
-    {
-        // Exercise the guarded residual directly on each side of its cutoff.
-        auto residual = number(1);
-        residual.exponent = exponentBias - (B.work - bits - 80);
-        const resolved = positive(residual);
-        assert(finishFoldedLogDensity(resolved) == finish(resolved));
-        residual.exponent -= 1;
-        assert(finishFoldedLogDensity(positive(residual)).isNaN);
-        assert(finishFoldedLogDensity(Term.init).isNaN);
-    }
-
     static T density(bool logarithmic)(T x, uint k, T lambda)
     {
         const infinity = T(false, long.max, UInt!bits(0));
@@ -466,6 +452,21 @@ package(mir.stat.distribution) struct NoncentralChi2(T : Fp!bits, uint bits)
         value.exponent += cast(long)cast(ulong)(x.exponent - exponentBias);
         return value;
     }
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    enum bits = 64;
+    alias C = NoncentralChi2!(Fp!bits);
+    // Exercise the guarded residual directly on each side of its cutoff.
+    auto residual = C.number(1);
+    residual.exponent = exponentBias - (C.B.work - bits - 80);
+    const resolved = C.positive(residual);
+    assert(C.finishFoldedLogDensity(resolved) == C.finish(resolved));
+    residual.exponent -= 1;
+    assert(C.finishFoldedLogDensity(C.positive(residual)).isNaN);
+    assert(C.finishFoldedLogDensity(C.Term.init).isNaN);
 }
 
 version(mir_stat_test)
