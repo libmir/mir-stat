@@ -6,6 +6,8 @@ All three families take `QuantileAlgo`. Ordinary quantiles support types 1 throu
 
 ## Entry points and shared implementation
 
+Ordinary type 2 uses the represented cumulative probability of an order statistic as its boundary. A request at or just below an interior boundary averages the two adjacent observations when multiplying the probability by `1 + 4 * epsilon` reaches the boundary. Rank comparisons use the probability type promoted to at least `double`. For exceptionally large sample sizes, where the tolerance can approach the spacing between ranks, the rank helper searches the represented boundaries directly. This search uses only the sample length and probability.
+
 Both partition selection and sort-first evaluation copy flattened observations into scratch using whole-slice assignment. The selection path that also needs extrema collects them during its existing copy pass. Each caller owns its scratch through evaluation.
 
 The named in-place selection functions (`quantileInPlace`, `rcquantileInPlace`, and `makeQuantileInPlace`) allow partitioning the observations. Their sort-first counterparts (`quantileSortFirstInPlace`, `rcquantileSortFirstInPlace`, and `makeQuantileSortFirstInPlace`) use writable observations as the sorting workspace. Both families share the paths used by the corresponding `allowModifySlice=true` calls. Their allocation policies still apply to batch output and any selection scratch.

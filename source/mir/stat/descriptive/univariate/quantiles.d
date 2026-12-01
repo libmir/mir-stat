@@ -1781,9 +1781,12 @@ enum QuantileAlgo {
     +/
     type1,
     /++
-    Similar to type1, but averages at discontinuities, using the same
-    represented rank/n boundaries. For example, with ten sorted observations,
-    p = 0.1 averages the first two observations.
+    Find the first order statistic whose represented rank/n reaches p.
+    For interior probabilities, average it with the following observation if
+    p * (1 + 4 * epsilon) reaches the same boundary. The comparison uses
+    the probability type promoted to at least double, including its epsilon.
+    For ten observations and a double probability, both 0.1 and its immediate
+    predecessor average the first two observations. Its successor selects the second.
 
     $(H4 Weighted quantiles)
 
@@ -2305,7 +2308,24 @@ auto quantileRanks(QuantileAlgo quantileAlgo, G)(size_t n, G p)
         // Multiplying n*p can round a neighboring probability onto an integer.
         const GG nearest = n * probability + 0.5;
         // Clamp before converting: a rounded n can exceed size_t.max.
-        const size_t rank = nearest >= n ? n : cast(size_t)nearest;
+        size_t rank = nearest >= n ? n : cast(size_t)nearest;
+        static if (quantileAlgo == QuantileAlgo.type2)
+        {
+            // The nearest-rank shortcut needs the tolerance band and rounding
+            // error together to fit within half a rank. Reserve a quarter
+            // rank for each. For longer slices search the boundaries directly.
+            if (n * (4 * GG.epsilon) >= 0.25 && probability > 0 && probability < 1)
+            {
+                size_t low = 1, high = n;
+                while (low < high)
+                {
+                    const mid = low + (high - low) / 2;
+                    if (cast(GG)mid / n < probability) low = mid + 1;
+                    else high = mid;
+                }
+                rank = low;
+            }
+        }
         if (rank == 0)
         {
             j = j_1 = 0;
@@ -2324,7 +2344,8 @@ auto quantileRanks(QuantileAlgo quantileAlgo, G)(size_t n, G p)
             static if (quantileAlgo == QuantileAlgo.type1)
                 gamma = probability <= boundary ? 0 : 1;
             else
-                gamma = probability < boundary ? 0 : probability > boundary ? 1 : 0.5;
+                gamma = probability > boundary ? 1 :
+                    probability * (1 + 4 * GG.epsilon) >= boundary ? 0.5 : 0;
         }
     }
     else static if (quantileAlgo == QuantileAlgo.type3)
@@ -15352,8 +15373,7 @@ unittest
     assert(rcMedianAbsoluteDeviation(owner) == 1.5);
 }
 
-// Preserve ties and distinguish adjacent probabilities at represented rank/n
-// boundaries. A linear reference search does not rely on multiplying n*p.
+// A linear reference search locates the first represented rank/n reaching p.
 version(mir_stat_test)
 @safe pure nothrow @nogc
 private void testQuantileRankBoundaries(G)()
@@ -15377,7 +15397,7 @@ private void testQuantileRankBoundaries(G)()
                 while (rank < n && cast(W)p > cast(W)rank / n) ++rank;
                 const double lower = rank - 1;
                 const double average = lower +
-                    (rank < n && cast(W)p == cast(W)rank / n ? 0.5 : 0);
+                    (rank < n && cast(W)p * (1 + 4 * W.epsilon) >= cast(W)rank / n ? 0.5 : 0);
                 auto sample = values[0 .. n].sliced;
                 assert((quantileImpl!(double, QuantileAlgo.type1)(sample, p)) == lower);
                 assert((quantileImpl!(double, QuantileAlgo.type2)(sample, p)) == average);
@@ -15395,6 +15415,37 @@ unittest
     testQuantileRankBoundaries!float();
     testQuantileRankBoundaries!double();
     testQuantileRankBoundaries!real();
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.math: nextDown, nextUp;
+    enum algo = QuantileAlgo.type2;
+    const int[10] ten = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    assert(quantileAssumeSorted!algo(ten, 0.1 * (1 - 8 * double.epsilon)) == 1);
+    assert(quantileAssumeSorted!algo(ten, nextDown(0.1)) == 1.5);
+    assert(quantileAssumeSorted!algo(ten, 0.1) == 1.5);
+    assert(quantileAssumeSorted!algo(ten, nextUp(0.1)) == 2);
+
+    const int[3] three = [1, 2, 3];
+    const int[9] repeated = [1, 1, 1, 2, 2, 2, 3, 3, 3];
+    foreach (p; [nextDown(1.0 / 3), 1.0 / 3, nextUp(1.0 / 3)])
+    {
+        const expected = p > 1.0 / 3 ? 2.0 : 1.5;
+        assert(quantileAssumeSorted!algo(three, p) == expected);
+        assert(quantileAssumeSorted!algo(repeated, p) == expected);
+    }
+
+    static if (size_t.sizeof == 8)
+    {
+        // The tolerance spans several ranks. Average only with the successor
+        // of the observation selected by the probability itself.
+        enum size_t n = 1UL << 53;
+        const ranks = quantileRanks!algo(n, nextUp(0.5));
+        assert(ranks.lower == n / 2 && ranks.upper == n / 2 + 1 && ranks.fraction == 0.5);
+        assert(quantileRanks!algo(size_t.max, 1.0).lower == size_t.max - 1);
+    }
 }
 
 // Type 3 uses half-rank boundaries, with ties resolved by one-based parity.
