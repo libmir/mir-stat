@@ -402,7 +402,7 @@ template weightedMedian(F)
         rows = positive-weight rows in ascending value and then raw weight order,
             borrowed with $(LREF assumeWeightedSorted)
     Returns:
-        The scalar weighted median, averaging adjacent observations at an exact half-mass boundary.
+        The scalar weighted median, averaging adjacent observations when their cumulative boundary matches the half-mass query.
     +/
     F weightedMedian(Rows)(scope auto ref Rows rows)
         if (isSortedWeightedObservations!Rows)
@@ -467,8 +467,8 @@ Params:
         must be nondecreasing. At least one weight must be positive. All positive-weight
         observations must be finite.
 Returns:
-    The scalar relative averaged inverse CDF at 0.5. At an exact half-mass
-    boundary the result averages the adjacent positive-weight observations.
+    The scalar relative type 2 quantile at 0.5, including its boundary
+    comparison and averaging of adjacent distinct observations.
 +/
 auto weightedMedianAssumeSorted(F = void, Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
     if (is(F == void) || isFloatingPoint!F)
@@ -495,7 +495,7 @@ Params:
         Positive-weight rows must be ordered by observation, then by weight within ties.
 Returns:
     The scalar relative averaged inverse CDF at 0.5, averaging adjacent positive-weight
-    observations at an exact half-mass boundary.
+    observations when their cumulative boundary matches the half-mass query.
 +/
 auto weightedMedianAssumeSorted(F = void, Rows)(scope auto ref Rows rows)
     if (isSortedWeightedObservations!Rows && (is(F == void) || isFloatingPoint!F))
@@ -1774,6 +1774,9 @@ enum QuantileAlgo {
     divided by the total weight is at least $(TT p). At $(TT p = 0), return the
     smallest positive-weight observation. At $(TT p = 1), return the largest.
 
+    Compare each cumulative boundary in the probability type promoted to at
+    least double. If neighboring distinct outcomes have the same represented
+    boundary, compare their cumulative ratios in $(TT real).
     No interpolation is performed. Equal values contribute their combined mass.
     With equal positive weights this corresponds mathematically to
     $(LINK2 #.QuantileAlgo.type1, $(D QuantileAlgo.type1)), not the type7 default of $(LREF quantile).
@@ -1790,18 +1793,18 @@ enum QuantileAlgo {
 
     $(H4 Weighted quantiles)
 
-    Inverse weighted empirical CDF with averaging at exact boundaries.
+    Inverse weighted empirical CDF with averaging at cumulative boundaries.
 
     Use this when an empirical quantile should use the midpoint if the requested
     probability falls exactly between two distinct outcomes. For example, when
     half the total weight belongs to values at or below 0 and the next observed
-    value is 10, this convention gives a median of 5. Away from an exact boundary
-    it selects an observed value, so it does not provide continuous smoothing.
+    value is 10, this convention gives a median of 5. Outside the boundary
+    tolerance it selects an observed value.
 
     Treat equal observations as one value with their combined weight. As with
     $(LREF type1), select the first value whose cumulative weight reaches
     the requested probability after division by total weight. If that probability
-    exactly equals the normalized cumulative weight through that entire group,
+    matches the normalized cumulative boundary through that entire group,
     average that value and the next distinct value.
     Otherwise return the selected value. Zero-weight rows are ignored.
 
@@ -1811,10 +1814,11 @@ enum QuantileAlgo {
     averaging with the next distinct value. This estimator remains discontinuous
     when probabilities or weights cross a cumulative-weight boundary.
 
-    p=0 and p=1 return the positive-weight minimum and maximum. Boundary
-    equality is tested on cumulative weight divided by total weight in
-    $(TT real), without a tolerance; roundoff can affect whether averaging
-    occurs. Integral observations infer
+    p=0 and p=1 return the positive-weight minimum and maximum. Isolated
+    boundaries use the ordinary type 2 comparison in the probability type
+    promoted to at least double. If neighboring distinct
+    outcomes have the same represented boundary in that precision, use their
+    $(TT real) cumulative ratios and average only at equality. Integral observations infer
     double output; floating observations retain their type. Explicit output
     types must be floating-point. No effective sample size is used.
     +/
@@ -3116,6 +3120,18 @@ version(mir_stat_test)
     }
 }
 
+private int compareIsolatedCdfBoundary(QuantileAlgo algorithm, Work)(Work p, Work boundary)
+    @safe pure nothrow @nogc
+{
+    if (p > boundary) return 1;
+    static if (algorithm == QuantileAlgo.type2)
+    {
+        if (p * (1 + 4 * Work.epsilon) < boundary) return -1;
+    }
+    else if (p < boundary) return -1;
+    return 0;
+}
+
 // Compare an interior query with the cumulative mass at the end of a
 // distinct value. The adjacent masses delimit its neighboring boundaries
 // (zero and total at the ends). Zero denotes a boundary hit for the estimator.
@@ -3127,12 +3143,8 @@ private int compareRelativeCdfBoundary(QuantileAlgo algorithm, P)(
     alias Work = CommonType!(Unqual!P, double);
     const Work p = probability;
     const boundary = relativeCdfBoundary!Work(mass, total);
-    if (p > boundary) return 1;
-    static if (algorithm == QuantileAlgo.type2)
-    {
-        if (p * (1 + 4 * Work.epsilon) < boundary) return -1;
-    }
-    else if (p < boundary) return -1;
+    const cmp = compareIsolatedCdfBoundary!algorithm(p, boundary);
+    if (cmp) return cmp;
 
     // A shared narrow boundary can hide a positive-mass interval. Use the
     // stored precision and exact-boundary averaging throughout this cluster.
@@ -3176,6 +3188,92 @@ version(mir_stat_test)
         assert(compareRelativeCdfBoundary!(QuantileAlgo.type1)(
             1 / total, 0, 1, upper, total) == 0);
     }
+}
+
+private struct RelativeCdfGroup(T)
+{
+    size_t first, end;
+    real before, through;
+    T value;
+}
+
+private auto sortedCdfGroup(Workspace)(scope Workspace rows, size_t index)
+{
+    import std.traits: Unqual;
+    const value = rows[index].value;
+    size_t first = index, end = index + 1;
+    if (first && rows[first - 1].value == value)
+    {
+        size_t low;
+        while (low < first)
+        {
+            const mid = low + (first - low) / 2;
+            if (rows[mid].value < value) low = mid + 1;
+            else first = mid;
+        }
+    }
+    if (end < rows.length && rows[end].value == value)
+    {
+        size_t high = rows.length;
+        while (end < high)
+        {
+            const mid = end + (high - end) / 2;
+            if (rows[mid].value == value) end = mid + 1;
+            else high = mid;
+        }
+    }
+    return RelativeCdfGroup!(Unqual!(typeof(value)))(first, end,
+        first ? rows[first - 1].cumulative : 0, rows[end - 1].cumulative, value);
+}
+
+// Start from the wide lookup. Only the preceding group can newly reach p
+// when its boundary is rounded to the query precision. Colliding boundaries
+// retain their wide ordering. Fetch adjacent groups only near a boundary.
+private F finishRelativeCdfQuery(F, QuantileAlgo algorithm, alias groupAt, Group, P)(
+    Group group, P probability, real total, size_t length)
+{
+    import std.traits: CommonType, Unqual;
+    alias Work = CommonType!(Unqual!P, double);
+    const Work p = probability;
+    static if (Work.mant_dig < real.mant_dig)
+    {
+        if (group.first && relativeCdfBoundary!Work(group.before, total) == p)
+        {
+            const previous = groupAt(group.first - 1);
+            if (compareRelativeCdfBoundary!(QuantileAlgo.type1)(
+                p, previous.before, group.before, group.through, total) == 0)
+            {
+                static if (algorithm == QuantileAlgo.type2)
+                    return interpolateQuantile!F(previous.value, group.value, 0.5L);
+                else
+                    return cast(F) previous.value;
+            }
+        }
+    }
+    static if (algorithm == QuantileAlgo.type2)
+    {
+        if (group.end < length)
+        {
+            // Load the successor only if the isolated-boundary test hits.
+            if (compareIsolatedCdfBoundary!algorithm(p,
+                relativeCdfBoundary!Work(group.through, total)) == 0)
+            {
+                const next = groupAt(group.end);
+                if (compareRelativeCdfBoundary!algorithm(
+                    p, group.before, group.through, next.through, total) == 0)
+                    return interpolateQuantile!F(group.value, next.value, 0.5L);
+            }
+        }
+    }
+    return cast(F) group.value;
+}
+
+private F finishSortedCdfQuery(F, QuantileAlgo algorithm, Workspace, P)(
+    scope Workspace workspace, size_t low, P probability, real total)
+{
+    auto groupAt(size_t index) { return sortedCdfGroup(workspace, index); }
+    return finishRelativeCdfQuery!(F, algorithm, groupAt)(
+        groupAt(low), probability, total, workspace.length);
 }
 
 private auto weightedQuantileAt(F, WeightInterpretation interpretation, QuantileAlgo algorithm, Workspace, P)(
@@ -3239,27 +3337,92 @@ private auto weightedQuantileAt(F, WeightInterpretation interpretation, Quantile
             else
                 high = mid;
         }
-        static if (algorithm == QuantileAlgo.type2)
+        import std.traits: CommonType, Unqual;
+        alias Work = CommonType!(Unqual!P, double);
+        static if (algorithm == QuantileAlgo.type1 && Work.mant_dig == real.mant_dig)
+            return cast(F) workspace[low].value;
+        else
         {
-            // Locate the end of the equal-value group without changing scratch
-            // storage or adding a linear scan per probability.
-            size_t next = low + 1, end = workspace.length;
-            while (next < end)
-            {
-                const mid = next + (end - next) / 2;
-                if (workspace[mid].value == workspace[low].value)
-                    next = mid + 1;
-                else
-                    end = mid;
-            }
-            if (next < workspace.length && workspace[next - 1].cumulative / total == cast(real) probability)
-            {
-                // Same-sign subtraction and opposite-sign addition cannot
-                // overflow. Avoid halving each operand, which loses subnormals.
-                return interpolateQuantile!F(workspace[low].value, workspace[next].value, 0.5L);
-            }
+            // A group can only move left if the previous row reaches p in
+            // query precision. A group can only average if even its first
+            // reached row lies within the upper tolerance. Otherwise reading
+            // the one selected observation suffices, including for lazy views.
+            static if (Work.mant_dig < real.mant_dig)
+                const previousReaches = low &&
+                    relativeCdfBoundary!Work(workspace[low - 1].cumulative, total) >= probability;
+            else
+                enum previousReaches = false;
+            static if (algorithm == QuantileAlgo.type2)
+                const nearUpper = compareIsolatedCdfBoundary!algorithm(cast(Work) probability,
+                    relativeCdfBoundary!Work(workspace[low].cumulative, total)) == 0;
+            else
+                enum nearUpper = false;
+            if (!previousReaches && !nearUpper)
+                return cast(F) workspace[low].value;
+            return finishSortedCdfQuery!(F, algorithm)(workspace, low, probability, total);
         }
-        return cast(F) workspace[low].value;
+    }
+}
+
+// Query precision and the order of equal-value rows must agree across paths.
+version(mir_stat_test)
+@safe unittest
+{
+    import std.math: nextDown, nextUp;
+    alias A = QuantileAlgo;
+    const int[4] values = [1, 2, 2, 3], weights = [1, 3, 3, 3];
+    const int[4] shuffled = [2, 1, 3, 2], shuffledWeights = [3, 1, 3, 3];
+    const double[4] levels = [nextUp(0.1), 0.1, nextDown(0.1), 0.7];
+    const sorted = rcWeightedQuantileTableSortFirst(values, weights);
+    auto candidate = tryRcWeightedQuantileTableByPartition(shuffled, shuffledWeights);
+    assert(!candidate.isNull);
+    static foreach (algo; [A.type1, A.type2])
+    {{
+        const double[4] expected = algo == A.type1 ? [2.0, 1, 1, 2] : [2.0, 1.5, 1.5, 2.5];
+        double[4] output;
+        real[weightedQuantileScratchLength!algo(4, 4)] scratch;
+        weightedQuantileAssumeSortedInto!algo(values, weights, levels, output, scratch[]);
+        assert(output == expected);
+        assert(weightedQuantile!algo(shuffled, shuffledWeights, levels) == expected[]);
+        foreach (i, p; levels)
+        {
+            assert(sorted.quantile!algo(p) == expected[i]);
+            assert(candidate.get.quantile!algo(p) == expected[i]);
+        }
+    }}
+    // The first isolated boundary double-rounds through x87 real.
+    const int[3] small = [3, 1, 2], counts = [900, 115, 1036];
+    const double firstBoundary = 0x1.cb53c097c7155p-5;
+    auto isolated = tryRcWeightedQuantileTableByPartition(small, counts);
+    assert(!isolated.isNull);
+    static foreach (algo; [A.type1, A.type2])
+    {
+        assert(weightedQuantile!algo(small, counts, nextUp(firstBoundary)) == 2);
+        assert(isolated.get.quantile!algo(nextUp(firstBoundary)) == 2);
+        assert(weightedQuantileSortFirst!algo(small, counts, firstBoundary) ==
+            (algo == A.type1 ? 1 : 1.5));
+    }
+    static if (real.mant_dig > double.mant_dig)
+    {
+        // The integer batch cannot certify distinct double boundaries.
+        // Sorted fallback and retained partitions can inspect the neighbors.
+        const ulong heavy = 1UL << 54;
+        const ulong[3] largeCounts = [heavy, heavy, 1];
+        auto integerTable = tryRcWeightedQuantileTableByPartition(small, largeCounts);
+        assert(!integerTable.isNull);
+        static foreach (algo; [A.type1, A.type2])
+        {
+            assert(weightedQuantile!algo(small, largeCounts, 0.5) == 2);
+            assert(integerTable.get.quantile!algo(0.5) == 2);
+        }
+        const double[4] tiny = [1, 0x1p-55, 0x1p-55, 1];
+        auto partition = tryRcWeightedQuantileTableByPartition(values, tiny);
+        assert(!partition.isNull);
+        static foreach (algo; [A.type1, A.type2])
+        {
+            assert(weightedQuantileAssumeSorted!algo(values, tiny, 0.5) == 2);
+            assert(partition.get.quantile!algo(0.5) == 2);
+        }
     }
 }
 
@@ -3520,7 +3683,7 @@ private auto partitionWeightedRows(Workspace, Target)(scope Workspace rows,
 
 // Partition only ranges with outstanding requests. Each recursive call handles
 // fewer requests, so stack depth is bounded by the number of requested targets.
-private bool selectWeightedBatch(Workspace, Target, F, size_t N, Higher...)(scope Workspace rows,
+private bool selectWeightedBatch(Work = real, Workspace, Target, F, size_t N, Higher...)(scope Workspace rows,
     scope WeightedBatchRequest!Target[] requests, Target base, Target total,
     ref F[N] result, ref size_t budget, Higher higher)
 {
@@ -3544,9 +3707,9 @@ private bool selectWeightedBatch(Workspace, Target, F, size_t N, Higher...)(scop
         }
         else
         {
-            // Match the division and inclusive boundary used by sorted CDF lookup.
-            const lowerCut = before / total;
-            const upperCut = through / total;
+            // The eligibility bound makes both integer operands exact in Work.
+            const lowerCut = cast(Work) before / cast(Work) total;
+            const upperCut = cast(Work) through / cast(Work) total;
         }
         size_t first, next;
         if (lower)
@@ -3557,7 +3720,8 @@ private bool selectWeightedBatch(Workspace, Target, F, size_t N, Higher...)(scop
                (upper == rows.length || requests[next].target <= upperCut))
         {
             static if (Higher.length)
-                if (through < total && requests[next].target == upperCut)
+                if (through < total && compareIsolatedCdfBoundary!(QuantileAlgo.type2)(
+                    cast(Work) requests[next].target, upperCut) == 0)
                 {
                     // At the end of a group, average with its next distinct
                     // value. A left turn saved the successor if it lies outside
@@ -3577,7 +3741,8 @@ private bool selectWeightedBatch(Workspace, Target, F, size_t N, Higher...)(scop
                     const midpoint = interpolateQuantile!F(pivot, following, 0.5L);
                     do
                         result[requests[next++].outputIndex] = midpoint;
-                    while (next < requests.length && requests[next].target == upperCut);
+                    while (next < requests.length && compareIsolatedCdfBoundary!(QuantileAlgo.type2)(
+                        cast(Work) requests[next].target, upperCut) == 0);
                     continue;
                 }
             static if (is(Target == ulong))
@@ -3599,7 +3764,7 @@ private bool selectWeightedBatch(Workspace, Target, F, size_t N, Higher...)(scop
         }
         Higher leftBound;
         static if (Higher.length) leftBound[0] = pivot;
-        if (first && !selectWeightedBatch(rows[0 .. lower], requests[0 .. first],
+        if (first && !selectWeightedBatch!Work(rows[0 .. lower], requests[0 .. first],
                 base, total, result, budget, leftBound))
             return false;
         requests = requests[next .. $];
@@ -3648,6 +3813,14 @@ private bool tryWeightedBatch(WeightInterpretation interpretation, QuantileAlgo 
                 return false;
         }
         total += workspace[i].cumulative;
+    }
+    static if (interpretation == WeightInterpretation.relative)
+    {
+        import std.traits: CommonType, Unqual;
+        alias Work = CommonType!(Unqual!(typeof(levels[0])), double);
+        // Positive integer weights space distinct boundaries at least 1/total
+        // apart. Use sorted comparison when rounding could merge neighbors.
+        if (total > 2 / Work.epsilon) return false;
     }
     // A failed selection has only permuted complete rows. The ordinary sort
     // and prefix pass can finish in the same workspace.
@@ -3711,10 +3884,10 @@ private bool tryWeightedBatch(WeightInterpretation interpretation, QuantileAlgo 
     else static if (algorithm == QuantileAlgo.type2)
         // At the root, the highest value has cumulative probability one and
         // never needs a successor. Left partitions supply their actual bound.
-        return selectWeightedBatch(workspace, requests, 0.0L, total, batch.values, budget,
+        return selectWeightedBatch!Work(workspace, requests, 0.0L, total, batch.values, budget,
             typeof(workspace[0].value).init);
     else
-        return selectWeightedBatch(workspace, requests, 0.0L, total, batch.values, budget);
+        return selectWeightedBatch!Work(workspace, requests, 0.0L, total, batch.values, budget);
 }
 
 // Copy the validated positive-weight observations in preparation for queries.
@@ -4202,11 +4375,12 @@ For probability-weight algorithms, cumulative masses use compensated summation
 in $(TT real). Types 1 and 2 scale weights by a common power
 of two to avoid raw-sum overflow without introducing division roundoff into
 otherwise exactly representable weights. Other probability-weight algorithms
-divide by the largest weight. For type1 and type2, each
-boundary is the cumulative mass divided by the total mass in $(TT real).
-The requested probability is compared with that represented boundary without a
-tolerance. This avoids rounding the probability onto a boundary by multiplying
-it by the total mass. Rounding and underflow can affect tiny masses or
+divide by the largest weight. For type1 and type2, compare the query with the cumulative mass of each
+distinct outcome divided by total mass, rounded to the probability type promoted
+to at least double. Type 2 also averages immediately below an isolated boundary
+when the ordinary type 2 tolerance reaches it. If adjacent boundaries coincide
+in query precision, compare their $(TT real) ratios and average only at equality.
+Rounding and underflow can affect tiny masses or
 probabilities close to a boundary; arbitrary rescaling is not promised to give
 bitwise-identical results. Endpoints select the extrema of positive-weight data.
 Signed zeros compare equal; the sign of a selected zero is unspecified.
@@ -6884,7 +7058,7 @@ unittest
     import std.math: nextafter;
     alias q = rcWeightedQuantile!(QuantileAlgo.type2);
     const int[4] values = [0, 0, 10, 20], weights = [1, 1, 1, 1];
-    assert(q(values, weights, nextafter(0.5, 0.0)) == 0);
+    assert(q(values, weights, nextafter(0.5, 0.0)) == 5);
     assert(q(values, weights, 0.5) == 5);
     assert(q(values, weights, nextafter(0.5, 1.0)) == 10);
     const int[3] combinedValues = [0, 10, 20], combinedWeights = [2, 1, 1];
@@ -8569,7 +8743,7 @@ private bool hasOppositeZero(Rows, T)(Rows rows, T pivot)
 
 private enum maxWeightedPartitions = 64;
 
-private auto findWeightedPartition(Rows, Nodes, Mass, Target)(Rows rows, Nodes nodes, Mass total, Target target)
+private auto findWeightedPartition(bool byIndex = false, Rows, Nodes, Mass, Target)(Rows rows, Nodes nodes, Mass total, Target target)
 {
     size_t low, high = rows.length;
     Mass base = 0;
@@ -8609,7 +8783,12 @@ private auto findWeightedPartition(Rows, Nodes, Mass, Target)(Rows rows, Nodes n
             }
         }
         parent = id;
-        static if (is(Mass == real))
+        static if (byIndex)
+        {
+            const goLeft = target < hit.first;
+            const goRight = target >= hit.end;
+        }
+        else static if (is(Mass == real))
         {
             const goLeft = hit.first > low && target <= hit.before / total;
             const goRight = hit.end < high && target > hit.through / total;
@@ -8930,18 +9109,18 @@ private struct PartitionedWeightedQuantileTableImpl(Iterator, StateIterator, boo
     private F relativePartitionQuantile(F, A algorithm, Rows, Cache, P)(Rows rows, Cache cache, P probability)
     {
         const lower = findWeightedPartition(rows, cache, total, cast(real) probability);
-        const value = rows[lower.first].value;
-        static if (algorithm == A.type2)
+        auto asGroup(typeof(lower) hit)
         {
-            const boundary = lower.through / total;
-            if (probability == boundary && probability > 0 && probability < 1)
-            {
-                import std.math: nextafter;
-                const upper = findWeightedPartition(rows, cache, total, nextafter(boundary, 1.0L));
-                return interpolateQuantile!F(value, rows[upper.first].value, 0.5L);
-            }
+            return RelativeCdfGroup!Element(hit.first, hit.end, hit.before, hit.through,
+                rows[hit.first].value);
         }
-        return cast(F) value;
+        auto groupAt(size_t index)
+        {
+            return asGroup(findWeightedPartition!true(rows, cache, total, index));
+        }
+        if (probability == 0 || probability == 1) return cast(F) rows[lower.first].value;
+        return finishRelativeCdfQuery!(F, algorithm, groupAt)(
+            asGroup(lower), probability, total, rows.length);
     }
 
     /// ditto
@@ -13297,8 +13476,7 @@ Inputs are not modified. Sorting uses reference-counted scratch storage.
 Only one-dimensional inputs are supported. Weights must be finite and
 nonnegative, with at least one positive weight; observations with zero weight
 are excluded. Other input requirements and floating-point limits follow
-$(LREF weightedQuantile), including comparisons with represented CDF
-boundaries without a tolerance. Large integral observations can lose precision
+$(LREF weightedQuantile), including its type 2 cumulative-boundary comparison. Large integral observations can lose precision
 in the floating-point result.
 
 Params:
@@ -13324,7 +13502,7 @@ template rcWeightedMedian(F)
         rows = positive-weight rows in ascending value and then raw weight order,
             borrowed with $(LREF assumeWeightedSorted)
     Returns:
-        The scalar weighted median, averaging adjacent observations at an exact half-mass boundary.
+        The scalar weighted median, averaging adjacent observations when their cumulative boundary matches the half-mass query.
     +/
     F rcWeightedMedian(Rows)(scope auto ref Rows rows)
         if (isSortedWeightedObservations!Rows)
@@ -14160,7 +14338,7 @@ template makeWeightedMedian(F)
         rows = positive-weight rows in ascending value and then raw weight order,
             borrowed with $(LREF assumeWeightedSorted)
     Returns:
-        The scalar weighted median, averaging adjacent observations at an exact half-mass boundary.
+        The scalar weighted median, averaging adjacent observations when their cumulative boundary matches the half-mass query.
     +/
     F makeWeightedMedian(Allocator, Rows)(auto ref Allocator allocator, scope auto ref Rows rows)
         if (isSortedWeightedObservations!Rows)
@@ -15081,8 +15259,8 @@ The result has the same units as the observations; no normal-distribution
 consistency factor or sample-variance correction is applied.
 
 The relative-weight default, $(D type2), uses the same convention as
-$(LREF weightedMedian) for both stages: average adjacent observations at an
-exact halfway boundary. With equal weights this follows ordinary
+$(LREF weightedMedian) for both stages: average adjacent observations when their
+cumulative boundary matches the half-mass query. With equal weights this follows ordinary
 $(LREF medianAbsoluteDeviation); whole-number counts follow the MAD of the
 expanded sample. For values [0, 10] with equal weights, the center is 5,
 both absolute deviations are 5, and MAD is 5.
@@ -15672,19 +15850,30 @@ private void testWeightedInverseBoundaries(P, bool averaged)()
             const center = cast(P)(entries[j].cumulative / cumulative);
             foreach (P p; [nextafter(center, P(0)), center, nextafter(center, P(1))])
             {
-                size_t selected = 0;
-                while (selected + 1 < n && entries[selected].cumulative / cumulative < cast(real)p)
-                    ++selected;
-                if (p == 0) selected = 0;
-                if (p == 1) selected = n - 1;
-                double expected = entries[selected].value;
-                static if (averaged)
+                // Walk distinct values in order, independent of the initial
+                // binary lookup or any cached partition decisions.
+                double expected = p == 0 ? entries[0].value : entries[n - 1].value;
+                if (p > 0 && p < 1)
                 {
-                    size_t next = selected + 1;
-                    while (next < n && entries[next].value == expected) ++next;
-                    if (p > 0 && p < 1 && next < n &&
-                        entries[next - 1].cumulative / cumulative == cast(real)p)
-                        expected = (expected + entries[next].value) / 2;
+                    real previous = 0;
+                    for (size_t i; i < n;)
+                    {
+                        const value = entries[i++].value;
+                        while (i < n && entries[i].value == value) ++i;
+                        if (i == n) break;
+                        size_t following = i + 1;
+                        while (following < n && entries[following].value == entries[i].value)
+                            ++following;
+                        const mass = entries[i - 1].cumulative;
+                        const cmp = compareRelativeCdfBoundary!algorithm(
+                            p, previous, mass, entries[following - 1].cumulative, cumulative);
+                        if (cmp <= 0)
+                        {
+                            expected = averaged && cmp == 0 ? (value + entries[i].value) / 2 : value;
+                            break;
+                        }
+                        previous = mass;
+                    }
                 }
                 assert((weightedQuantileAt!(double, interpretation, algorithm)(entries[0 .. n], p, 1)) == expected);
             }
@@ -16072,7 +16261,7 @@ version(mir_stat_test)
             foreach (i; 0 .. grouped.length) grouped[i] = ldexp(totals[i], exponent);
             assert(q(values, scaled, 0.5L) == expected);
             assert(q(combined, grouped, 0.5L) == expected);
-            assert(q(values, scaled, nextafter(0.5L, 0.0L)) == 0);
+            assert(q(values, scaled, nextafter(0.5L, 0.0L)) == expected);
             assert(q(values, scaled, nextafter(0.5L, 1.0L)) == 1);
         }
         real[7] maskedValues = [real.nan, 0, -1, 1, -1, -1, 1];
@@ -16504,7 +16693,7 @@ version(mir_stat_test)
     // of the lower partition (10), whose successor is the ancestor pivot.
     const real[8] levels = [edge, 2.0L / 6, nextafter(edge, 0.0L), 1.0L / 6,
         nextafter(edge, 1.0L), 1, edge, 0];
-    const double[8] expected = [25, 20, 20, 15, 30, 30, 25, 10];
+    const double[8] expected = [25, 20, 25, 15, 30, 30, 25, 10];
     assert(weightedQuantile!(A.type2)(values, weights, levels) == expected[]);
     assert(rcWeightedQuantile!(A.type2)(values, weights, levels) == expected[]);
     auto custom = makeWeightedQuantile!(A.type2)(Mallocator.instance, values, weights, levels);
@@ -16796,7 +16985,7 @@ version(mir_stat_test)
         const upper = p * rows.length;
         foreach (i, level; [nextafter(p, 0.0), p, nextafter(p, 1.0)])
         {
-            const expected = upper - 1 + 0.5 * i;
+            const expected = i == 2 ? upper : upper - 0.5;
             const double[1] single = [level];
             assert(tryWeightedBatch!(meaning, algorithm)(rows[].sliced, 1, level, batch));
             assert(batch.values[0] == expected);

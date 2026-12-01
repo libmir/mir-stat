@@ -2,7 +2,7 @@
 
 This document describes how ordinary, frequency-count, and relative-weight quantiles prepare storage, schedule queries, and select ranks or cumulative masses. Thresholds describe the implementation. The API documentation defines the statistical and ownership contracts.
 
-All three families take `QuantileAlgo`. Ordinary quantiles support types 1 through 9. Frequency quantiles support types 7 and 8. Relative quantiles support types 1, 2, 7, 8, Harrell–Davis, and trimmed Harrell–Davis. The ordinary and frequency defaults are type 7, and the relative default is type 1. Prepared tables have narrower support as described below.
+All three families take `QuantileAlgo`. Ordinary quantiles support types 1 through 9. Frequency quantiles support types 7 and 8. Relative quantiles support types 1, 2, 7, 8, Harrellâ€“Davis, and trimmed Harrellâ€“Davis. The ordinary and frequency defaults are type 7, and the relative default is type 1. Prepared tables have narrower support as described below.
 
 ## Entry points and shared implementation
 
@@ -287,15 +287,14 @@ in caller order. It keeps at most eight requests and answers on the stack.
 
 `tryWeightedBatch` checks that the maximum weight times the number of positive
 weights fits an exact integer bound for the accumulator. This makes partition
-sums independent of addition order. A floating observation of negative zero
+sums independent of addition order. The total must also fit the exact integer range of the query precision (the probability type promoted to at least double). This keeps distinct group boundaries distinct after division. Larger totals use sorted lookup, which can check neighboring groups. A floating observation of negative zero
 uses the ordinary sort to preserve tie behavior. Each pivot is the median of
 three observations sampled near the quarter, halfway, and three-quarter
 positions. If partitioning would visit more than eight times the original row
 count, preparation sorts the partially partitioned workspace and evaluates the
 entire batch from its cumulative weights.
 
-With `type2`, a query exactly at the end of a group of equal
-values averages that value with the next distinct value. For example, with
+With `type2`, a query at or within the one-sided tolerance below a group boundary averages that value with the next distinct value. For example, with
 values `[10, 20, 20, 30]` and equal weights, probabilities 0.5 and 0.75
 return 20 and 25 respectively. At a boundary, selection scans the upper
 partition for its minimum, charging the scan to the same work budget. When
@@ -331,7 +330,7 @@ the two operations round differently does it defer to sorted lookup. Smaller wor
 
 ## Related weighted workspace preparation
 
-The internal `compareRelativeCdfBoundary` helper compares an interior type 1 or type 2 query with the cumulative mass at the end of a distinct observation value. It takes the cumulative masses at the neighboring distinct values so splitting a weight across tied rows does not introduce a boundary. For an isolated boundary, it uses the same comparison precision and type 2 tolerance as the ordinary estimator. If neighboring boundaries coincide in that precision, it compares against the stored `real` ratio with exact-boundary averaging. `relativeCdfBoundary` handles the rare case where first rounding a ratio to `real` and then to the comparison precision would select the wrong neighbor. The public weighted query paths still use their existing `real` comparisons.
+The internal `compareRelativeCdfBoundary` helper compares an interior type 1 or type 2 query with the cumulative mass at the end of a distinct observation value. It takes the cumulative masses at the neighboring distinct values so splitting a weight across tied rows does not introduce a boundary. For an isolated boundary, it uses the same comparison precision and type 2 tolerance as the ordinary estimator. If neighboring boundaries coincide in that precision, it compares against the stored `real` ratio with exact-boundary averaging. `relativeCdfBoundary` handles the rare case where first rounding a ratio to `real` and then to the comparison precision would select the wrong neighbor. Sorted lookup starts with a wide cumulative-mass search. When a boundary can affect the result, it checks the neighboring distinct values by row index. Borrowed sorted lookup uses the same comparison and reads only the selected observation when both neighboring row boundaries are outside the comparison window.
 
 `prepareWeightedQuantileWorkspace` prepares the sorted entries used by weighted
 quantile calls and weighted tables. Its forward prefix pass uses
@@ -372,4 +371,4 @@ The explicit `frequencyQuantileTableByPartition` family copies positive-count ro
 
 For relative weights, `tryWeightedQuantileTableByPartition`, `tryRcWeightedQuantileTableByPartition`, and `tryMakeWeightedQuantileTableByPartition` return a nullable table. The validation traversal expresses the positive weights as integers on a common power-of-two grid. The integer total must fit in the smaller of the `real` significand and 64 bits. This makes every partial mass exact regardless of partition order. Positive-weight observations containing both signs of zero also decline. A single positive-weight row always qualifies. A decline allocates no storage; the caller can choose `SortFirst` for ordered accumulation. Eligibility can depend on the target precision of `real`.
 
-On success the copy uses the same power-of-two normalization as sorted inverse CDF. The table shares the bounded node cache and ownership policy used for frequencies. Each pivot stores normalized mass before and through the equal-value group. Queries compare probabilities with those cumulative masses divided by total mass. At an exact interior group boundary, averaged inverse CDF locates the successor using the next representable probability and applies the sorted evaluator's midpoint interpolation.
+On success the copy uses the same power-of-two normalization as sorted inverse CDF. The table shares the bounded node cache and ownership policy used for frequencies. Each pivot stores normalized mass before and through the equal-value group. Queries compare probabilities with those cumulative masses divided by total mass. Queries near an interior boundary use the same comparison as sorted lookup. The table can locate an adjacent group by row index through the existing partition cache, including when two boundaries round to the same probability. Type 2 averages with the next distinct value when the comparison reaches the group boundary.
