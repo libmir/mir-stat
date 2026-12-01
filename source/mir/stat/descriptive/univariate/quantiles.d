@@ -1830,7 +1830,9 @@ enum QuantileAlgo {
     (k+0.5)/n, calculated in the probability type promoted to at least double.
     At that boundary, select the observation with the even one-based rank.
     Probabilities immediately below or above select rank k or k+1,
-    respectively. Clamp to the first and last observations at the endpoints.
+    respectively. If several half ranks round to the same probability,
+    round the exact product of n and p to the nearest rank, with ties to even.
+    Clamp to the first and last observations at the endpoints.
 
     Mir compares the probability directly with the represented boundary to
     keep the result monotonic. R's default rank tolerance can give a different
@@ -2292,6 +2294,70 @@ private struct QuantileRanks(G)
     }
 }
 
+// With midpoint=true, find the first rank whose boundary rounds above p.
+// The cutoff is halfway between p and its successor; equality rounds to
+// the even significand. With midpoint=false, resolve coincident type 3
+// boundaries directly by rounding the exact n*p to the nearest even rank.
+private size_t largeQuantileRank(QuantileAlgo algorithm, bool midpoint = true, G)(
+    size_t n, G p) @safe pure nothrow @nogc
+{
+    import core.int128: Cent, One, add, mul, shl, shr, sub, tst, ugt;
+    import std.math: frexp, ldexp;
+
+    if (p == 0) return 1;
+    int exponent;
+    const significand = cast(ulong)ldexp(frexp(p, exponent), G.mant_dig);
+    const shift = G.mant_dig - exponent;
+    // Even the largest possible numerator is below 2^128.
+    if (shift >= 128) return 1;
+
+    auto product = mul(significand, cast(ulong)n);
+    static if (midpoint)
+    {
+        // (significand + 1/2)*n in integer units. For odd n, retain
+        // the extra half unit as a sticky bit in the comparisons below.
+        Cent halfCount;
+        halfCount.lo = n >> 1;
+        product = add(product, halfCount);
+    }
+    const sticky = midpoint && (n & 1);
+    const whole = shr(product, shift);
+    const remainder = sub(product, shl(whole, shift));
+    static if (algorithm == QuantileAlgo.type1)
+        const increment = tst(remainder) || sticky || !(significand & 1);
+    else
+    {
+        const half = shl(One, shift - 1);
+        const roundUpOnTie = midpoint ? !(significand & 1) : (whole.lo & 1);
+        const increment = ugt(remainder, half) || (remainder == half && (sticky || roundUpOnTie));
+    }
+    const rank = cast(size_t)(whole.lo + increment);
+    return rank ? rank : 1;
+}
+
+private size_t largeDiscontinuousQuantileIndex(QuantileAlgo algorithm, G)(
+    size_t n, G probability) @safe pure nothrow @nogc
+{
+    // Keep this rare path out of the ordinary scalar query loop.
+    pragma(inline, false);
+    size_t rank = 1;
+    if (probability == 1) rank = n;
+    else if (probability > 0)
+    {
+        import std.math: nextDown;
+        rank = largeQuantileRank!algorithm(n, nextDown(probability));
+        static if (algorithm == QuantileAlgo.type3)
+        {
+            const after = largeQuantileRank!algorithm(n, probability);
+            if (after - rank > 1)
+                rank = largeQuantileRank!(algorithm, false)(n, probability);
+            else if (after > rank && (rank & 1))
+                ++rank;
+        }
+    }
+    return rank - 1;
+}
+
 @fmamath private @safe pure nothrow @nogc
 auto quantileRanks(QuantileAlgo quantileAlgo, G)(size_t n, G p)
     if (isHyndmanFanQuantile!quantileAlgo)
@@ -2303,6 +2369,17 @@ auto quantileRanks(QuantileAlgo quantileAlgo, G)(size_t n, G p)
     import std.traits: Unqual, CommonType;
     alias GG = CommonType!(Unqual!G, double);
     const GG probability = p;
+
+    static if ((quantileAlgo == QuantileAlgo.type1 || quantileAlgo == QuantileAlgo.type3)
+            && GG.mant_dig <= size_t.sizeof * 8)
+    {
+        // Beyond this length the nearest-rank shortcut can lose a half rank.
+        if (n > (1UL << (GG.mant_dig - 1)))
+        {
+            const index = largeDiscontinuousQuantileIndex!quantileAlgo(n, probability);
+            return QuantileRanks!GG(index, index, 0);
+        }
+    }
 
     size_t j, j_1;
     GG gamma;
@@ -15736,6 +15813,40 @@ version(mir_stat_test)
         const ranks = quantileRanks!algo(n, nextUp(0.5));
         assert(ranks.lower == n / 2 && ranks.upper == n / 2 + 1 && ranks.fraction == 0.5);
         assert(quantileRanks!algo(size_t.max, 1.0).lower == size_t.max - 1);
+    }
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    static if (size_t.sizeof == 8)
+    {
+        import mir.ndslice.topology: iota;
+        import std.math: nextDown, nextUp;
+        enum n = 1UL << 53;
+        enum k = 3UL << 51;
+        // iota exposes each selected zero-based index without allocating.
+        auto integers = iota(n - 4);
+        enum first = QuantileAlgo.type1;
+        assert(quantileAssumeSorted!first(integers, nextDown(0.75)) == k - 5);
+        assert(quantileAssumeSorted!first(integers, 0.75) == k - 4);
+        assert(quantileAssumeSorted!first(integers, nextUp(0.75)) == k - 3);
+
+        auto halfRanks = iota(n - 2);
+        enum nearest = QuantileAlgo.type3;
+        assert(quantileAssumeSorted!nearest(halfRanks, nextDown(0.75)) == k - 3);
+        assert(quantileAssumeSorted!nearest(halfRanks, 0.75) == k - 3);
+        assert(quantileAssumeSorted!nearest(halfRanks, nextUp(0.75)) == k - 1);
+
+        // Several adjacent half ranks round to 0.5 at this length in double.
+        // Resolve them at the exact half rank, choosing the even sample rank.
+        enum midpoint = 1UL << 63;
+        assert(quantileRanks!nearest(size_t.max, 0.5).lower == midpoint - 1);
+        static if (real.mant_dig == 64)
+        {
+            assert(quantileRanks!first(size_t.max, 0.5L).lower == midpoint - 1);
+            assert(quantileRanks!nearest(size_t.max, 0.5L).lower == midpoint - 1);
+        }
     }
 }
 
