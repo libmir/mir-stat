@@ -331,6 +331,8 @@ the two operations round differently does it defer to sorted lookup. Smaller wor
 
 ## Related weighted workspace preparation
 
+The internal `compareRelativeCdfBoundary` helper compares an interior type 1 or type 2 query with the cumulative mass at the end of a distinct observation value. It takes the cumulative masses at the neighboring distinct values so splitting a weight across tied rows does not introduce a boundary. For an isolated boundary, it uses the same comparison precision and type 2 tolerance as the ordinary estimator. If neighboring boundaries coincide in that precision, it compares against the stored `real` ratio with exact-boundary averaging. `relativeCdfBoundary` handles the rare case where first rounding a ratio to `real` and then to the comparison precision would select the wrong neighbor. The public weighted query paths still use their existing `real` comparisons.
+
 `prepareWeightedQuantileWorkspace` prepares the sorted entries used by weighted
 quantile calls and weighted tables. Its forward prefix pass uses
 `cumulativeSumInto` over a writable view of the existing cumulative-weight field:

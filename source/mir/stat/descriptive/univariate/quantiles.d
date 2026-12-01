@@ -3065,6 +3065,119 @@ private auto frequencyQuantileFromRank(F, Workspace)(
     return interpolateQuantile!F(workspace[first].value, workspace[first + 1].value, fraction);
 }
 
+// Round a ratio of stored masses once in the query's working precision.
+private P relativeCdfBoundary(P)(real mass, real total) @safe pure nothrow @nogc
+{
+    const wide = mass / total;
+    const rounded = cast(P) wide;
+    static if (P.mant_dig < real.mant_dig)
+    {
+        if (wide != rounded)
+        {
+            import std.math: frexp, ldexp, nextDown, nextUp;
+            const other = wide > rounded ? nextUp(rounded) : nextDown(rounded);
+            const real gap = wide > rounded ? cast(real)other - rounded : cast(real)rounded - other;
+            if ((wide > rounded ? wide - rounded : rounded - wide) == gap / 2)
+            {
+                // The wide quotient is exactly halfway between two P values.
+                // Compute the exact remainder in units of their spacing. The
+                // power-of-two scaling keeps the divisor near one even for
+                // subnormal masses, and does not change its significand.
+                int totalExponent, gapExponent;
+                const divisor = frexp(total, totalExponent);
+                frexp(gap, gapExponent);
+                const remainder = ldexp(mass, 1 - gapExponent - totalExponent) % divisor;
+                if (remainder != divisor / 2)
+                    return (remainder > divisor / 2) == (other > rounded) ? other : rounded;
+                // A true tie already rounded to the even significand.
+            }
+        }
+    }
+    return rounded;
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.math: ldexp, nextUp;
+    // Both ratios round to a double midpoint in x87 extended precision,
+    // with the exact quotient on opposite sides in the two cases.
+    foreach (scale; [real.min_normal, 1.0L, ldexp(1.0L, real.max_exp - 12)])
+    {
+        assert(relativeCdfBoundary!double(115 * scale, 2051 * scale) == 0x1.cb53c097c7155p-5);
+        assert(relativeCdfBoundary!double(1999 * scale, 2055 * scale) == 0x1.f20c355158d25p-1);
+    }
+    static if (real.mant_dig > double.mant_dig)
+    {
+        // Exact midpoints on either side of an odd double round to even.
+        const real step = double.epsilon / 2;
+        assert(relativeCdfBoundary!double(0.5L + step / 2, 1) == 0.5);
+        assert(relativeCdfBoundary!double(0.5L + 3 * step / 2, 1) == nextUp(nextUp(0.5)));
+    }
+}
+
+// Compare an interior query with the cumulative mass at the end of a
+// distinct value. The adjacent masses delimit its neighboring boundaries
+// (zero and total at the ends). Zero denotes a boundary hit for the estimator.
+private int compareRelativeCdfBoundary(QuantileAlgo algorithm, P)(
+    P probability, real previous, real mass, real following, real total) @safe pure nothrow @nogc
+    if (isWeightedInverseCDF!algorithm)
+{
+    import std.traits: CommonType, Unqual;
+    alias Work = CommonType!(Unqual!P, double);
+    const Work p = probability;
+    const boundary = relativeCdfBoundary!Work(mass, total);
+    if (p > boundary) return 1;
+    static if (algorithm == QuantileAlgo.type2)
+    {
+        if (p * (1 + 4 * Work.epsilon) < boundary) return -1;
+    }
+    else if (p < boundary) return -1;
+
+    // A shared narrow boundary can hide a positive-mass interval. Use the
+    // stored precision and exact-boundary averaging throughout this cluster.
+    if (relativeCdfBoundary!Work(previous, total) == boundary ||
+        relativeCdfBoundary!Work(following, total) == boundary)
+    {
+        const wide = mass / total;
+        return p < wide ? -1 : p > wide ? 1 : 0;
+    }
+    return 0;
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.math: nextDown, nextUp;
+    alias first = compareRelativeCdfBoundary!(QuantileAlgo.type1, double);
+    alias averaged = compareRelativeCdfBoundary!(QuantileAlgo.type2, double);
+    assert(first(nextDown(0.1), 0, 1, 2, 10) < 0);
+    assert(first(0.1, 0, 1, 2, 10) == 0);
+    assert(first(nextUp(0.1), 0, 1, 2, 10) > 0);
+    assert(averaged(nextDown(0.1), 0, 1, 2, 10) == 0);
+    assert(averaged(0.1, 0, 1, 2, 10) == 0);
+    assert(averaged(nextUp(0.1), 0, 1, 2, 10) > 0);
+
+    static foreach (P; AliasSeq!(float, double, real))
+    {
+        assert(compareRelativeCdfBoundary!(QuantileAlgo.type2)(
+            P(0.375), 1, 3, 5, 8) == 0);
+    }
+    static if (real.mant_dig > double.mant_dig)
+    {
+        // The interval occupied by the middle value straddles double 0.5.
+        const real tiny = 0x1p-54L, upper = 1 + tiny, total = 2 + tiny;
+        static foreach (query; AliasSeq!(first, averaged))
+        {
+            assert(query(0.5, 0, 1, upper, total) > 0);
+            assert(query(0.5, 1, upper, total, total) < 0);
+        }
+        // A real query resolves both boundaries without narrowing.
+        assert(compareRelativeCdfBoundary!(QuantileAlgo.type1)(
+            1 / total, 0, 1, upper, total) == 0);
+    }
+}
+
 private auto weightedQuantileAt(F, WeightInterpretation interpretation, QuantileAlgo algorithm, Workspace, P)(
     scope Workspace workspace, P probability, real effectiveSize)
 {
