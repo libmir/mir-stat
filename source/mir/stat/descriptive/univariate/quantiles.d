@@ -2357,6 +2357,29 @@ private ulong largeDiscontinuousQuantileIndex(QuantileAlgo algorithm, G)(
     return rank - 1;
 }
 
+private QuantileRanks!(G, Index) largeType2QuantileRanks(G, Index)(Index n, G probability)
+    @safe pure nothrow @nogc
+{
+    pragma(inline, false);
+    import std.math: nextDown;
+    alias firstAbove = largeQuantileRank!(QuantileAlgo.type1, true, G);
+    alias Ranks = QuantileRanks!(G, Index);
+    if (probability == 0) return Ranks(0, 0, 0);
+    if (probability == 1) return Ranks(n - 1, n - 1, 0);
+
+    // The first boundary above the predecessor is the first that reaches p.
+    const rank = cast(Index) firstAbove(n, nextDown(probability));
+    if (rank < n)
+    {
+        const G limit = probability * (1 + 4 * G.epsilon);
+        // If the first boundary above the limit is later, rank/n rounded
+        // into the tolerance band. Average with the immediate successor.
+        if (limit >= 1 || firstAbove(n, limit) > rank)
+            return Ranks(rank - 1, rank, 0.5);
+    }
+    return Ranks(rank - 1, rank - 1, 0);
+}
+
 @fmamath private @safe pure nothrow @nogc
 auto quantileRanks(QuantileAlgo quantileAlgo, G, Index)(const Index n, G p)
     if (isHyndmanFanQuantile!quantileAlgo)
@@ -2384,28 +2407,19 @@ auto quantileRanks(QuantileAlgo quantileAlgo, G, Index)(const Index n, G p)
     GG gamma;
     static if (quantileAlgo == QuantileAlgo.type1 || quantileAlgo == QuantileAlgo.type2)
     {
+        static if (quantileAlgo == QuantileAlgo.type2 && GG.mant_dig <= 64
+                && GG.mant_dig - 5 < Index.sizeof * 8)
+        {
+            // Reserve a quarter rank each for the tolerance and rounding
+            // error. Above this cutoff the nearest rank can miss the band.
+            if (n >= (1UL << (GG.mant_dig - 5)))
+                return largeType2QuantileRanks!(GG, Index)(n, probability);
+        }
         // Locate the nearest discontinuity, then compare probabilities directly.
         // Multiplying n*p can round a neighboring probability onto an integer.
         const GG nearest = n * probability + 0.5;
         // Clamp before converting: a rounded n can exceed Index.max.
-        Index rank = nearest >= n ? n : cast(Index)nearest;
-        static if (quantileAlgo == QuantileAlgo.type2)
-        {
-            // The nearest-rank shortcut needs the tolerance band and rounding
-            // error together to fit within half a rank. Reserve a quarter
-            // rank for each. For longer slices search the boundaries directly.
-            if (n * (4 * GG.epsilon) >= 0.25 && probability > 0 && probability < 1)
-            {
-                Index low = 1, high = n;
-                while (low < high)
-                {
-                    const mid = low + (high - low) / 2;
-                    if (cast(GG)mid / n < probability) low = mid + 1;
-                    else high = mid;
-                }
-                rank = low;
-            }
-        }
+        const Index rank = nearest >= n ? n : cast(Index)nearest;
         if (rank == 0)
         {
             j = j_1 = 0;
@@ -4461,6 +4475,18 @@ version (mir_stat_test) @safe pure nothrow unittest
     assert(frequencyQuantile!(QuantileAlgo.type1)(data, counts, 0.5) == 0);
     assert(frequencyQuantile!(QuantileAlgo.type2)(data, counts, 0.5) == 5);
     assert(frequencyQuantile!float(data, counts, 1.0, 0.25) == [10.0f, 2.5f]);
+}
+
+// At an expanded-rank boundary type 2 averages two observations.
+// Half a rank farther into the sample, it selects the second observation.
+version(mir_stat_test) @safe pure nothrow @nogc unittest
+{
+    enum ulong total = 1UL << 48;
+    const int[3] values = [0, 4, 10];
+    const ulong[3] counts = [1, 1, total - 2];
+    const table = rcFrequencyQuantileTableSortFirst(values, counts);
+    assert(table.quantile!(QuantileAlgo.type2)(1.0 / total) == 2);
+    assert(table.quantile!(QuantileAlgo.type2)(1.5 / total) == 4);
 }
 
 /++
@@ -15973,6 +15999,13 @@ version(mir_stat_test)
         const ranks = quantileRanks!algo(n, nextUp(0.5));
         assert(ranks.lower == n / 2 && ranks.upper == n / 2 + 1 && ranks.fraction == 0.5);
         assert(quantileRanks!algo(size_t.max, 1.0).lower == size_t.max - 1);
+
+        // The two middle observations are both ten. Rounding the length
+        // to double first would put the last zero at probability one half.
+        import mir.ndslice.topology: iota, map;
+        enum size_t length = 2 * n + 2;
+        auto sample = iota(length).map!(i => i < n ? 0 : 10);
+        assert(quantileAssumeSorted!algo(sample, 0.5) == 10);
     }
 }
 
