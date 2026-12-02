@@ -126,7 +126,7 @@ import std.traits: isIterable, isMutable, isIntegral;
 
 import mir.stat.descriptive.univariate.internal.partition: PartitionPivotStrategy;
 import mir.stat.descriptive.univariate.internal.types: statType, meanType;
-import mir.stat.descriptive.univariate.means: mean;
+import mir.stat.descriptive.univariate.means: mean, midpoint;
 
 private meanType!F allocatedMedian(F, bool allowModify, QuantileAllocation allocation,
     Allocator, Data)(ref Allocator allocator, scope auto ref Data data)
@@ -2286,8 +2286,9 @@ private struct QuantileRanks(G, Index = size_t)
         else
         {
             if (lower == upper) return cast(F) values[lower];
-            static if (algorithm == QuantileAlgo.type2)
-                return interpolateQuantile!F(values[lower], values[upper], G(0.5));
+            static if (algorithm == QuantileAlgo.type2 &&
+                (isIntegral!(typeof(values[0])) || isFloatingPoint!(typeof(values[0]))))
+                return midpoint!F(values[lower], values[upper]);
             else
                 return interpolateQuantile!F(values[lower], values[upper], fraction);
         }
@@ -3162,16 +3163,8 @@ private FrequencyQuantileRank compensatedFrequencyQuantileRank(QuantileAlgo algo
     return FrequencyQuantileRank(index, fraction);
 }
 
-// Use the ordinary query precision when averaging two expanded-sample ranks.
-private F frequencyMidpoint(F, P, T)(T a, T b)
-{
-    import std.traits: CommonType, Unqual;
-    alias G = CommonType!(Unqual!P, double);
-    return interpolateQuantile!F(a, b, G(0.5));
-}
-
 // Locate a conceptual order statistic without expanding occurrence counts.
-private auto frequencyQuantileFromRank(F, QuantileAlgo algorithm, P, Workspace)(
+private auto frequencyQuantileFromRank(F, QuantileAlgo algorithm, Workspace)(
     scope Workspace workspace, ulong index, real fraction)
 {
     size_t first = 0, last = workspace.length - 1;
@@ -3189,7 +3182,7 @@ private auto frequencyQuantileFromRank(F, QuantileAlgo algorithm, P, Workspace)(
         if (fraction == 0) return cast(F)value;
         const next = first + (workspace[first].cumulative == index + 1);
         static if (algorithm == QuantileAlgo.type2)
-            return frequencyMidpoint!(F, P)(value, workspace[next].value);
+            return midpoint!F(value, workspace[next].value);
         else
         {
             if (next == first) return cast(F)value;
@@ -3373,7 +3366,7 @@ private F finishRelativeCdfQuery(F, QuantileAlgo algorithm, alias groupAt, Group
                 p, previous.before, group.before, group.through, total) == 0)
             {
                 static if (algorithm == QuantileAlgo.type2)
-                    return interpolateQuantile!F(previous.value, group.value, 0.5L);
+                    return midpoint!F(previous.value, group.value);
                 else
                     return cast(F) previous.value;
             }
@@ -3390,7 +3383,7 @@ private F finishRelativeCdfQuery(F, QuantileAlgo algorithm, alias groupAt, Group
                 const next = groupAt(group.end);
                 if (compareRelativeCdfBoundary!algorithm(
                     p, group.before, group.through, next.through, total) == 0)
-                    return interpolateQuantile!F(group.value, next.value, 0.5L);
+                    return midpoint!F(group.value, next.value);
             }
         }
     }
@@ -3422,7 +3415,7 @@ private auto weightedQuantileAt(F, WeightInterpretation interpretation, Quantile
         const rank = frequencyQuantileRank!algorithm(total, probability);
         if (rank.index == total - 1) return cast(F) workspace[$ - 1].value;
         if (rank.index == 0 && rank.fraction == 0) return cast(F) workspace[0].value;
-        return frequencyQuantileFromRank!(F, algorithm, P)(workspace, rank.index, rank.fraction);
+        return frequencyQuantileFromRank!(F, algorithm)(workspace, rank.index, rank.fraction);
     }
     else static if (algorithm == QuantileAlgo.type7 || algorithm == QuantileAlgo.type8)
         return weightedUniformQuantileAt!(F, algorithm)(workspace, cast(real) probability, effectiveSize);
@@ -3867,9 +3860,9 @@ private bool selectWeightedBatch(Work = real, Workspace, Target, F, size_t N, Hi
                             if (rows[j].value < following)
                                 following = rows[j].value;
                     }
-                    const midpoint = interpolateQuantile!F(pivot, following, 0.5L);
+                    const average = midpoint!F(pivot, following);
                     do
-                        result[requests[next++].outputIndex] = midpoint;
+                        result[requests[next++].outputIndex] = average;
                     while (next < requests.length && compareIsolatedCdfBoundary!(QuantileAlgo.type2)(
                         cast(Work) requests[next].target, upperCut) == 0);
                     continue;
@@ -4005,7 +3998,7 @@ private bool tryWeightedBatch(WeightInterpretation interpretation, QuantileAlgo 
                 continue;
             const right = values[2 * i + 1].value;
             static if (algorithm == QuantileAlgo.type2)
-                batch.values[i] = frequencyMidpoint!(F, typeof(levels[0]))(left, right);
+                batch.values[i] = midpoint!F(left, right);
             else if (left != right)
                 batch.values[i] = interpolateQuantile!F(left, right, fractions[i]);
             else static if (isIntegral!(typeof(left)))
@@ -7336,11 +7329,12 @@ version(mir_stat_test) @safe unittest
     static assert(is(typeof(frequencyQuantile!(A.type3)(values, values, 0.5)) == int));
     static assert(is(typeof(frequencyQuantile!(A.type2)(values, values, 0.5)) == double));
     // This integer lies one unit above a float rounding midpoint. Use
-    // the same interpolation precision whether the ranks share a count
+    // the correctly rounded midpoint whether the ranks share a count
     // row, occupy distinct rows, or come from an expanded ordinary slice.
     enum long nearMidpoint = (1L << 62) + (1L << 38) + 1;
     const long[2] repeated = [nearMidpoint, nearMidpoint];
-    const expected = quantileAssumeSorted!(float, A.type2)(repeated, 0.5);
+    const expected = nextUp(0x1p62f);
+    assert(quantileAssumeSorted!(float, A.type2)(repeated, 0.5) == expected);
     auto oneRow = frequencyQuantileTableByPartition([nearMidpoint], [2]);
     assert(oneRow.quantile!(float, A.type2)(0.5) == expected);
     assert(frequencyQuantile!(float, A.type2)([nearMidpoint], [2], 0.5) == expected);
@@ -7351,6 +7345,41 @@ version(mir_stat_test) @safe unittest
     const int[2] pair = [0, 10];
     assert(frequencyQuantile!(A.type1)(pair, [k - 3, n - k - 1], 0.75) == 0);
     assert(frequencyQuantile!(A.type3)(pair, [k - 2, n - k], 0.75) == 0);
+}
+
+// Unit counts and equal relative weights reproduce the ordinary type 2 boundary.
+version(mir_stat_test) @safe unittest
+{
+    import std.math: nextDown, nextUp;
+    enum a = QuantileAlgo.type2;
+    const long[2] values = [long.min, long.max];
+    const int[2] weights = [1, 1];
+    const double[4] levels = [0.25, nextDown(0.5), 0.5, nextUp(0.5)];
+    const double[4] expected = [cast(double)long.min, -0.5, -0.5, cast(double)long.max];
+
+    auto ordinary = quantileTable(values);
+    auto frequency = frequencyQuantileTableSortFirst(values, weights);
+    auto relative = weightedQuantileTableSortFirst(values, weights);
+    auto frequencyPartitions = frequencyQuantileTableByPartition(values, weights);
+    auto relativePartitions = tryWeightedQuantileTableByPartition(values, weights);
+    assert(!relativePartitions.isNull);
+    auto ordinaryBatch = quantile!a(values, levels);
+    auto frequencyBatch = frequencyQuantile!a(values, weights, levels);
+    auto relativeBatch = weightedQuantile!a(values, weights, levels);
+    foreach (i, p; levels)
+    {
+        assert(ordinaryBatch[i] == expected[i] && ordinary.quantile!a(p) == expected[i]);
+        assert(frequencyBatch[i] == expected[i] && frequency.quantile!a(p) == expected[i]);
+        assert(relativeBatch[i] == expected[i] && relative.quantile!a(p) == expected[i]);
+        assert(frequencyPartitions.quantile!a(p) == expected[i]);
+        assert(relativePartitions.get.quantile!a(p) == expected[i]);
+    }
+
+    // The exact average ends halfway between two doubles and rounds to even.
+    const double[2] rounded = [1.0, 1e16];
+    assert(quantile!a(rounded, 0.5) == 5e15);
+    assert(frequencyQuantile!a(rounded, weights, 0.5) == 5e15);
+    assert(weightedQuantile!a(rounded, weights, 0.5) == 5e15);
 }
 
 // Unordered batches take the count-partition path. Borrowed queries use the same ranks.
@@ -9331,7 +9360,7 @@ private struct PartitionedWeightedQuantileTableImpl(Iterator, StateIterator, boo
         {
             static if (interpretation == WeightInterpretation.frequency && algorithm == A.type2)
                 if (probability > 0 && probability < 1 && frequencyQuantileRank!algorithm(total, probability).fraction)
-                    return frequencyMidpoint!(F, P)(rows[0].value, rows[0].value);
+                    return midpoint!F(rows[0].value, rows[0].value);
             return cast(F) rows[0].value;
         }
         auto cache = nodes.lightScope;
@@ -9353,12 +9382,12 @@ private struct PartitionedWeightedQuantileTableImpl(Iterator, StateIterator, boo
         {
             const upper = findWeightedPartition(rows, cache, total, rank.index + 2);
             static if (algorithm == A.type2)
-                return frequencyMidpoint!(F, P)(value, rows[upper.first].value);
+                return midpoint!F(value, rows[upper.first].value);
             else
                 return interpolateQuantile!F(value, rows[upper.first].value, rank.fraction);
         }
         static if (algorithm == A.type2)
-            return frequencyMidpoint!(F, P)(value, value);
+            return midpoint!F(value, value);
         else if (lower.end - lower.first > 1)
         {
             const interpolated = interpolateQuantile!F(value, value, rank.fraction);
