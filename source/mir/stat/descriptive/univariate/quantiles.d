@@ -2301,7 +2301,7 @@ private struct QuantileRanks(G, Index = size_t)
 private ulong largeQuantileRank(QuantileAlgo algorithm, bool midpoint = true, G)(
     ulong n, G p) @safe pure nothrow @nogc
 {
-    import core.int128: Cent, One, add, mul, shl, shr, sub, tst, ugt;
+    import mir.bignum.fixed: UInt, extendedMul;
     import std.math: frexp, ldexp;
 
     if (p == 0) return 1;
@@ -2311,27 +2311,26 @@ private ulong largeQuantileRank(QuantileAlgo algorithm, bool midpoint = true, G)
     // Even the largest possible numerator is below 2^128.
     if (shift >= 128) return 1;
 
-    auto product = mul(significand, cast(ulong)n);
+    auto product = extendedMul(significand, n);
     static if (midpoint)
     {
         // (significand + 1/2)*n in integer units. For odd n, retain
         // the extra half unit as a sticky bit in the comparisons below.
-        Cent halfCount;
-        halfCount.lo = n >> 1;
-        product = add(product, halfCount);
+        product += n >> 1;
     }
     const sticky = midpoint && (n & 1);
-    const whole = shr(product, shift);
-    const remainder = sub(product, shl(whole, shift));
+    const whole = product >> shift;
+    const remainder = product - (whole << shift);
+    const integer = cast(ulong) whole;
     static if (algorithm == QuantileAlgo.type1)
-        const increment = tst(remainder) || sticky || !(significand & 1);
+        const increment = remainder != 0UL || sticky || !(significand & 1);
     else
     {
-        const half = shl(One, shift - 1);
-        const roundUpOnTie = midpoint ? !(significand & 1) : (whole.lo & 1);
-        const increment = ugt(remainder, half) || (remainder == half && (sticky || roundUpOnTie));
+        const half = UInt!128(1) << (shift - 1);
+        const roundUpOnTie = midpoint ? !(significand & 1) : (integer & 1);
+        const increment = remainder > half || (remainder == half && (sticky || roundUpOnTie));
     }
-    const rank = cast(ulong)(whole.lo + increment);
+    const rank = integer + increment;
     return rank ? rank : 1;
 }
 
