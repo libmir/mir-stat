@@ -2,7 +2,7 @@
 
 This document describes how ordinary, frequency-count, and relative-weight quantiles prepare storage, schedule queries, and select ranks or cumulative masses. Thresholds describe the implementation. The API documentation defines the statistical and ownership contracts.
 
-All three families take `QuantileAlgo`. Ordinary quantiles support types 1 through 9. Frequency quantiles support types 7 and 8. Relative quantiles support types 1, 2, 7, 8, Harrellâ€“Davis, and trimmed Harrellâ€“Davis. The ordinary and frequency defaults are type 7, and the relative default is type 1. Prepared tables have narrower support as described below.
+All three families take `QuantileAlgo`. Ordinary quantiles support types 1 through 9. Frequency quantiles support types 1, 2, 3, 7, and 8. Relative quantiles support types 1, 2, 7, 8, Harrellâ€“Davis, and trimmed Harrellâ€“Davis. The ordinary and frequency defaults are type 7, and the relative default is type 1. Prepared tables have narrower support as described below.
 
 ## Entry points and shared implementation
 
@@ -235,7 +235,7 @@ Update this page when changing eligibility rules, thresholds, scheduling, alloca
 
 Choose the function family by what a row represents. With values `[0, 10]` and counts `[1, 1]`, `frequencyQuantile(values, counts, 0.5)` returns 5, the ordinary type 7 median of the represented sample. With the same inputs, `weightedQuantile(values, weights, 0.5)` returns 0, the first observation whose cumulative relative weight reaches one half. Integral weight storage works with either family. Public calls select the estimator with an optional algorithm argument. The function name determines how to interpret the weights.
 
-The frequency family supports type 7 (default) and type 8. Counts accumulate exactly and the algorithms use the represented sample size without expanding observations. The same naming extends to median, interquartile range, median absolute deviation, explicit ordering, caller storage, and GC, RC, and custom allocation. For example, `frequencyQuantileAssumeSortedInto` reads ordered observation/count pairs, while `frequencyQuantileSortFirstInto` sorts the supplied pairs in place. Both write the batch into caller storage.
+The frequency family defaults to type 7. Types 1–3 calculate ordinary ranks in the query precision using the total count and resolve them against exact cumulative counts. Types 1 and 3 select an observation and preserve its type. Type 2 averages adjacent expanded-sample ranks at an ordinary type 2 boundary. Types 7 and 8 retain their compensated large-count interpolation. Counts accumulate exactly without expanding observations. Frequency IQR (including table IQR) and MAD currently support types 7 and 8. The same naming extends to median, interquartile range, median absolute deviation, explicit ordering, caller storage, and GC, RC, and custom allocation. For example, `frequencyQuantileAssumeSortedInto` reads ordered observation/count pairs, while `frequencyQuantileSortFirstInto` sorts the supplied pairs in place. Both write the batch into caller storage.
 
 ## Ordering weighted observations
 
@@ -306,7 +306,7 @@ successor. Repeated requests at that boundary share the midpoint. Plain
 
 ### Small frequency-weighted batches
 
-For frequency `type7` and `type8`, a scalar probability or a directly stored
+For supported frequency estimators, a scalar probability or a directly stored
 one-element batch can use partition selection when the probability is strictly
 between 0 and 1 and the unordered workspace contains at least 32 positive-weight rows. Batches of
 2 through 8 directly stored probabilities use a 64-row cutoff. Both cutoffs
@@ -318,7 +318,7 @@ fraction for sorted lookup and batch selection, including the compensated
 calculation for large totals. Each probability requests its rank and, for a
 nonzero fraction, the adjacent rank. The partition traversal compares these
 as one-based positions against exact cumulative occurrence counts. It keeps
-up to sixteen requests and selected observations on the stack. If the ranks
+one request per probability for types 1 and 3 and writes the selected observations directly to the batch. Interpolating estimators keep up to sixteen requests and selected observations on the stack. If the ranks
 select different values, their interpolation uses the original observation
 type before conversion to the result type. For example, with values
 `[10, 20, 30]` and counts `[1, 2, 1]`, the type 7 median is 20 and the 75th
@@ -369,7 +369,7 @@ The compensated tiny-weight fallback scans the full range.
 
 Use a scalar call for one probability and a batch when the full set of probabilities is known. The sorted table types are `WeightedQuantileTable` for relative masses and `FrequencyQuantileTable` for counts. The corresponding partition types are `PartitionedWeightedQuantileTable` and `PartitionedFrequencyQuantileTable`. Each public struct stores its shared implementation by value, so generic functions can infer the iterator and allocation parameters from the table type. For separately arriving queries over the same data, the weighted table prepares sorted rows and cumulative weights once. The explicit `weightedQuantileTableSortFirst`, `rcWeightedQuantileTableSortFirst`, and `makeWeightedQuantileTableSortFirst` factories perform this same preparation and return the same table type as their unsuffixed counterparts. See the [runnable weighted quantile comparison](../benchmarks/weighted-quantiles/README.md) for preparation and query costs across workloads.
 
-The explicit `frequencyQuantileTableByPartition` family copies positive-count rows and retains up to 64 partitions shared by copies of the table. The GC, RC and custom factories allocate rows at construction. A single positive-count row needs no cache. Larger tables reserve one node per positive-count row up to the 64-node limit. Once the cache fills, further queries partition unresolved row intervals without saving additional nodes. Type 7 and type 8 select the requested ranks from raw counts. When interpolation within a tied value would round differently from conversion, a second partition by count within that group identifies boundaries between rows in their sorted count order. When a zero pivot groups both signs of zero, a partition by raw count resolves their sorted rank order. Zero observations with the same positive count must have the same sign because sorted preparation can permute those rows. Zero-count rows are ignored.
+The explicit `frequencyQuantileTableByPartition` family copies positive-count rows and retains up to 64 partitions shared by copies of the table. The GC, RC and custom factories allocate rows at construction. A single positive-count row needs no cache. Larger tables reserve one node per positive-count row up to the 64-node limit. Once the cache fills, further queries partition unresolved row intervals without saving additional nodes. All supported frequency estimators select the requested ranks from raw counts. When interpolation within a tied value would round differently from conversion, a second partition by count within that group identifies boundaries between rows in their sorted count order. When a zero pivot groups both signs of zero, a partition by raw count resolves their sorted rank order. Zero observations with the same positive count must have the same sign because sorted preparation can permute those rows. Zero-count rows are ignored.
 
 For relative weights, `tryWeightedQuantileTableByPartition`, `tryRcWeightedQuantileTableByPartition`, and `tryMakeWeightedQuantileTableByPartition` return a nullable table. The validation traversal expresses the positive weights as integers on a common power-of-two grid. The integer total must fit in the smaller of the `real` significand and 64 bits. This makes every partial mass exact regardless of partition order. Positive-weight observations containing both signs of zero also decline. A single positive-weight row always qualifies. A decline allocates no storage; the caller can choose `SortFirst` for ordered accumulation. Eligibility can depend on the target precision of `real`.
 

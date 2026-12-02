@@ -523,7 +523,7 @@ Returns:
     The expanded-sample 75th percentile minus the 25th percentile as a scalar.
 +/
 template frequencyInterquartileRange(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
-    if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isFloatingPoint!F))
+    if (isFrequencySpreadAlgo!algorithm && (is(F == void) || isFloatingPoint!F))
 {
     /// ditto
     auto frequencyInterquartileRange(Data, Counts)(scope auto ref Data data, scope auto ref Counts counts)
@@ -548,7 +548,7 @@ template frequencyInterquartileRange(F = void, QuantileAlgo algorithm = Quantile
 
 /// ditto
 template frequencyInterquartileRange(QuantileAlgo algorithm)
-    if (isFrequencyQuantileAlgo!algorithm)
+    if (isFrequencySpreadAlgo!algorithm)
 {
     alias frequencyInterquartileRange = .frequencyInterquartileRange!(void, algorithm);
 }
@@ -626,7 +626,7 @@ Returns:
     The expanded-sample 75th percentile minus the 25th percentile as a scalar.
 +/
 template frequencyInterquartileRangeAssumeSorted(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
-    if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isFloatingPoint!F))
+    if (isFrequencySpreadAlgo!algorithm && (is(F == void) || isFloatingPoint!F))
 {
     /// ditto
     auto frequencyInterquartileRangeAssumeSorted(Data, Counts)(scope auto ref Data data, scope auto ref Counts counts)
@@ -648,7 +648,7 @@ template frequencyInterquartileRangeAssumeSorted(F = void, QuantileAlgo algorith
 
 /// ditto
 template frequencyInterquartileRangeAssumeSorted(QuantileAlgo algorithm)
-    if (isFrequencyQuantileAlgo!algorithm)
+    if (isFrequencySpreadAlgo!algorithm)
 {
     alias frequencyInterquartileRangeAssumeSorted = .frequencyInterquartileRangeAssumeSorted!(void, algorithm);
 }
@@ -1012,7 +1012,7 @@ Returns:
     The expanded-sample median absolute deviation as a scalar.
 +/
 template frequencyMedianAbsoluteDeviation(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
-    if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isIntegral!F || isFloatingPoint!F))
+    if (isFrequencySpreadAlgo!algorithm && (is(F == void) || isIntegral!F || isFloatingPoint!F))
 {
     /// ditto
     auto frequencyMedianAbsoluteDeviation(Data, Counts)(scope auto ref Data data, scope auto ref Counts counts)
@@ -1026,7 +1026,7 @@ template frequencyMedianAbsoluteDeviation(F = void, QuantileAlgo algorithm = Qua
 
 /// ditto
 template frequencyMedianAbsoluteDeviation(QuantileAlgo algorithm)
-    if (isFrequencyQuantileAlgo!algorithm)
+    if (isFrequencySpreadAlgo!algorithm)
 {
     alias frequencyMedianAbsoluteDeviation = .frequencyMedianAbsoluteDeviation!(void, algorithm);
 }
@@ -1694,7 +1694,7 @@ Algorithms used to calculate the quantile of an input `x` at probability `p`.
 Types 1 through 9 are the Hyndman-Fan estimators provided by R's `quantile` function.
 
 Ordinary quantiles support types 1 through 9 and default to type7.
-Frequency quantiles support types 7 and 8 and default to type7.
+Frequency quantiles support types 1, 2, 3, 7, and 8 and default to type7.
 Relative quantiles support types 1, 2, 7, 8 and both Harrell-Davis estimators,
 and default to type1. Choose the function according to what the weights represent.
 
@@ -2270,9 +2270,9 @@ auto selectQuantile(QuantileAlgo quantileAlgo, F = void, Iterator, G)(Slice!Iter
     return selectQuantileImpl!(quantileAlgo, F, false)(slice, p, null);
 }
 
-private struct QuantileRanks(G)
+private struct QuantileRanks(G, Index = size_t)
 {
-    size_t lower, upper;
+    Index lower, upper;
     G fraction;
 
     @fmamath auto evaluate(F, QuantileAlgo algorithm, Values)(Values values) const @safe pure nothrow @nogc
@@ -2298,8 +2298,8 @@ private struct QuantileRanks(G)
 // The cutoff is halfway between p and its successor; equality rounds to
 // the even significand. With midpoint=false, resolve coincident type 3
 // boundaries directly by rounding the exact n*p to the nearest even rank.
-private size_t largeQuantileRank(QuantileAlgo algorithm, bool midpoint = true, G)(
-    size_t n, G p) @safe pure nothrow @nogc
+private ulong largeQuantileRank(QuantileAlgo algorithm, bool midpoint = true, G)(
+    ulong n, G p) @safe pure nothrow @nogc
 {
     import core.int128: Cent, One, add, mul, shl, shr, sub, tst, ugt;
     import std.math: frexp, ldexp;
@@ -2331,16 +2331,16 @@ private size_t largeQuantileRank(QuantileAlgo algorithm, bool midpoint = true, G
         const roundUpOnTie = midpoint ? !(significand & 1) : (whole.lo & 1);
         const increment = ugt(remainder, half) || (remainder == half && (sticky || roundUpOnTie));
     }
-    const rank = cast(size_t)(whole.lo + increment);
+    const rank = cast(ulong)(whole.lo + increment);
     return rank ? rank : 1;
 }
 
-private size_t largeDiscontinuousQuantileIndex(QuantileAlgo algorithm, G)(
-    size_t n, G probability) @safe pure nothrow @nogc
+private ulong largeDiscontinuousQuantileIndex(QuantileAlgo algorithm, G)(
+    ulong n, G probability) @safe pure nothrow @nogc
 {
     // Keep this rare path out of the ordinary scalar query loop.
     pragma(inline, false);
-    size_t rank = 1;
+    ulong rank = 1;
     if (probability == 1) rank = n;
     else if (probability > 0)
     {
@@ -2359,7 +2359,7 @@ private size_t largeDiscontinuousQuantileIndex(QuantileAlgo algorithm, G)(
 }
 
 @fmamath private @safe pure nothrow @nogc
-auto quantileRanks(QuantileAlgo quantileAlgo, G)(size_t n, G p)
+auto quantileRanks(QuantileAlgo quantileAlgo, G, Index)(const Index n, G p)
     if (isHyndmanFanQuantile!quantileAlgo)
 {
     assert(p >= 0 && p <= 1, "quantileImpl: p must be between 0 and 1");
@@ -2371,25 +2371,25 @@ auto quantileRanks(QuantileAlgo quantileAlgo, G)(size_t n, G p)
     const GG probability = p;
 
     static if ((quantileAlgo == QuantileAlgo.type1 || quantileAlgo == QuantileAlgo.type3)
-            && GG.mant_dig <= size_t.sizeof * 8)
+            && GG.mant_dig <= Index.sizeof * 8)
     {
         // Beyond this length the nearest-rank shortcut can lose a half rank.
         if (n > (1UL << (GG.mant_dig - 1)))
         {
             const index = largeDiscontinuousQuantileIndex!quantileAlgo(n, probability);
-            return QuantileRanks!GG(index, index, 0);
+            return QuantileRanks!(GG, Index)(cast(Index)index, cast(Index)index, 0);
         }
     }
 
-    size_t j, j_1;
+    Index j, j_1;
     GG gamma;
     static if (quantileAlgo == QuantileAlgo.type1 || quantileAlgo == QuantileAlgo.type2)
     {
         // Locate the nearest discontinuity, then compare probabilities directly.
         // Multiplying n*p can round a neighboring probability onto an integer.
         const GG nearest = n * probability + 0.5;
-        // Clamp before converting: a rounded n can exceed size_t.max.
-        size_t rank = nearest >= n ? n : cast(size_t)nearest;
+        // Clamp before converting: a rounded n can exceed Index.max.
+        Index rank = nearest >= n ? n : cast(Index)nearest;
         static if (quantileAlgo == QuantileAlgo.type2)
         {
             // The nearest-rank shortcut needs the tolerance band and rounding
@@ -2397,7 +2397,7 @@ auto quantileRanks(QuantileAlgo quantileAlgo, G)(size_t n, G p)
             // rank for each. For longer slices search the boundaries directly.
             if (n * (4 * GG.epsilon) >= 0.25 && probability > 0 && probability < 1)
             {
-                size_t low = 1, high = n;
+                Index low = 1, high = n;
                 while (low < high)
                 {
                     const mid = low + (high - low) / 2;
@@ -2435,7 +2435,7 @@ auto quantileRanks(QuantileAlgo quantileAlgo, G)(size_t n, G p)
         // on a tie. Compare p with the boundary before multiplication can
         // round a neighboring probability onto that tie.
         const GG position = n * probability;
-        const size_t rank = position >= n ? n : cast(size_t)position;
+        const Index rank = position >= n ? n : cast(Index)position;
         if (rank == 0)
         {
             j = j_1 = 0;
@@ -2490,14 +2490,14 @@ auto quantileRanks(QuantileAlgo quantileAlgo, G)(size_t n, G p)
         } else if (pre_j < 0) {
             j = 0;
         } else {
-            j = cast(size_t) pre_j;
+            j = cast(Index) pre_j;
         }
 
         // Types 4-9 have g >= -1, so floor(g) + 1 is already nonnegative.
         if (pre_j_1 >= (n - 1)) { //note: 0-based, not 1-based indexing
             j_1 = n - 1;
         } else {
-            j_1 = cast(size_t) pre_j_1;
+            j_1 = cast(Index) pre_j_1;
         }
 
         g -= j;
@@ -2506,7 +2506,7 @@ auto quantileRanks(QuantileAlgo quantileAlgo, G)(size_t n, G p)
 
     }
 
-    alias Ranks = QuantileRanks!GG;
+    alias Ranks = QuantileRanks!(GG, Index);
     if (gamma == 1) return Ranks(j_1, j_1, 0);
     if (gamma == 0 || j == j_1) return Ranks(j, j, 0);
     return Ranks(j, j_1, gamma);
@@ -2555,8 +2555,18 @@ unittest
 private enum isWeightedInverseCDF(QuantileAlgo algorithm) =
     algorithm == QuantileAlgo.type1 || algorithm == QuantileAlgo.type2;
 
+private enum selectsObservation(QuantileAlgo algorithm) =
+    algorithm == QuantileAlgo.type1 || algorithm == QuantileAlgo.type3;
+
 private enum isFrequencyQuantileAlgo(QuantileAlgo algorithm) =
+    selectsObservation!algorithm || algorithm == QuantileAlgo.type2 ||
     algorithm == QuantileAlgo.type7 || algorithm == QuantileAlgo.type8;
+
+private enum isFrequencySpreadAlgo(QuantileAlgo algorithm) =
+    algorithm == QuantileAlgo.type7 || algorithm == QuantileAlgo.type8;
+
+private enum supportsWeightedTableSpread(WeightInterpretation interpretation, QuantileAlgo algorithm) =
+    interpretation == WeightInterpretation.frequency ? isFrequencySpreadAlgo!algorithm : isWeightedInverseCDF!algorithm;
 
 private template FrequencyQuantileResult(F, Data, QuantileAlgo algorithm)
 {
@@ -2605,7 +2615,7 @@ private template WeightedQuantileResult(Data, QuantileAlgo algorithm)
     import mir.primitives: DeepElementType;
     import std.traits: Unqual;
     alias Element = Unqual!(DeepElementType!Data);
-    static if (algorithm != QuantileAlgo.type1)
+    static if (!selectsObservation!algorithm)
         alias WeightedQuantileResult = quantileType!(Element, QuantileAlgo.type7);
     else
         alias WeightedQuantileResult = Element;
@@ -3049,8 +3059,18 @@ private struct FrequencyQuantileRank
     real fraction;
 }
 
+private FrequencyQuantileRank frequencyQuantileRank(QuantileAlgo algorithm, P)(
+    ulong total, P probability)
+    if (selectsObservation!algorithm || algorithm == QuantileAlgo.type2)
+{
+    if (total == 1) return FrequencyQuantileRank(0, 0);
+    const ranks = quantileRanks!algorithm(total, probability);
+    return FrequencyQuantileRank(ranks.lower, ranks.fraction);
+}
+
 private FrequencyQuantileRank frequencyQuantileRank(QuantileAlgo algorithm)(
     ulong total, real probability)
+    if (algorithm == QuantileAlgo.type7 || algorithm == QuantileAlgo.type8)
 {
     import std.math: floor;
     if (total > ordinaryFrequencyRankLimit)
@@ -3129,8 +3149,16 @@ private FrequencyQuantileRank compensatedFrequencyQuantileRank(QuantileAlgo algo
     return FrequencyQuantileRank(index, fraction);
 }
 
+// Use the ordinary query precision when averaging two expanded-sample ranks.
+private F frequencyMidpoint(F, P, T)(T a, T b)
+{
+    import std.traits: CommonType, Unqual;
+    alias G = CommonType!(Unqual!P, double);
+    return interpolateQuantile!F(a, b, G(0.5));
+}
+
 // Locate a conceptual order statistic without expanding occurrence counts.
-private auto frequencyQuantileFromRank(F, Workspace)(
+private auto frequencyQuantileFromRank(F, QuantileAlgo algorithm, P, Workspace)(
     scope Workspace workspace, ulong index, real fraction)
 {
     size_t first = 0, last = workspace.length - 1;
@@ -3140,10 +3168,21 @@ private auto frequencyQuantileFromRank(F, Workspace)(
         if (workspace[mid].cumulative <= index) first = mid + 1;
         else last = mid;
     }
-    if (fraction == 0 || workspace[first].cumulative > index + 1)
-        return cast(F) workspace[first].value;
-    // Every stored count is positive, so the next row owns the next rank.
-    return interpolateQuantile!F(workspace[first].value, workspace[first + 1].value, fraction);
+    const value = workspace[first].value;
+    static if (selectsObservation!algorithm)
+        return cast(F)value;
+    else
+    {
+        if (fraction == 0) return cast(F)value;
+        const next = first + (workspace[first].cumulative == index + 1);
+        static if (algorithm == QuantileAlgo.type2)
+            return frequencyMidpoint!(F, P)(value, workspace[next].value);
+        else
+        {
+            if (next == first) return cast(F)value;
+            return interpolateQuantile!F(value, workspace[next].value, fraction);
+        }
+    }
 }
 
 // Round a ratio of stored masses once in the query's working precision.
@@ -3367,10 +3406,10 @@ private auto weightedQuantileAt(F, WeightInterpretation interpretation, Quantile
     static if (interpretation == WeightInterpretation.frequency)
     {
         const total = workspace[$ - 1].cumulative;
-        const rank = frequencyQuantileRank!algorithm(total, cast(real) probability);
+        const rank = frequencyQuantileRank!algorithm(total, probability);
         if (rank.index == total - 1) return cast(F) workspace[$ - 1].value;
         if (rank.index == 0 && rank.fraction == 0) return cast(F) workspace[0].value;
-        return frequencyQuantileFromRank!F(workspace, rank.index, rank.fraction);
+        return frequencyQuantileFromRank!(F, algorithm, P)(workspace, rank.index, rank.fraction);
     }
     else static if (algorithm == QuantileAlgo.type7 || algorithm == QuantileAlgo.type8)
         return weightedUniformQuantileAt!(F, algorithm)(workspace, cast(real) probability, effectiveSize);
@@ -3822,7 +3861,7 @@ private bool selectWeightedBatch(Work = real, Workspace, Target, F, size_t N, Hi
                         cast(Work) requests[next].target, upperCut) == 0);
                     continue;
                 }
-            static if (is(Target == ulong))
+            static if (is(F == FrequencyRankValue!T, T))
             {
                 static if (isIntegral!(typeof(pivot)))
                     result[requests[next++].outputIndex] = F(pivot, upper - lower > 1);
@@ -3902,18 +3941,19 @@ private bool tryWeightedBatch(WeightInterpretation interpretation, QuantileAlgo 
     // A failed selection has only permuted complete rows. The ordinary sort
     // and prefix pass can finish in the same workspace.
     size_t budget = workspace.length > size_t.max / 8 ? size_t.max : 8 * workspace.length;
-    static if (interpretation == WeightInterpretation.frequency)
+    enum singleRank = interpretation == WeightInterpretation.frequency && selectsObservation!algorithm;
+    static if (interpretation == WeightInterpretation.frequency && !singleRank)
     {
         WeightedBatchRequest!ulong[2 * maxWeightedBatch] storage;
         real[maxWeightedBatch] fractions;
     }
     else
-        WeightedBatchRequest!real[maxWeightedBatch] storage;
+        WeightedBatchRequest!(typeof(total))[maxWeightedBatch] storage;
 
     size_t length;
     foreach (i; 0 .. levels.length)
     {
-        const probability = cast(real) levels[i];
+        const probability = levels[i];
         assert(probability >= 0 && probability <= 1,
             "weightedQuantile: probability must be in [0, 1]");
         static if (interpretation == WeightInterpretation.frequency)
@@ -3921,16 +3961,23 @@ private bool tryWeightedBatch(WeightInterpretation interpretation, QuantileAlgo 
             const rank = probability == 0 ? FrequencyQuantileRank(0, 0) :
                 probability == 1 ? FrequencyQuantileRank(total - 1, 0) :
                 frequencyQuantileRank!algorithm(total, probability);
-            fractions[i] = rank.fraction;
-            insertWeightedRequest(storage[], length, rank.index + 1, 2 * i);
-            if (rank.fraction != 0)
-                insertWeightedRequest(storage[], length, rank.index + 2, 2 * i + 1);
+            static if (singleRank)
+                insertWeightedRequest(storage[], length, rank.index + 1, i);
+            else
+            {
+                fractions[i] = rank.fraction;
+                insertWeightedRequest(storage[], length, rank.index + 1, 2 * i);
+                if (rank.fraction != 0)
+                    insertWeightedRequest(storage[], length, rank.index + 2, 2 * i + 1);
+            }
         }
         else
-            insertWeightedRequest(storage[], length, probability, i);
+            insertWeightedRequest(storage[], length, cast(real)probability, i);
     }
     auto requests = storage[0 .. length];
-    static if (interpretation == WeightInterpretation.frequency)
+    static if (singleRank)
+        return selectWeightedBatch(workspace, requests, 0UL, total, batch.values, budget);
+    else static if (interpretation == WeightInterpretation.frequency)
     {
         // Retain observation precision until interpolation, including when
         // the requested result type is narrower than the observations.
@@ -3944,7 +3991,9 @@ private bool tryWeightedBatch(WeightInterpretation interpretation, QuantileAlgo 
             if (fractions[i] == 0)
                 continue;
             const right = values[2 * i + 1].value;
-            if (left != right)
+            static if (algorithm == QuantileAlgo.type2)
+                batch.values[i] = frequencyMidpoint!(F, typeof(levels[0]))(left, right);
+            else if (left != right)
                 batch.values[i] = interpolateQuantile!F(left, right, fractions[i]);
             else static if (isIntegral!(typeof(left)))
             {
@@ -4356,9 +4405,12 @@ version(mir_stat_test) @safe unittest
 }
 
 /++ Compute quantiles of the sample represented by occurrence counts without expanding it.
+Types 1 through 3 select the same ranks as $(LREF quantile) on the expanded sample.
+Type 2 averages adjacent ranks at an ordinary type 2 boundary, including when
+both ranks belong to one observation.
 Params:
-    F = optional floating-point result type; integral observations default to double
-    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
+    F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
+    algorithm = type1, type2, type3, type7 (default), or type8
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total at most min(ulong.max, 2^^real.mant_dig)
     probabilities = a scalar, a one-dimensional batch, or variadic probabilities in [0, 1]; omit for the minimum, quartiles, and maximum
@@ -4366,7 +4418,8 @@ Returns:
     A scalar for a scalar probability or a GC-owned slice in caller order. Endpoints select the positive-count extrema.
 +/
 template frequencyQuantile(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
-    if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isFloatingPoint!F))
+    if (isFrequencyQuantileAlgo!algorithm &&
+        (is(F == void) || isFloatingPoint!F || (selectsObservation!algorithm && isIntegral!F)))
 {
     /// ditto
     auto frequencyQuantile(Data, Counts, P...)(
@@ -4406,6 +4459,8 @@ version (mir_stat_test) @safe pure nothrow unittest
     const int[2] data = [0, 10], counts = [1, 1];
     assert(frequencyQuantile(data, counts, 0.5) == 5);
     assert(weightedQuantile(data, counts, 0.5) == 0);
+    assert(frequencyQuantile!(QuantileAlgo.type1)(data, counts, 0.5) == 0);
+    assert(frequencyQuantile!(QuantileAlgo.type2)(data, counts, 0.5) == 5);
     assert(frequencyQuantile!float(data, counts, 1.0, 0.25) == [10.0f, 2.5f]);
 }
 
@@ -4467,7 +4522,7 @@ Preparation takes linear time when the positive-weight entries can be used
 directly or reversed. Other inputs use the usual sort, including equal-weight
 ties between opposite signed zeros. For n observations and k probabilities,
 the following bounds include the cost of sorting.
-type1, type2, and frequency type7/type8 take
+Relative type1 and type2 and the supported frequency algorithms take
 $(TT O(n log n + k log n)) time. Harrell-Davis takes
 $(TT O(n log n + k*n)) time, including beta CDF evaluations, and reuses effective
 sample size and cumulative masses across probabilities. Trimmed Harrell-Davis
@@ -4598,8 +4653,8 @@ private auto dispatchSortedWeightedQuantile(F, WeightInterpretation interpretati
 
 /++ Copy and order positive-count rows before evaluating expanded-sample quantiles.
 Params:
-    F = optional floating-point result type; integral observations default to double
-    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
+    F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
+    algorithm = type1, type2, type3, type7 (default), or type8
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
     probabilities = a scalar, a one-dimensional batch, or variadic probabilities in [0, 1]; omit for the minimum, quartiles, and maximum
@@ -4607,7 +4662,8 @@ Returns:
     A scalar for a scalar probability or a GC-owned slice in caller order. Endpoints select the positive-count extrema.
 +/
 template frequencyQuantileSortFirst(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
-    if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isFloatingPoint!F))
+    if (isFrequencyQuantileAlgo!algorithm &&
+        (is(F == void) || isFloatingPoint!F || (selectsObservation!algorithm && isIntegral!F)))
 {
     /// ditto
     auto frequencyQuantileSortFirst(Data, Counts, P...)(
@@ -4746,8 +4802,8 @@ version(mir_stat_test) @safe unittest
 
 /++ Copy and order positive-count rows before evaluating expanded-sample quantiles.
 Params:
-    F = optional floating-point result type; integral observations default to double
-    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
+    F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
+    algorithm = type1, type2, type3, type7 (default), or type8
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
     probabilities = a scalar, a one-dimensional batch, or variadic probabilities in [0, 1]; omit for the minimum, quartiles, and maximum
@@ -4755,7 +4811,8 @@ Returns:
     A scalar for a scalar probability or a reference-counted slice in caller order. Endpoints select the positive-count extrema.
 +/
 template rcFrequencyQuantileSortFirst(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
-    if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isFloatingPoint!F))
+    if (isFrequencyQuantileAlgo!algorithm &&
+        (is(F == void) || isFloatingPoint!F || (selectsObservation!algorithm && isIntegral!F)))
 {
     /// ditto
     auto rcFrequencyQuantileSortFirst(Data, Counts, P...)(
@@ -4856,8 +4913,8 @@ version(mir_stat_test) @safe pure nothrow @nogc unittest
 
 /++ Copy and order positive-count rows before evaluating expanded-sample quantiles.
 Params:
-    F = optional floating-point result type; integral observations default to double
-    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
+    F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
+    algorithm = type1, type2, type3, type7 (default), or type8
     allocator = allocator for scratch and any batch result
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
@@ -4866,7 +4923,8 @@ Returns:
     A scalar for a scalar probability or a custom-allocated slice in caller order. Endpoints select the positive-count extrema. Dispose of batch results with the same allocator.
 +/
 template makeFrequencyQuantileSortFirst(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
-    if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isFloatingPoint!F))
+    if (isFrequencyQuantileAlgo!algorithm &&
+        (is(F == void) || isFloatingPoint!F || (selectsObservation!algorithm && isIntegral!F)))
 {
     /// ditto
     auto makeFrequencyQuantileSortFirst(Allocator, Data, Counts, P...)(
@@ -4984,8 +5042,8 @@ version(mir_stat_test) @system unittest
 
 /++ Compute expanded-sample quantiles directly from ordered observation/count rows.
 Params:
-    F = optional floating-point result type; integral observations default to double
-    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
+    F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
+    algorithm = type1, type2, type3, type7 (default), or type8
     data = one-dimensional observations; positive-count rows must be ordered by value, then count within ties
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
     probabilities = a scalar, a one-dimensional batch, or variadic probabilities in [0, 1]; omit for the minimum, quartiles, and maximum
@@ -4993,7 +5051,8 @@ Returns:
     A scalar for a scalar probability or a GC-owned slice in caller order. Endpoints select the positive-count extrema.
 +/
 template frequencyQuantileAssumeSorted(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
-    if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isFloatingPoint!F))
+    if (isFrequencyQuantileAlgo!algorithm &&
+        (is(F == void) || isFloatingPoint!F || (selectsObservation!algorithm && isIntegral!F)))
 {
     /// ditto
     auto frequencyQuantileAssumeSorted(Data, Counts, P...)(
@@ -5216,7 +5275,7 @@ private size_t weightedRowIndexWords(Mass)(size_t rows) @safe pure nothrow @nogc
 /++ Size a ulong workspace for frequency quantiles.
 Pass the number of rows and optionally the number of positive counts.
 Params:
-    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
+    algorithm = type1, type2, type3, type7 (default), or type8
 Returns:
     The required number of ulong elements, or an upper bound when only the row count is given.
 Throws:
@@ -5432,7 +5491,7 @@ private void weightedQuantileIntoImpl(WeightInterpretation interpretation, Quant
         "Weighted quantiles require numeric values, weights, and output");
     static assert(isFloatingPoint!(Unqual!(DeepElementType!(typeof(levels)))),
         "Probabilities must be floating-point values");
-    static assert(algorithm == QuantileAlgo.type1 || isFloatingPoint!F,
+    static assert(selectsObservation!algorithm || isFloatingPoint!F,
         "Interpolated quantiles require floating-point output");
     assert(destination.length == levels.length, "Output length must match probabilities");
     const input = validateWeightedQuantileInput!(interpretation, algorithm)(values.lightScope, masses.lightScope);
@@ -5486,11 +5545,11 @@ private void weightedQuantileIntoImpl(WeightInterpretation interpretation, Quant
 Positive-count rows come first, ordered by value and then by count within ties.
 The five storage regions must be mutually disjoint, with distinct elements in each writable view.
 Params:
-    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
+    algorithm = type1, type2, type3, type7 (default), or type8
     data = writable one-dimensional observations, finite wherever the count is positive
     counts = aligned writable whole-number counts as for $(LREF frequencyQuantile)
     probabilities = one-dimensional batch of probabilities in [0, 1]
-    output = writable floating-point destination with one element per probability
+    output = writable numeric destination with one element per probability; interpolating estimators require floating-point elements
     scratch = caller-owned ulong workspace with one element per positive count, or one per input row for an upper bound
 Returns:
     Writes the quantiles to output in caller order.
@@ -5657,11 +5716,11 @@ version(mir_stat_test) @safe pure nothrow @nogc unittest
 
 /++ Write expanded-sample quantiles from ordered rows. All storage regions must be mutually disjoint.
 Params:
-    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
+    algorithm = type1, type2, type3, type7 (default), or type8
     data = one-dimensional observations; positive-count rows must be ordered by value, then count within ties
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
     probabilities = one-dimensional batch of probabilities in [0, 1]
-    output = writable floating-point destination with one element per probability
+    output = writable numeric destination with one element per probability; interpolating estimators require floating-point elements
     scratch = caller-owned ulong workspace sized with $(LREF frequencyQuantileScratchLength)
 Returns:
     Writes the quantiles to output in caller order.
@@ -6021,8 +6080,8 @@ unittest
 
 /++ Compute quantiles of the sample represented by occurrence counts without expanding it.
 Params:
-    F = optional floating-point result type; integral observations default to double
-    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
+    F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
+    algorithm = type1, type2, type3, type7 (default), or type8
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
     probabilities = a scalar, a one-dimensional batch, or variadic probabilities in [0, 1]; omit for the minimum, quartiles, and maximum
@@ -6030,7 +6089,8 @@ Returns:
     A scalar for a scalar probability or a reference-counted slice in caller order. Endpoints select the positive-count extrema.
 +/
 template rcFrequencyQuantile(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
-    if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isFloatingPoint!F))
+    if (isFrequencyQuantileAlgo!algorithm &&
+        (is(F == void) || isFloatingPoint!F || (selectsObservation!algorithm && isIntegral!F)))
 {
     /// ditto
     auto rcFrequencyQuantile(Data, Counts, P...)(
@@ -6231,8 +6291,8 @@ unittest
 
 /++ Compute expanded-sample quantiles directly from ordered observation/count rows.
 Params:
-    F = optional floating-point result type; integral observations default to double
-    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
+    F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
+    algorithm = type1, type2, type3, type7 (default), or type8
     data = one-dimensional observations; positive-count rows must be ordered by value, then count within ties
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
     probabilities = a scalar, a one-dimensional batch, or variadic probabilities in [0, 1]; omit for the minimum, quartiles, and maximum
@@ -6240,7 +6300,8 @@ Returns:
     A scalar for a scalar probability or a reference-counted slice in caller order. Endpoints select the positive-count extrema.
 +/
 template rcFrequencyQuantileAssumeSorted(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
-    if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isFloatingPoint!F))
+    if (isFrequencyQuantileAlgo!algorithm &&
+        (is(F == void) || isFloatingPoint!F || (selectsObservation!algorithm && isIntegral!F)))
 {
     /// ditto
     auto rcFrequencyQuantileAssumeSorted(Data, Counts, P...)(
@@ -6373,8 +6434,8 @@ version(mir_stat_test) @system unittest
 
 /++ Compute quantiles of the sample represented by occurrence counts without expanding it.
 Params:
-    F = optional floating-point result type; integral observations default to double
-    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
+    F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
+    algorithm = type1, type2, type3, type7 (default), or type8
     allocator = allocator for scratch and any batch result
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
@@ -6383,7 +6444,8 @@ Returns:
     A scalar for a scalar probability or a custom-allocated slice in caller order. Endpoints select the positive-count extrema. Dispose of batch results with the same allocator.
 +/
 template makeFrequencyQuantile(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
-    if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isFloatingPoint!F))
+    if (isFrequencyQuantileAlgo!algorithm &&
+        (is(F == void) || isFloatingPoint!F || (selectsObservation!algorithm && isIntegral!F)))
 {
     /// ditto
     auto makeFrequencyQuantile(Allocator, Data, Counts, P...)(
@@ -7210,6 +7272,93 @@ unittest
     }}
 }
 
+// Resolve discontinuities against expanded ranks, including boundaries inside a repeated value.
+version(mir_stat_test) @safe unittest
+{
+    import std.math: nextDown, nextUp;
+    alias A = QuantileAlgo;
+    int[4] values = [9, 0, 3, 3];
+    static foreach (a; [A.type1, A.type2, A.type3])
+    {{
+        foreach (lo; 0 .. 4) foreach (hi; 0 .. 4)
+        {
+            int[4] counts = [hi, lo, 1, 1];
+            int[8] expanded;
+            size_t n;
+            foreach (_; 0 .. lo) expanded[n++] = 0;
+            expanded[n++] = 3;
+            expanded[n++] = 3;
+            foreach (_; 0 .. hi) expanded[n++] = 9;
+            auto sorted = frequencyQuantileTableSortFirst(values, counts);
+            auto partitions = frequencyQuantileTableByPartition(values, counts);
+            auto combined = frequencyQuantileTableSortFirst([0, 3, 9], [lo, 2, hi]);
+            foreach (k; 0 .. n + 1)
+            {
+                const boundary = (a == A.type3 && k < n ? k + 0.5 : cast(double)k) / n;
+                foreach (p; [nextDown(boundary), boundary, nextUp(boundary)])
+                {
+                    if (p < 0 || p > 1) continue;
+                    const expected = quantileAssumeSorted!a(expanded[0 .. n], p);
+                    assert(frequencyQuantile!a(values, counts, p) == expected);
+                    assert(sorted.quantile!a(p) == expected);
+                    assert(partitions.quantile!a(p) == expected && combined.quantile!a(p) == expected);
+                }
+            }
+        }
+        assert(frequencyQuantile!a(values, [1, 0, 0, 0], 0.25) == 9);
+        assert(frequencyQuantileTableByPartition([9], [2]).quantile!a(0.5) == 9);
+    }}
+    static assert(is(typeof(frequencyQuantile!(A.type3)(values, values, 0.5)) == int));
+    static assert(is(typeof(frequencyQuantile!(A.type2)(values, values, 0.5)) == double));
+    // This integer lies one unit above a float rounding midpoint. Use
+    // the same interpolation precision whether the ranks share a count
+    // row, occupy distinct rows, or come from an expanded ordinary slice.
+    enum long nearMidpoint = (1L << 62) + (1L << 38) + 1;
+    const long[2] repeated = [nearMidpoint, nearMidpoint];
+    const expected = quantileAssumeSorted!(float, A.type2)(repeated, 0.5);
+    auto oneRow = frequencyQuantileTableByPartition([nearMidpoint], [2]);
+    assert(oneRow.quantile!(float, A.type2)(0.5) == expected);
+    assert(frequencyQuantile!(float, A.type2)([nearMidpoint], [2], 0.5) == expected);
+    assert(frequencyQuantile!(float, A.type2)(repeated, [1, 1], 0.5) == expected);
+
+    // These totals fit on every supported frequency platform, including when size_t is 32 bits.
+    enum ulong n = 1UL << 53, k = 3UL << 51;
+    const int[2] pair = [0, 10];
+    assert(frequencyQuantile!(A.type1)(pair, [k - 3, n - k - 1], 0.75) == 0);
+    assert(frequencyQuantile!(A.type3)(pair, [k - 2, n - k], 0.75) == 0);
+}
+
+// Unordered batches take the count-partition path. Borrowed queries use the same ranks.
+version(mir_stat_test) @safe unittest
+{
+    import std.math: nextDown, nextUp;
+    alias A = QuantileAlgo;
+    long[70] data, ordered;
+    int[70] counts;
+    foreach (i; 0 .. counts.length)
+    {
+        // Adjacent low ranks are distinguishable in double. The upper
+        // ranks also check observation selection above double precision.
+        ordered[i] = i < 35 ? cast(long)i : long.max - 69 + cast(long)i;
+        counts[i] = 1;
+    }
+    foreach (i; 0 .. data.length) data[i] = ordered[(i * 17) % data.length];
+    const double[5] p = [0.1, nextUp(0.1), nextDown(0.1), 0.75, 0.25];
+    ulong[frequencyQuantileScratchLength(counts.length)] scratch;
+    static foreach (a; [A.type1, A.type2, A.type3])
+    {{
+        alias F = quantileType!(long, a);
+        F[5] output;
+        frequencyQuantileAssumeSortedInto!a(ordered, counts, p, output, scratch[]);
+        auto batch = rcFrequencyQuantile!a(data, counts, p);
+        foreach (i, probability; p)
+        {
+            const expected = quantileAssumeSorted!a(ordered, probability);
+            assert(output[i] == expected && batch[i] == expected);
+        }
+    }}
+}
+
 // Large occurrence counts must not erase the fractional part of the rank.
 // References use exact rational arithmetic on the binary probabilities below,
 // then round the resulting fraction to double (not decimal probabilities).
@@ -7394,8 +7543,8 @@ unittest
 
 /++ Compute expanded-sample quantiles directly from ordered observation/count rows.
 Params:
-    F = optional floating-point result type; integral observations default to double
-    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
+    F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
+    algorithm = type1, type2, type3, type7 (default), or type8
     allocator = allocator for scratch and any batch result
     data = one-dimensional observations; positive-count rows must be ordered by value, then count within ties
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
@@ -7404,7 +7553,8 @@ Returns:
     A scalar for a scalar probability or a custom-allocated slice in caller order. Endpoints select the positive-count extrema. Dispose of batch results with the same allocator.
 +/
 template makeFrequencyQuantileAssumeSorted(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
-    if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isFloatingPoint!F))
+    if (isFrequencyQuantileAlgo!algorithm &&
+        (is(F == void) || isFloatingPoint!F || (selectsObservation!algorithm && isIntegral!F)))
 {
     /// ditto
     auto makeFrequencyQuantileAssumeSorted(Allocator, Data, Counts, P...)(
@@ -7991,7 +8141,7 @@ for the median.
 
 Use $(LREF frequencyQuantileTable) for counts of repeated observations. With values
 [0, 10] and counts [1, 3], the represented sample is [0, 10, 10, 10].
-Frequency tables store exact cumulative counts so that type 7 and type 8
+Frequency tables store exact cumulative counts so that expanded-sample
 queries can locate ranks without expanding that sample. Quantiles and IQR
 default to type 7. The median is the median of the expanded sample.
 
@@ -8087,8 +8237,8 @@ struct FrequencyQuantileTable(Iterator, bool customAllocated = false)
     @property size_t length() const @safe pure nothrow @nogc { return state.length; }
 
     /++ Params:
-        F = optional result type; integral observations promote to double
-        algorithm = type7 (default) or type8
+        F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
+        algorithm = type1, type2, type3, type7 (default), or type8
         probability = floating-point probability in [0, 1]
     Returns:
         The quantile at the requested probability. Endpoints select the positive-weight extrema.
@@ -8177,11 +8327,11 @@ private struct WeightedQuantileTableImpl(Iterator, bool customAllocated = false,
     /++ Query a scalar floating-point probability in [0, 1]. The endpoints
     return the smallest and largest positive-weight observations.
     F optionally specifies the
-    result type. Without F, type1 preserves the observation type and
+    result type. Without F, types 1 and 3 preserve the observation type and
     interpolating algorithms use the same floating result type as weightedMedian. +/
     auto quantile(F, QuantileAlgo algorithm = defaultAlgorithm, P)(P probability) const
         if (supports!algorithm &&
-            (algorithm == QuantileAlgo.type1 || isFloatingPoint!F) && isNumeric!F && isFloatingPoint!P)
+            (selectsObservation!algorithm || isFloatingPoint!F) && isNumeric!F && isFloatingPoint!P)
     {
         assert(length > 0, "WeightedQuantileTable: table must not be empty");
         return weightedQuantileAt!(F, interpretation, algorithm)(entries.lightScope, probability, 1);
@@ -8207,7 +8357,7 @@ private struct WeightedQuantileTableImpl(Iterator, bool customAllocated = false,
 
     /// Difference between the 75th and 25th percentiles, matching weightedInterquartileRange.
     F interquartileRange(F, QuantileAlgo algorithm = defaultAlgorithm)() const
-        if (supports!algorithm &&
+        if (supportsWeightedTableSpread!(interpretation, algorithm) &&
             (isFloatingPoint!F || (algorithm == QuantileAlgo.type1 && isIntegral!Element && isIntegral!F)))
     {
         static if (algorithm == QuantileAlgo.type1 && isIntegral!Element)
@@ -8225,7 +8375,7 @@ private struct WeightedQuantileTableImpl(Iterator, bool customAllocated = false,
 
     /// ditto
     auto interquartileRange(QuantileAlgo algorithm = defaultAlgorithm)() const
-        if (supports!algorithm)
+        if (supportsWeightedTableSpread!(interpretation, algorithm))
     {
         alias F = WeightedQuantileResult!(Element[], algorithm);
         return interquartileRange!(F, algorithm)();
@@ -8282,7 +8432,7 @@ Params:
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
 Returns:
-    A GC-managed table for read-only type 7 and type 8 queries over sorted rows and cumulative counts.
+    A GC-managed table for read-only expanded-sample quantile queries over sorted rows and cumulative counts.
 +/
 auto frequencyQuantileTable(Data, Counts)(scope auto ref Data data, scope auto ref Counts counts)
 {
@@ -8310,7 +8460,7 @@ Params:
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
 Returns:
-    A GC-managed table for read-only type 7 and type 8 queries over sorted rows and cumulative counts.
+    A GC-managed table for read-only expanded-sample quantile queries over sorted rows and cumulative counts.
 +/
 auto frequencyQuantileTableSortFirst(Data, Counts)(scope auto ref Data data, scope auto ref Counts counts)
 {
@@ -8336,7 +8486,7 @@ Params:
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
 Returns:
-    An owning reference-counted table for read-only type 7 and type 8 queries over sorted rows and cumulative counts.
+    An owning reference-counted table for read-only expanded-sample quantile queries over sorted rows and cumulative counts.
 +/
 auto rcFrequencyQuantileTable(Data, Counts)(scope auto ref Data data, scope auto ref Counts counts)
 {
@@ -8355,7 +8505,7 @@ Params:
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
 Returns:
-    An owning reference-counted table for read-only type 7 and type 8 queries over sorted rows and cumulative counts.
+    An owning reference-counted table for read-only expanded-sample quantile queries over sorted rows and cumulative counts.
 +/
 auto rcFrequencyQuantileTableSortFirst(Data, Counts)(scope auto ref Data data, scope auto ref Counts counts)
 {
@@ -8390,7 +8540,7 @@ Params:
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
 Returns:
-    An owning custom-allocated table for read-only type 7 and type 8 queries over sorted rows and cumulative counts. Dispose once with the original allocator after all copies are finished.
+    An owning custom-allocated table for read-only expanded-sample quantile queries over sorted rows and cumulative counts. Dispose once with the original allocator after all copies are finished.
 +/
 auto makeFrequencyQuantileTable(Allocator, Data, Counts)(auto ref Allocator allocator, scope auto ref Data data, scope auto ref Counts counts)
 {
@@ -8415,7 +8565,7 @@ Params:
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
 Returns:
-    An owning custom-allocated table for read-only type 7 and type 8 queries over sorted rows and cumulative counts. Dispose once with the original allocator after all copies are finished.
+    An owning custom-allocated table for read-only expanded-sample quantile queries over sorted rows and cumulative counts. Dispose once with the original allocator after all copies are finished.
 +/
 auto makeFrequencyQuantileTableSortFirst(Allocator, Data, Counts)(auto ref Allocator allocator, scope auto ref Data data, scope auto ref Counts counts)
 {
@@ -8482,7 +8632,7 @@ version(mir_stat_test)
     values[] = 42;
     counts[] = 0;
     assert(table.quantile(0.0) == 0 && table.quantile(1.0) == 10);
-    static assert(!__traits(compiles, table.quantile!(A.type1)(0.5)));
+    static assert(!__traits(compiles, table.quantile!(A.type4)(0.5)));
     static assert(!__traits(compiles, table.interquartileRange!(A.type2)));
     static assert(!__traits(compiles, table.quantile!int(0.5)));
     static assert(!__traits(compiles, table.interquartileRange!int));
@@ -9062,8 +9212,8 @@ struct PartitionedFrequencyQuantileTable(Iterator, StateIterator, bool customAll
     @property size_t length() const @safe pure nothrow @nogc { return state.length; }
 
     /++ Params:
-        F = optional result type; integral observations promote to double
-        algorithm = type7 (default) or type8
+        F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
+        algorithm = type1, type2, type3, type7 (default), or type8
         probability = floating-point probability in [0, 1]
     Returns:
         The quantile at the requested probability. Endpoints select the positive-weight extrema.
@@ -9141,18 +9291,24 @@ private struct PartitionedWeightedQuantileTableImpl(Iterator, StateIterator, boo
     @property size_t length() const @safe pure nothrow @nogc { return entries.length; }
 
     /++ Params:
-        F = result type; type1 defaults to the observation type
-        algorithm = type7 (default) or type8 for frequencies; type1 (default) or type2 for relative weights
+        F = result type; types 1 and 3 default to the observation type
+        algorithm = type1, type2, type3, type7 (default), or type8 for frequencies; type1 (default) or type2 for relative weights
         probability = finite scalar probability in [0, 1]
     Returns:
         The weighted quantile as F. The endpoints select the minimum and maximum.
     +/
     F quantile(F, A algorithm = defaultAlgorithm, P)(P probability)
-        if (supports!algorithm && isNumeric!F && (algorithm == A.type1 || isFloatingPoint!F) && isFloatingPoint!P)
+        if (supports!algorithm && isNumeric!F && (selectsObservation!algorithm || isFloatingPoint!F) && isFloatingPoint!P)
     {
         assert(length && probability >= 0 && probability <= 1);
         auto rows = entries.lightScope;
-        if (length == 1) return cast(F) rows[0].value;
+        if (length == 1)
+        {
+            static if (interpretation == WeightInterpretation.frequency && algorithm == A.type2)
+                if (probability > 0 && probability < 1 && frequencyQuantileRank!algorithm(total, probability).fraction)
+                    return frequencyMidpoint!(F, P)(rows[0].value, rows[0].value);
+            return cast(F) rows[0].value;
+        }
         auto cache = nodes.lightScope;
         static if (interpretation == WeightInterpretation.frequency)
             return frequencyPartitionQuantile!(F, algorithm)(rows, cache, probability);
@@ -9164,16 +9320,21 @@ private struct PartitionedWeightedQuantileTableImpl(Iterator, StateIterator, boo
     {
         const rank = probability == 0 ? FrequencyQuantileRank(0, 0) :
             probability == 1 ? FrequencyQuantileRank(total - 1, 0) :
-            frequencyQuantileRank!algorithm(total, cast(real) probability);
+            frequencyQuantileRank!algorithm(total, probability);
         const lower = findWeightedPartition(rows, cache, total, rank.index + 1);
         const value = rows[lower.first].value;
         if (!rank.fraction) return cast(F) value;
         if (rank.index + 1 == lower.through)
         {
             const upper = findWeightedPartition(rows, cache, total, rank.index + 2);
-            return interpolateQuantile!F(value, rows[upper.first].value, rank.fraction);
+            static if (algorithm == A.type2)
+                return frequencyMidpoint!(F, P)(value, rows[upper.first].value);
+            else
+                return interpolateQuantile!F(value, rows[upper.first].value, rank.fraction);
         }
-        if (lower.end - lower.first > 1)
+        static if (algorithm == A.type2)
+            return frequencyMidpoint!(F, P)(value, value);
+        else if (lower.end - lower.first > 1)
         {
             const interpolated = interpolateQuantile!F(value, value, rank.fraction);
             if (interpolated !is cast(F) value &&
@@ -9227,10 +9388,10 @@ private struct PartitionedWeightedQuantileTableImpl(Iterator, StateIterator, boo
         The difference between the third and first quartiles as F.
     +/
     F interquartileRange(F, A algorithm = defaultAlgorithm)()
-        if (supports!algorithm &&
-            (isFloatingPoint!F || (algorithm == A.type1 && isIntegral!Element && isIntegral!F)))
+        if (supportsWeightedTableSpread!(interpretation, algorithm) &&
+            (isFloatingPoint!F || (algorithm == QuantileAlgo.type1 && isIntegral!Element && isIntegral!F)))
     {
-        static if (algorithm == A.type1 && isIntegral!Element)
+        static if (algorithm == QuantileAlgo.type1 && isIntegral!Element)
         {
             const lower = quantile!Element(0.25);
             const upper = quantile!Element(0.75);
@@ -9245,7 +9406,7 @@ private struct PartitionedWeightedQuantileTableImpl(Iterator, StateIterator, boo
 
     /// ditto
     auto interquartileRange(A algorithm = defaultAlgorithm)()
-        if (supports!algorithm)
+        if (supportsWeightedTableSpread!(interpretation, algorithm))
     {
         return interquartileRange!(WeightedQuantileResult!(Element[], algorithm), algorithm)();
     }
@@ -10885,7 +11046,7 @@ weighted `type7` to use the ordinary default definition with equal weights.
 At a cumulative probability boundary, rounding can cause the two
 implementations to select different observations.
 If the weights count repeated observations, frequency interpretation supports
-`type7` and `type8` and matches the corresponding quantile of the expanded
+types 1, 2, 3, 7, and 8 and matches the corresponding quantile of the expanded
 sample. The `QuantileAlgo` documentation describes each weighted
 definition.
 
@@ -13724,7 +13885,7 @@ Returns:
     The expanded-sample 75th percentile minus the 25th percentile as a scalar.
 +/
 template rcFrequencyInterquartileRange(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
-    if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isFloatingPoint!F))
+    if (isFrequencySpreadAlgo!algorithm && (is(F == void) || isFloatingPoint!F))
 {
     /// ditto
     auto rcFrequencyInterquartileRange(Data, Counts)(scope auto ref Data data, scope auto ref Counts counts)
@@ -13752,7 +13913,7 @@ template rcFrequencyInterquartileRange(F = void, QuantileAlgo algorithm = Quanti
 
 /// ditto
 template rcFrequencyInterquartileRange(QuantileAlgo algorithm)
-    if (isFrequencyQuantileAlgo!algorithm)
+    if (isFrequencySpreadAlgo!algorithm)
 {
     alias rcFrequencyInterquartileRange = .rcFrequencyInterquartileRange!(void, algorithm);
 }
@@ -14550,7 +14711,7 @@ Returns:
     The expanded-sample 75th percentile minus the 25th percentile as a scalar.
 +/
 template makeFrequencyInterquartileRange(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
-    if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isFloatingPoint!F))
+    if (isFrequencySpreadAlgo!algorithm && (is(F == void) || isFloatingPoint!F))
 {
     /// ditto
     auto makeFrequencyInterquartileRange(Allocator, Data, Counts)(auto ref Allocator allocator, scope auto ref Data data, scope auto ref Counts counts)
@@ -14577,7 +14738,7 @@ template makeFrequencyInterquartileRange(F = void, QuantileAlgo algorithm = Quan
 
 /// ditto
 template makeFrequencyInterquartileRange(QuantileAlgo algorithm)
-    if (isFrequencyQuantileAlgo!algorithm)
+    if (isFrequencySpreadAlgo!algorithm)
 {
     alias makeFrequencyInterquartileRange = .makeFrequencyInterquartileRange!(void, algorithm);
 }
@@ -14914,7 +15075,7 @@ Returns:
     The expanded-sample median absolute deviation as a scalar.
 +/
 template makeFrequencyMedianAbsoluteDeviation(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
-    if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isIntegral!F || isFloatingPoint!F))
+    if (isFrequencySpreadAlgo!algorithm && (is(F == void) || isIntegral!F || isFloatingPoint!F))
 {
     /// ditto
     auto makeFrequencyMedianAbsoluteDeviation(Allocator, Data, Counts)(auto ref Allocator allocator, scope auto ref Data data, scope auto ref Counts counts)
@@ -14927,7 +15088,7 @@ template makeFrequencyMedianAbsoluteDeviation(F = void, QuantileAlgo algorithm =
 
 /// ditto
 template makeFrequencyMedianAbsoluteDeviation(QuantileAlgo algorithm)
-    if (isFrequencyQuantileAlgo!algorithm)
+    if (isFrequencySpreadAlgo!algorithm)
 {
     alias makeFrequencyMedianAbsoluteDeviation = .makeFrequencyMedianAbsoluteDeviation!(void, algorithm);
 }
@@ -15224,7 +15385,7 @@ Returns:
     The expanded-sample median absolute deviation as a scalar.
 +/
 template rcFrequencyMedianAbsoluteDeviation(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
-    if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isIntegral!F || isFloatingPoint!F))
+    if (isFrequencySpreadAlgo!algorithm && (is(F == void) || isIntegral!F || isFloatingPoint!F))
 {
     /// ditto
     auto rcFrequencyMedianAbsoluteDeviation(Data, Counts)(scope auto ref Data data, scope auto ref Counts counts)
@@ -15238,7 +15399,7 @@ template rcFrequencyMedianAbsoluteDeviation(F = void, QuantileAlgo algorithm = Q
 
 /// ditto
 template rcFrequencyMedianAbsoluteDeviation(QuantileAlgo algorithm)
-    if (isFrequencyQuantileAlgo!algorithm)
+    if (isFrequencySpreadAlgo!algorithm)
 {
     alias rcFrequencyMedianAbsoluteDeviation = .rcFrequencyMedianAbsoluteDeviation!(void, algorithm);
 }
@@ -15261,7 +15422,7 @@ version(mir_stat_test) unittest
     {
         assert(query(data, counts, 0.5) == 5);
         assert(query!(float, QuantileAlgo.type8)(rows, probabilities) == [10, 5, 0]);
-        static assert(!__traits(compiles, query!(QuantileAlgo.type1)(data, counts, 0.5)));
+        assert(query!(QuantileAlgo.type1)(data, counts, 0.5) == 0);
     }
     static foreach (query; AliasSeq!(makeFrequencyQuantile, makeFrequencyQuantileSortFirst,
         makeFrequencyQuantileAssumeSorted))

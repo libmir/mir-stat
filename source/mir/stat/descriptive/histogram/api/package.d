@@ -71,7 +71,7 @@ Weighted percentograms use weights both to choose quantile boundaries and to
 accumulate bin masses. Pass observations before weights. The default treats
 weights as relative masses and uses type1, so each boundary is an observed
 value. Use WeightInterpretation.frequency for whole-number occurrence counts.
-It defaults to type7 and also supports type8. They use fixed numeric
+It defaults to type7 and also supports types 1, 2, 3, and 8. They use fixed numeric
 counters and the same GC, RC, or explicit-disposal ownership policies as percentograms.
 
 The default weighted percentogram chooses the number of bins from the number
