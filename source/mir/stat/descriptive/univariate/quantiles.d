@@ -210,7 +210,6 @@ auto medianInPlace(F = void, Data)(scope auto ref Data data)
         return medianAssumeSorted!F(data);
     else
     {
-        import mir.ndslice.sorting : partitionAt;
         import mir.ndslice.topology : flattened;
 
         scope auto values = quantileSlice(data);
@@ -226,15 +225,9 @@ auto medianInPlace(F = void, Data)(scope auto ref Data data)
         if (n <= 5)
             return smallMedianImpl!Result(flat);
 
-        const half = n / 2;
-        partitionAt(flat, half);
-        if (n % 2)
-            return cast(Result) flat[half];
-
-        // Save the upper median before selecting the maximum of the lower half.
-        auto upper = flat[half];
-        partitionAt(flat[0 .. half], half - 1);
-        return medianMidpoint!Result(flat[half - 1], upper);
+        partitionMedianRanks(flat);
+        if (n % 2) return cast(Result)flat[n / 2];
+        return medianMidpoint!Result(flat[n / 2 - 1], flat[n / 2]);
     }
 }
 
@@ -1478,6 +1471,16 @@ unittest
     auto x = iota(18);
     auto y = rcMedian(x);
     assert(y == 8.5);
+}
+
+// The upper middle rank partitions off all candidates for the lower one.
+private void partitionMedianRanks(S)(scope S flat)
+{
+    import mir.ndslice.sorting : partitionAt;
+    const half = flat.length / 2;
+    partitionAt(flat, half);
+    if (flat.length % 2 == 0)
+        partitionAt(flat[0 .. half], half - 1);
 }
 
 // Preserve generic median arithmetic for types outside the scalar midpoint API.
@@ -15445,7 +15448,7 @@ version(mir_stat_test)
         int[4] weights = [1, 2, 1, 2];
         QuantileTestAllocator!() ordinary;
         assert(makeMedianAbsoluteDeviation(ordinary, values) == 3);
-        enum count = isIntegral!T && T.sizeof == 8 ? 1 : 2;
+        enum count = isFloatingPoint!T || T.sizeof == 8 ? 1 : 2;
         assert(ordinary.allocations == count && ordinary.releases == count);
         static foreach (quantileOptions; [
             tuple(WeightInterpretation.relative, QuantileAlgo.type1),
@@ -15532,7 +15535,7 @@ version(mir_stat_test)
     int[4] equal = [1, 1, 1, 1];
     assert(makeMedianAbsoluteDeviation(allocator, data) == 3);
     assert(makeWeightedMedianAbsoluteDeviation(allocator, data, equal) == 3);
-    assert(allocator.allocations == 5 && allocator.releases == 5);
+    assert(allocator.allocations == 4 && allocator.releases == 4);
 }
 
 // Failing at any allocation releases all buffers that were obtained earlier.
@@ -15548,14 +15551,10 @@ version(mir_stat_test)
     {{
         T[4] values = [0, 2, 6, 10];
         int[4] weights = [1, 1, 1, 1];
-        enum count = isIntegral!T ? 1 : 2;
-        foreach (failAt; 1 .. count + 1)
-        {
-            QuantileTestAllocator!true allocator;
-            allocator.failAt = failAt;
-            assertThrown!Exception(makeMedianAbsoluteDeviation(allocator, values));
-            assert(allocator.allocations == failAt && allocator.releases == failAt - 1);
-        }
+        QuantileTestAllocator!true ordinary;
+        ordinary.failAt = 1;
+        assertThrown!Exception(makeMedianAbsoluteDeviation(ordinary, values));
+        assert(ordinary.allocations == 1 && ordinary.releases == 0);
         static foreach (algorithm; [A.type1, A.type2])
         {{
             enum weightedCount = isIntegral!T && algorithm != A.type1 ? 4 : 3;
@@ -15613,6 +15612,76 @@ private struct IntegralMADCenter(T)
         // A half-integral center bounds every stored distance by ulong.max-1.
         // Restore that half before rounding the selected distance or midpoint.
         return midpoint!F(deviations.low + half, deviations.high);
+    }
+}
+
+// No positive-mass observation lies between adjacent median ranks. Distances
+// from the midpoint therefore share half the gap between the selected values.
+private struct FloatingMADCenter(Work)
+{
+    Work low, high;
+
+    this(Work low, Work high)
+    {
+        import std.math : isFinite;
+        this.low = low;
+        this.high = high;
+        if (low == high || !isFinite(low) || !isFinite(high)) return;
+
+        // FastTwoSum: subtract the larger-magnitude addend from the rounded
+        // sum to check whether the smaller addend survived exactly.
+        Work larger = high >= -low ? high : low;
+        Work smaller = high >= -low ? low : high;
+        Work sum = larger + smaller;
+        if (!isFinite(sum))
+        {
+            // An overflowing sum has two normal, same-sign addends.
+            larger /= 2;
+            smaller /= 2;
+            sum = larger + smaller;
+            if (sum - larger == smaller) this.low = this.high = sum;
+        }
+        else
+        {
+            const middle = sum / 2;
+            if (sum - larger == smaller && middle + middle == sum)
+                this.low = this.high = middle;
+        }
+    }
+
+    Work distance(Work x) const
+    {
+        return x <= low ? low - x : x - high;
+    }
+
+    Work halfDistance(Work x) const
+    {
+        return x <= low ? low / 2 - x / 2 : x / 2 - high / 2;
+    }
+
+    Work finish(Work first, Work last, bool halved = false) const
+    {
+        import std.math : isFinite;
+        if (low == high)
+        {
+            const middle = midpoint!Work(first, last);
+            return halved ? middle * 2 : middle;
+        }
+        // If halving the gap loses a subnormal unit, add the three terms
+        // before division. A subnormal result has an exactly representable
+        // doubled value, even when one selected distance is normal.
+        const gap = high - low;
+        if (!halved && gap / 2 + gap / 2 != gap && last <= Work.max / 4)
+        {
+            Summator!(Work, Summation.precise) total;
+            total.put(first);
+            total.put(last);
+            total.put(gap);
+            return total.sum / 2;
+        }
+        const middle = midpoint!Work(first, last);
+        const halfGap = isFinite(gap) ? gap / 2 : high / 2 - low / 2;
+        return (halved ? middle * 2 : middle) + halfGap;
     }
 }
 
@@ -15676,26 +15745,47 @@ private meanType!F allocatedWeightedMAD(F, WeightInterpretation interpretation, 
     }
     else
     {
-        const center = allocatedWeightedQuantile!(real, interpretation, algorithm, allocation)(context, masses, values, 0.5);
-        bool halve;
-        foreach (i; 0 .. values.length)
-            if (masses[i] > 0 && !isFinite(cast(real) values[i] - center))
-                halve = true;
+        static if (interpretation == WeightInterpretation.frequency)
+        {
+            const parts = allocatedWeightedQuantile!(QuantileParts!(Element, real), interpretation, algorithm, allocation)(
+                context, masses, values, 0.5);
+            const center = FloatingMADCenter!real(parts.low, parts.high);
+        }
+        else
+        {
+            const estimate = allocatedWeightedQuantile!(real, interpretation, algorithm, allocation)(context, masses, values, 0.5);
+            const center = FloatingMADCenter!real(estimate, estimate);
+        }
         auto deviations = allocateQuantiles!(real, allocation)(context, values.length);
         static if (allocation == QuantileAllocation.custom)
             scope(exit) releaseQuantiles(context, deviations);
+        bool halve;
         foreach (i; 0 .. values.length)
             if (masses[i] > 0)
             {
-                const value = cast(real) values[i];
-                const gap = value - center;
-                // Preserve close differences before scaling; split the
-                // subtraction only when the unscaled gap overflows.
-                deviations[i] = halve ? (isFinite(gap) ? abs(gap) / 2 :
-                    abs(value / 2 - center / 2)) : abs(gap);
+                deviations[i] = abs(center.distance(values[i]));
+                halve |= !isFinite(deviations[i]);
             }
-        const result = allocatedWeightedQuantile!(real, interpretation, algorithm, allocation)(context, masses, deviations, 0.5);
-        return cast(Result) (halve ? ldexp(result, 1) : result);
+        if (halve)
+            foreach (i; 0 .. values.length)
+                if (masses[i] > 0)
+                {
+                    // Split the subtraction only for overflowing distances.
+                    const gap = deviations[i];
+                    deviations[i] = isFinite(gap) ? gap / 2 :
+                        center.halfDistance(values[i]);
+                }
+        static if (interpretation == WeightInterpretation.frequency)
+        {
+            const bounds = allocatedWeightedQuantile!(QuantileParts!(real, real), interpretation, algorithm, allocation)(
+                context, masses, deviations, 0.5);
+            return cast(Result)center.finish(bounds.low, bounds.high, halve);
+        }
+        else
+        {
+            const result = allocatedWeightedQuantile!(real, interpretation, algorithm, allocation)(context, masses, deviations, 0.5);
+            return cast(Result)(halve ? ldexp(result, 1) : result);
+        }
     }
 }
 
@@ -15809,6 +15899,51 @@ version(mir_stat_test) @safe pure nothrow @nogc unittest
     assert(result == [5, 0]);
 }
 
+
+version(mir_stat_test) @safe pure nothrow @nogc unittest
+{
+    import std.meta : AliasSeq;
+    static foreach (T; AliasSeq!(double, real))
+    {{
+        const u = T.epsilon;
+        foreach (sign; [1, -1])
+        {
+            const T high = sign * (1 + 3 * u);
+            const T[6] values = [sign, sign, sign, high, high, sign * (1 + 4 * u)];
+            const int[6] counts = [1, 1, 1, 1, 1, 1];
+            assert(rcMedianAbsoluteDeviation(values) == 1.5L * u);
+            assert(rcFrequencyMedianAbsoluteDeviation(values, counts) == 1.5L * u);
+        }
+    }}
+    // The exact center is 1.5 units of the smallest representable spacing.
+    enum t = double.min_normal * double.epsilon;
+    const double[4] tiny = [0, t, 2*t, 4*t];
+    const int[4] equal = [1, 1, 1, 1];
+    assert(rcMedianAbsoluteDeviation(tiny) == t);
+    assert(rcFrequencyMedianAbsoluteDeviation(tiny, equal) == t);
+
+    enum m = double.min_normal;
+    foreach (outer; [m - t, m + t])
+    {
+        const double[4] crossing = [-outer, 0, t, outer + t];
+        const expected = (outer + t) / 2;
+        assert(rcMedianAbsoluteDeviation(crossing) == expected);
+        assert(rcFrequencyMedianAbsoluteDeviation(crossing, equal) == expected);
+    }
+
+    // Subtract the exactly representable center 1.5 directly. Subtracting
+    // from the endpoint 1 first would round away a unit at the far left.
+    const double[4] wide = [-0x1p53, 1, 2, 0x1p53 + 4];
+    assert(rcMedianAbsoluteDeviation(wide) == 0x1p52 + 1);
+    assert(rcFrequencyMedianAbsoluteDeviation(wide, equal) == 0x1p52 + 1);
+
+    // One distance overflows in real, while the selected deviation is finite.
+    const real h = 0x1p-1L * real.max;
+    const real[4] extremes = [-real.max, h, real.max, real.max];
+    const int[4] ones = [1, 1, 1, 1];
+    assert(rcMedianAbsoluteDeviation(extremes) == h / 2);
+    assert(rcFrequencyMedianAbsoluteDeviation(extremes, ones) == h / 2);
+}
 
 // Ordinary MAD fixes the median convention. For other types apply the
 // selected ordinary quantile twice to independently expanded observations.
@@ -15993,13 +16128,51 @@ private @fmamath meanType!F allocatedMAD(F, QuantileAllocation allocation,
         const deviations = selectQuantile!(QuantileAlgo.type7)(workspace, 0.5);
         return center.finish!G(deviations);
     }
+    else static if (isFloatingPoint!Element)
+    {
+        import mir.ndslice.topology : flattened;
+        import std.math : isFinite;
+        alias Work = CommonType!(G, Element);
+        scope auto flat = slice.lightScope.flattened;
+        assert(flat.length > 0, "medianAbsoluteDeviation: slice must have length greater than zero");
+        if (flat.length == 1)
+        {
+            const x = flat[0];
+            return cast(G)fabs(x - x);
+        }
+        if (flat.length == 2)
+        {
+            const Work x = flat[0], y = flat[1];
+            if (isFinite(x) && isFinite(y)) return cast(G)fabs(midpoint!Work(x, -y));
+            const middle = midpoint!Work(x, y);
+            return midpoint!G(fabs(x - middle), fabs(y - middle));
+        }
+
+        auto owner = allocateQuantiles!(Work, allocation)(context, flat.length);
+        static if (allocation == QuantileAllocation.custom)
+            scope(exit) releaseQuantiles(context, owner);
+        scope auto workspace = owner.lightScope;
+        foreach (i; 0 .. flat.length) workspace[i] = flat[i];
+        partitionMedianRanks(workspace);
+        const center = FloatingMADCenter!Work(workspace[(flat.length - 1) / 2], workspace[flat.length / 2]);
+        if (!isFinite(center.low) || !isFinite(center.high))
+        {
+            const middle = midpoint!Work(center.low, center.high);
+            foreach (ref x; workspace) x = fabs(x - middle);
+            return medianInPlace!G(workspace);
+        }
+        // Partitioning already places every row on its side of the center.
+        foreach (ref x; workspace[0 .. flat.length / 2]) x = fabs(center.low - x);
+        foreach (ref x; workspace[flat.length / 2 .. $]) x = fabs(x - center.high);
+        partitionMedianRanks(workspace);
+        return cast(G)center.finish(workspace[(flat.length - 1) / 2], workspace[flat.length / 2]);
+    }
     else
     {
         // Match center's arithmetic without a closure over the allocator.
         import mir.ndslice.topology: vmap;
         import mir.ndslice.internal: LeftOp, ImplicitlyUnqual;
         static if (isIntegral!Element) alias Work = CommonType!(G, double);
-        else static if (isFloatingPoint!Element) alias Work = CommonType!(G, Element);
         else alias Work = G;
         static if (allocation == QuantileAllocation.custom)
             const center = makeMedian!Work(context, slice);
