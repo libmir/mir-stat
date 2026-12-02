@@ -19,6 +19,7 @@ $(BOOKTABLE,
 $(TR $(TH Category) $(TH Declarations))
     $(TR $(TD Functions) $(TD
         $(REF mean, mir, stat, descriptive, univariate, means)$(NBSP)
+        $(REF midpoint, mir, stat, descriptive, univariate, means)$(NBSP)
         $(REF gmean, mir, stat, descriptive, univariate, means)$(NBSP)
         $(REF hmean, mir, stat, descriptive, univariate, means)$(NBSP)
         $(REF wmean, mir, stat, descriptive, univariate, means)$(NBSP)
@@ -53,7 +54,7 @@ import mir.internal.utility: isFloatingPoint;
 import mir.math.common: fmamath;
 import mir.math.sum: Summator, ResolveSummationType;
 import mir.ndslice.slice: isConvertibleToSlice, isSlice, Slice, SliceKind;
-import std.traits: isIterable, isMutable;
+import std.traits: isIntegral, isIterable, isMutable;
 
 import mir.stat.descriptive.univariate.internal.types: statType, meanType;
 
@@ -290,6 +291,132 @@ private T recoverOverflowingMean(T, Range)(scope Range values, size_t count, T o
     }
     // Rounding on rescaling must not leave the finite input interval.
     return result < lower ? lower : result > upper ? upper : result;
+}
+
+/++
+Compute the arithmetic mean of two real-valued scalars.
+
+Params:
+    F = optional floating-point result type. By default integral endpoints
+        give double; floating-point endpoints use their common floating type.
+    a = first endpoint
+    b = second endpoint
+Returns:
+    The equally weighted mean of a and b. Two integral endpoints retain their
+    integer precision through addition. Mixed integer and floating endpoints
+    preserve the integer contribution even when the endpoints nearly cancel.
+    A NaN or opposite infinities give NaN; a single infinity gives that infinity.
++/
+auto midpoint(F = void, A, B)(A a, B b) @safe pure nothrow @nogc
+    if ((is(F == void) || isFloatingPoint!F) &&
+        (isIntegral!A || isFloatingPoint!A) && (isIntegral!B || isFloatingPoint!B))
+{
+    import std.traits: CommonType, Unqual;
+    static if (is(F == void))
+        alias Result = meanType!(CommonType!(Unqual!A, Unqual!B));
+    else
+        alias Result = F;
+
+    static if (isIntegral!A && isIntegral!B)
+    {
+        // A sum of one positive and one negative endpoint can cancel down to
+        // one unit even when neither endpoint is exactly representable in F.
+        const x = a < 0 ? 0UL - cast(ulong)a : cast(ulong)a;
+        const y = b < 0 ? 0UL - cast(ulong)b : cast(ulong)b;
+        if ((a < 0) != (b < 0))
+        {
+            const magnitude = x >= y ? x - y : y - x;
+            const half = cast(Result)magnitude * Result(0.5);
+            return cast(Result)(((x > y && a < 0) || (y > x && b < 0)) ? -half : half);
+        }
+
+        const sum = x + y;
+        if (sum >= x)
+        {
+            const half = cast(Result)sum * Result(0.5);
+            return cast(Result)(a < 0 ? -half : half);
+        }
+
+        // The sum has 65 bits. Halving it gives a ulong plus a half-unit.
+        const whole = (1UL << 63) | (sum >> 1);
+        static if (Result.mant_dig >= 64)
+            const half = cast(Result)whole + Result(0.5) * (sum & 1);
+        else
+            // Retain a discarded half-unit in the low bit. At this magnitude
+            // float and double discard several more bits when rounding.
+            const half = cast(Result)(whole | (sum & 1));
+        return cast(Result)(a < 0 ? -half : half);
+    }
+    else
+    {
+        alias Work = CommonType!(Unqual!A, Unqual!B, Result);
+        static if ((isIntegral!A && A.sizeof * 8 > Work.mant_dig) ||
+            (isIntegral!B && B.sizeof * 8 > Work.mant_dig))
+        {
+            static if (isIntegral!A)
+            {
+                alias integer = a;
+                alias floating = b;
+            }
+            else
+            {
+                alias integer = b;
+                alias floating = a;
+            }
+            import std.math : isFinite;
+            if (!isFinite(floating))
+                return cast(Result)floating;
+
+            // Each 32-bit limb converts exactly, including for long.min.
+            // Retain the low limb when the floating endpoint cancels the high one.
+            alias Wide = CommonType!(Work, double);
+            enum long radix = 1L << 32;
+            Summator!(Wide, Summation.precise) sum;
+            sum.put(cast(Wide)(integer / radix) * radix);
+            sum.put(cast(Wide)(integer % radix));
+            sum.put(cast(Wide)floating);
+            return cast(Result)(sum.sum * Wide(0.5));
+        }
+        else
+            return cast(Result)mean!(Work, Summation.fast)(cast(Work)a, cast(Work)b);
+    }
+}
+
+///
+version(mir_stat_test) @safe pure nothrow @nogc unittest
+{
+    assert(midpoint(2, 5) == 3.5);
+    assert(midpoint(long.min, long.max) == -0.5);
+    assert(midpoint(1.0, 1e16) == 5e15);
+    assert(midpoint(double.max, double.max) == double.max);
+}
+
+version(mir_stat_test) @safe pure nothrow @nogc unittest
+{
+    import std.math : isNaN, nextUp;
+
+    static assert(is(typeof(midpoint(1, 2)) == double));
+    static assert(is(typeof(midpoint(1, 2f)) == float));
+    static assert(is(typeof(midpoint(1f, 2.0)) == double));
+    assert(midpoint(long.min, (1UL << 63) + 1) == 0.5);
+    assert(midpoint(long.min, long.min) == cast(double)long.min);
+    assert(midpoint(long.max, -0x1p63) == -0.5);
+    assert(midpoint(-0x1p63, long.max) == -0.5);
+    assert(midpoint(16_777_217, -16_777_216f) == 0.5f);
+
+    enum ulong halfway = (1UL << 63) + (1UL << 39);
+    assert(midpoint!float(halfway, halfway + 1) == nextUp(0x1p63f));
+    assert(midpoint!float(halfway - 1, halfway) == 0x1p63f);
+    // The unsigned sum needs 65 bits. Its exact midpoint is base + 1.5.
+    enum ulong base = 1UL << 63;
+    assert(midpoint!real(base, base + 3) == 0x1.0000000000000003p63L);
+    assert(midpoint(double.max, -double.max) == 0);
+    const tiny = nextUp(0.0);
+    assert(midpoint(tiny, tiny) == tiny);
+    assert(midpoint(-tiny, -tiny) == -tiny);
+    assert(midpoint(double.infinity, ulong.max) == double.infinity);
+    assert(isNaN(midpoint(double.infinity, -double.infinity)));
+    assert(isNaN(midpoint(double.nan, 1)));
 }
 
 /++

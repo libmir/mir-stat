@@ -130,6 +130,7 @@ $(TR $(TH Module) $(TH Public declarations))
         $(TD
             $(B Functions:)
             $(LEGACY_ANCHOR mean)$(REF mean, mir, stat, descriptive, univariate, means)$(NBSP)
+            $(REF midpoint, mir, stat, descriptive, univariate, means)$(NBSP)
             $(LEGACY_ANCHOR gmean)$(REF gmean, mir, stat, descriptive, univariate, means)$(NBSP)
             $(LEGACY_ANCHOR hmean)$(REF hmean, mir, stat, descriptive, univariate, means)$(NBSP)
             $(REF wmean, mir, stat, descriptive, univariate, means)$(NBSP)
