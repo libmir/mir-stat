@@ -317,7 +317,10 @@ auto midpoint(F = void, A, B)(A a, B b) @safe pure nothrow @nogc
     else
         alias Result = F;
 
-    static if (isIntegral!A && isIntegral!B)
+    // The sum of any two built-in integers up to 32 bits fits in long.
+    static if (isIntegral!A && isIntegral!B && A.sizeof <= 4 && B.sizeof <= 4)
+        return cast(Result)(cast(long)a + cast(long)b) * Result(0.5);
+    else static if (isIntegral!A && isIntegral!B)
     {
         // A sum of one positive and one negative endpoint can cancel down to
         // one unit even when neither endpoint is exactly representable in F.
@@ -378,7 +381,18 @@ auto midpoint(F = void, A, B)(A a, B b) @safe pure nothrow @nogc
             return cast(Result)(sum.sum * Wide(0.5));
         }
         else
-            return cast(Result)mean!(Work, Summation.fast)(cast(Work)a, cast(Work)b);
+        {
+            // Adding the endpoints directly preserves two negative zeros.
+            // Halve separately only when their sum overflows.
+            import std.math : fabs;
+            alias W = CommonType!(Work, double);
+            const W x = cast(W)a, y = cast(W)b, sum = x + y;
+            // Every sum of two float endpoints fits in double.
+            static if (A.sizeof >= double.sizeof || B.sizeof >= double.sizeof)
+                if (fabs(sum) > W.max)
+                    return cast(Result)(x * W(0.5) + y * W(0.5));
+            return cast(Result)(sum * W(0.5));
+        }
     }
 }
 
@@ -398,6 +412,8 @@ version(mir_stat_test) @safe pure nothrow @nogc unittest
     static assert(is(typeof(midpoint(1, 2)) == double));
     static assert(is(typeof(midpoint(1, 2f)) == float));
     static assert(is(typeof(midpoint(1f, 2.0)) == double));
+    assert(midpoint(int.min, uint.max) == 1_073_741_823.5);
+    assert(midpoint(uint.max, uint.max) == cast(double)uint.max);
     assert(midpoint(long.min, (1UL << 63) + 1) == 0.5);
     assert(midpoint(long.min, long.min) == cast(double)long.min);
     assert(midpoint(long.max, -0x1p63) == -0.5);
@@ -410,6 +426,8 @@ version(mir_stat_test) @safe pure nothrow @nogc unittest
     // The unsigned sum needs 65 bits. Its exact midpoint is base + 1.5.
     enum ulong base = 1UL << 63;
     assert(midpoint!real(base, base + 3) == 0x1.0000000000000003p63L);
+    assert(midpoint(-0.0, -0.0) is -0.0);
+    assert(midpoint(-0.0, 0.0) is 0.0);
     assert(midpoint(double.max, -double.max) == 0);
     const tiny = nextUp(0.0);
     assert(midpoint(tiny, tiny) == tiny);

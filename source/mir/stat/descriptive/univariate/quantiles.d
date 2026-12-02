@@ -1474,33 +1474,13 @@ unittest
     assert(y == 8.5);
 }
 
-// Average selected observations without overflowing their sum or converting
-// wide integers before cancellation. Keep generic arithmetic for other types.
+// Preserve generic median arithmetic for types outside the scalar midpoint API.
 private F medianMidpoint(F, T)(T a, T b)
 {
-    import std.traits: isIntegral, CommonType;
-
-    static if (isFloatingPoint!T && isFloatingPoint!F) {
-        import std.math: fabs;
-        alias Work = CommonType!(T, F, double);
-        const Work x = a, y = b, sum = x + y;
-        // Every float sum fits in double. For wider inputs, halve separately
-        // only on overflow; adding first otherwise preserves tiny midpoints.
-        static if (T.sizeof >= double.sizeof) {
-            if (fabs(sum) > Work.max)
-                return cast(F)(x * 0.5 + y * 0.5);
-        }
-        return cast(F)(sum * 0.5);
-    } else static if (isIntegral!T && isFloatingPoint!F) {
-        // Two integers narrower than 64 bits have an exact sum in long and
-        // double. Wider inputs need the split-integer interpolation path.
-        static if (T.sizeof < long.sizeof)
-            return cast(F)(cast(double)(cast(long) a + cast(long) b) * 0.5);
-        else
-            return interpolateQuantile!F(a, b, 0.5);
-    } else {
+    static if ((isIntegral!T || isFloatingPoint!T) && isFloatingPoint!F)
+        return midpoint!F(a, b);
+    else
         return cast(F)(a + b) / cast(F) 2;
-    }
 }
 
 private pure @trusted nothrow @nogc
@@ -1614,6 +1594,10 @@ private @safe pure nothrow @nogc void testFloatingMedianMidpoints(T)()
     T[2] extremes = [-T.max, T.max];
     assert(rcMedian(extremes[].sliced) == 0);
     assert(rcMedian!true(extremes[].sliced) == 0);
+    T[2] zeros = [-T(0.0), -T(0.0)];
+    assert(rcMedian(zeros[].sliced) is -T(0.0));
+    zeros[1] = T(0.0);
+    assert(rcMedian(zeros[].sliced) is T(0.0));
     T[2] infinities = [-T.infinity, T.infinity];
     assert(rcMedian(infinities[].sliced).isNaN);
     assert(rcMedian!true(infinities[].sliced).isNaN);
@@ -1665,6 +1649,21 @@ version(mir_stat_test)
     int[4] equal = [int.max, int.max, int.max, int.max];
     assert(rcMedian!float(equal[].sliced) == cast(float) int.max);
     assert(rcMedianAbsoluteDeviation(equal[].sliced) == 0);
+}
+
+// The exact median is half a unit above a float rounding boundary.
+version(mir_stat_test) @safe unittest
+{
+    import mir.ndslice.slice: sliced;
+    import std.math: nextUp;
+    enum ulong halfway = (1UL << 63) + (1UL << 39);
+    ulong[4] values = [0, halfway, halfway + 1, ulong.max];
+    const expected = nextUp(0x1p63f);
+    assert(median!float(values[1 .. 3].sliced) == expected);
+    assert(medianAssumeSorted!float(values[]) == expected);
+    auto table = quantileTable(values);
+    assert(table.median!float() == expected);
+    assert(medianInPlace!float(values[]) == expected);
 }
 
 // The short no-copy path retains qualifiers, layouts, and generic conversion.
