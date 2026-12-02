@@ -72,7 +72,7 @@ $(TR $(TD Weighted median) $(TD Use weightedMedian for the averaged inverse-CDF
 median: [0, 10] with equal weights gives 5, and weights [1, 3] give 10.
 Equal weights follow the ordinary median convention; whole-number counts
 follow the expanded-sample median. No weight-method option is needed.))
-$(TR $(TD Weighted quantiles) $(TD Use frequencyQuantile with type1, type2, type3, type7, or type8 to
+$(TR $(TD Weighted quantiles) $(TD Use frequencyQuantile with types 1 through 9 to
 match the corresponding quantiles of an expanded sample. With relative
 interpretation, all six algorithms are unchanged by scaling all weights.
 For values [0, 10] with weights [2, 2], the first quartile is 0 under

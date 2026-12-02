@@ -1693,7 +1693,7 @@ Algorithms used to calculate the quantile of an input `x` at probability `p`.
 Types 1 through 9 are the Hyndman-Fan estimators provided by R's `quantile` function.
 
 Ordinary quantiles support types 1 through 9 and default to type7.
-Frequency quantiles support types 1, 2, 3, 7, and 8 and default to type7.
+Frequency quantiles support types 1 through 9 and default to type7.
 Relative quantiles support types 1, 2, 7, 8 and both Harrell-Davis estimators,
 and default to type1. Choose the function according to what the weights represent.
 
@@ -2380,6 +2380,17 @@ private QuantileRanks!(G, Index) largeType2QuantileRanks(G, Index)(Index n, G pr
     return Ranks(rank - 1, rank - 1, 0);
 }
 
+// The additive term in the one-based continuous rank n*p + m.
+private T continuousQuantileOffset(QuantileAlgo algorithm, T)(T p)
+{
+    static if (algorithm == QuantileAlgo.type4) return T(0);
+    else static if (algorithm == QuantileAlgo.type5) return T(0.5);
+    else static if (algorithm == QuantileAlgo.type6) return p;
+    else static if (algorithm == QuantileAlgo.type8) return (p + T(1)) / T(3);
+    else static if (algorithm == QuantileAlgo.type9) return p * T(0.25) + T(0.375);
+    else static assert(false, "unsupported continuous rank offset");
+}
+
 @fmamath private @safe pure nothrow @nogc
 auto quantileRanks(QuantileAlgo quantileAlgo, G, Index)(const Index n, G p)
     if (isHyndmanFanQuantile!quantileAlgo)
@@ -2391,6 +2402,23 @@ auto quantileRanks(QuantileAlgo quantileAlgo, G, Index)(const Index n, G p)
     import std.traits: Unqual, CommonType;
     alias GG = CommonType!(Unqual!G, double);
     const GG probability = p;
+
+    static if (quantileAlgo == QuantileAlgo.type4 || quantileAlgo == QuantileAlgo.type5 ||
+        quantileAlgo == QuantileAlgo.type6 || quantileAlgo == QuantileAlgo.type9)
+    {
+        // Keep the compensated fraction through interpolation in both expanded
+        // and counted samples. Small ranks still use the query precision below.
+        alias Ranks = QuantileRanks!(real, Index);
+        if (n > frequencyRankLimitFor!GG && n <= weightedQuantileMaxFrequency)
+        {
+            if (p == 1) return Ranks(n - 1, n - 1, 0);
+            const rank = compensatedFrequencyQuantileRank!quantileAlgo(n, p);
+            const lower = cast(Index)rank.index;
+            return Ranks(lower, lower + (rank.fraction != 0), rank.fraction);
+        }
+    }
+    else
+        alias Ranks = QuantileRanks!(GG, Index);
 
     static if ((quantileAlgo == QuantileAlgo.type1 || quantileAlgo == QuantileAlgo.type3)
             && GG.mant_dig <= Index.sizeof * 8)
@@ -2479,21 +2507,7 @@ auto quantileRanks(QuantileAlgo quantileAlgo, G, Index)(const Index n, G p)
         }
         else
         {
-            GG m;
-
-            static if (quantileAlgo == QuantileAlgo.type4) {
-                m = 0;
-            } else static if (quantileAlgo == QuantileAlgo.type5) {
-                m = 0.5;
-            } else static if (quantileAlgo == QuantileAlgo.type6) {
-                m = probability;
-            } else static if (quantileAlgo == QuantileAlgo.type8) {
-                m = (probability + 1) / 3;
-            } else static if (quantileAlgo == QuantileAlgo.type9) {
-                m = probability / 4 + cast(GG) 3 / 8;
-            }
-
-            g = n * probability + m - 1; //note: 0-based, not 1-based indexing
+            g = n * probability + continuousQuantileOffset!quantileAlgo(probability) - 1;
         }
 
         GG pre_j = floor(g);
@@ -2519,7 +2533,6 @@ auto quantileRanks(QuantileAlgo quantileAlgo, G, Index)(const Index n, G p)
 
     }
 
-    alias Ranks = QuantileRanks!(GG, Index);
     if (gamma == 1) return Ranks(j_1, j_1, 0);
     if (gamma == 0 || j == j_1) return Ranks(j, j, 0);
     return Ranks(j, j_1, gamma);
@@ -2571,9 +2584,7 @@ private enum isWeightedInverseCDF(QuantileAlgo algorithm) =
 private enum selectsObservation(QuantileAlgo algorithm) =
     algorithm == QuantileAlgo.type1 || algorithm == QuantileAlgo.type3;
 
-private enum isFrequencyQuantileAlgo(QuantileAlgo algorithm) =
-    selectsObservation!algorithm || algorithm == QuantileAlgo.type2 ||
-    algorithm == QuantileAlgo.type7 || algorithm == QuantileAlgo.type8;
+private enum isFrequencyQuantileAlgo(QuantileAlgo algorithm) = isHyndmanFanQuantile!algorithm;
 
 private enum isFrequencySpreadAlgo(QuantileAlgo algorithm) =
     algorithm == QuantileAlgo.type7 || algorithm == QuantileAlgo.type8;
@@ -3059,12 +3070,13 @@ private WeightedQuantileState!(interpretation, algorithm) prepareCompensatedWeig
     return state;
 }
 
-// Keep the estimated rank-rounding scale 4*real.epsilon*N at most 2^-30 on
+// Keep the estimated rank-rounding scale 4*T.epsilon*N at most 2^-30 on
 // the ordinary path. This is a conservative dispatch policy, not a promise of
 // correctly rounded output: output error also depends on the observation gap.
 // Wider real types can represent every supported frequency below this cutoff.
-private enum ulong ordinaryFrequencyRankLimit = real.mant_dig >= 97 ?
-    ulong.max : 1UL << (real.mant_dig - 33);
+private enum ulong frequencyRankLimitFor(T) = T.mant_dig >= 97 ?
+    ulong.max : 1UL << (T.mant_dig - 33);
+private enum ordinaryFrequencyRankLimit = frequencyRankLimitFor!real;
 
 private struct FrequencyQuantileRank
 {
@@ -3074,7 +3086,7 @@ private struct FrequencyQuantileRank
 
 private FrequencyQuantileRank frequencyQuantileRank(QuantileAlgo algorithm, P)(
     ulong total, P probability)
-    if (selectsObservation!algorithm || algorithm == QuantileAlgo.type2)
+    if (isHyndmanFanQuantile!algorithm && algorithm != QuantileAlgo.type7 && algorithm != QuantileAlgo.type8)
 {
     if (total == 1) return FrequencyQuantileRank(0, 0);
     const ranks = quantileRanks!algorithm(total, probability);
@@ -3106,7 +3118,8 @@ private FrequencyQuantileRank compensatedFrequencyQuantileRank(QuantileAlgo algo
     ulong total, real probability)
 {
     import std.math: floor;
-    const a = cast(real)(total - 1);
+    enum fromType7 = algorithm == QuantileAlgo.type7 || algorithm == QuantileAlgo.type8;
+    const a = cast(real)(fromType7 ? total - 1 : total);
     const rank = a * probability;
 
     // Dekker's split recovers the low part lost by the product. Both operands
@@ -3144,6 +3157,19 @@ private FrequencyQuantileRank compensatedFrequencyQuantileRank(QuantileAlgo algo
         const z = next - sum;
         error += (sum - (next - z)) + (x - z);
         fraction = (next + error) / 3;
+    }
+    else static if (!fromType7)
+    {
+        // Apply the ordinary offset to the fractional part of N*p. Keep its
+        // low term through the carry: (N+1)*p can be just above an integer.
+        alias E = WeightedQuantileExpansion;
+        const remainder = E(rank - cast(real)index) + E(residual) +
+            continuousQuantileOffset!algorithm(E(probability)) - E(1);
+        const shift = cast(int)floor(remainder.hi);
+        if (shift < 0 && index < cast(ulong)(-shift)) return FrequencyQuantileRank(0, 0);
+        if (shift < 0) index -= -shift;
+        else index += shift;
+        fraction = (remainder - E(shift)).value;
     }
     // Normalize rounding residuals on either side of an integer rank, then
     // clamp the upper endpoint before looking for a following observation.
@@ -4412,10 +4438,11 @@ version(mir_stat_test) @safe unittest
 /++ Compute quantiles of the sample represented by occurrence counts without expanding it.
 Types 1 through 3 select the same ranks as $(LREF quantile) on the expanded sample.
 Type 2 averages adjacent ranks at an ordinary type 2 boundary, including when
-both ranks belong to one observation.
+both ranks belong to one observation. Types 4 through 9 interpolate between
+adjacent ranks using the total count as the sample size.
 Params:
     F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
-    algorithm = type1, type2, type3, type7 (default), or type8
+    algorithm = type1 through type9 (default type7)
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total at most min(ulong.max, 2^^real.mant_dig)
     probabilities = a scalar, a one-dimensional batch, or variadic probabilities in [0, 1]; omit for the minimum, quartiles, and maximum
@@ -4671,7 +4698,7 @@ private auto dispatchSortedWeightedQuantile(F, WeightInterpretation interpretati
 /++ Copy and order positive-count rows before evaluating expanded-sample quantiles.
 Params:
     F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
-    algorithm = type1, type2, type3, type7 (default), or type8
+    algorithm = type1 through type9 (default type7)
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
     probabilities = a scalar, a one-dimensional batch, or variadic probabilities in [0, 1]; omit for the minimum, quartiles, and maximum
@@ -4820,7 +4847,7 @@ version(mir_stat_test) @safe unittest
 /++ Copy and order positive-count rows before evaluating expanded-sample quantiles.
 Params:
     F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
-    algorithm = type1, type2, type3, type7 (default), or type8
+    algorithm = type1 through type9 (default type7)
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
     probabilities = a scalar, a one-dimensional batch, or variadic probabilities in [0, 1]; omit for the minimum, quartiles, and maximum
@@ -4931,7 +4958,7 @@ version(mir_stat_test) @safe pure nothrow @nogc unittest
 /++ Copy and order positive-count rows before evaluating expanded-sample quantiles.
 Params:
     F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
-    algorithm = type1, type2, type3, type7 (default), or type8
+    algorithm = type1 through type9 (default type7)
     allocator = allocator for scratch and any batch result
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
@@ -5060,7 +5087,7 @@ version(mir_stat_test) @system unittest
 /++ Compute expanded-sample quantiles directly from ordered observation/count rows.
 Params:
     F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
-    algorithm = type1, type2, type3, type7 (default), or type8
+    algorithm = type1 through type9 (default type7)
     data = one-dimensional observations; positive-count rows must be ordered by value, then count within ties
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
     probabilities = a scalar, a one-dimensional batch, or variadic probabilities in [0, 1]; omit for the minimum, quartiles, and maximum
@@ -5292,7 +5319,7 @@ private size_t weightedRowIndexWords(Mass)(size_t rows) @safe pure nothrow @nogc
 /++ Size a ulong workspace for frequency quantiles.
 Pass the number of rows and optionally the number of positive counts.
 Params:
-    algorithm = type1, type2, type3, type7 (default), or type8
+    algorithm = type1 through type9 (default type7)
 Returns:
     The required number of ulong elements, or an upper bound when only the row count is given.
 Throws:
@@ -5562,7 +5589,7 @@ private void weightedQuantileIntoImpl(WeightInterpretation interpretation, Quant
 Positive-count rows come first, ordered by value and then by count within ties.
 The five storage regions must be mutually disjoint, with distinct elements in each writable view.
 Params:
-    algorithm = type1, type2, type3, type7 (default), or type8
+    algorithm = type1 through type9 (default type7)
     data = writable one-dimensional observations, finite wherever the count is positive
     counts = aligned writable whole-number counts as for $(LREF frequencyQuantile)
     probabilities = one-dimensional batch of probabilities in [0, 1]
@@ -5733,7 +5760,7 @@ version(mir_stat_test) @safe pure nothrow @nogc unittest
 
 /++ Write expanded-sample quantiles from ordered rows. All storage regions must be mutually disjoint.
 Params:
-    algorithm = type1, type2, type3, type7 (default), or type8
+    algorithm = type1 through type9 (default type7)
     data = one-dimensional observations; positive-count rows must be ordered by value, then count within ties
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
     probabilities = one-dimensional batch of probabilities in [0, 1]
@@ -6098,7 +6125,7 @@ unittest
 /++ Compute quantiles of the sample represented by occurrence counts without expanding it.
 Params:
     F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
-    algorithm = type1, type2, type3, type7 (default), or type8
+    algorithm = type1 through type9 (default type7)
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
     probabilities = a scalar, a one-dimensional batch, or variadic probabilities in [0, 1]; omit for the minimum, quartiles, and maximum
@@ -6309,7 +6336,7 @@ unittest
 /++ Compute expanded-sample quantiles directly from ordered observation/count rows.
 Params:
     F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
-    algorithm = type1, type2, type3, type7 (default), or type8
+    algorithm = type1 through type9 (default type7)
     data = one-dimensional observations; positive-count rows must be ordered by value, then count within ties
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
     probabilities = a scalar, a one-dimensional batch, or variadic probabilities in [0, 1]; omit for the minimum, quartiles, and maximum
@@ -6452,7 +6479,7 @@ version(mir_stat_test) @system unittest
 /++ Compute quantiles of the sample represented by occurrence counts without expanding it.
 Params:
     F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
-    algorithm = type1, type2, type3, type7 (default), or type8
+    algorithm = type1 through type9 (default type7)
     allocator = allocator for scratch and any batch result
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
@@ -7289,6 +7316,75 @@ unittest
     }}
 }
 
+// Continuous frequency ranks use the original probability precision at ordinary
+// sample sizes. Check exact agreement on either side of an interpolation knot.
+version(mir_stat_test) @safe unittest
+{
+    import std.math: nextDown, nextUp;
+    alias A = QuantileAlgo;
+    const int[5] values = [9, -4, 2, 7, 2], counts = [1, 2, 1, 0, 2];
+    const int[6] expanded = [-4, -4, 2, 2, 2, 9];
+    auto sorted = frequencyQuantileTableSortFirst(values, counts);
+    auto partitioned = frequencyQuantileTableByPartition(values, counts);
+    auto combined = frequencyQuantileTableSortFirst([-4, 2, 9], [2, 3, 1]);
+    static foreach (a; [A.type4, A.type5, A.type6, A.type9])
+    {{
+        // The second order statistic has one-based rank h = 2 at this knot.
+        enum knot = a == A.type4 ? 2.0 / 6 : a == A.type5 ? 1.5 / 6 :
+            a == A.type6 ? 2.0 / 7 : 1.625 / 6.25;
+        const double[5] levels = [1, nextUp(knot), knot, nextDown(knot), 0];
+        auto batch = rcFrequencyQuantile!a(values, counts, levels);
+        foreach (i, p; levels)
+        {
+            const expected = quantileAssumeSorted!a(expanded, p);
+            assert(batch[i] == expected && frequencyQuantile!a(values, counts, p) == expected);
+            assert(sorted.quantile!a(p) == expected && partitioned.quantile!a(p) == expected);
+            assert(combined.quantile!a(p) == expected);
+        }
+        assert(frequencyQuantile!a([9], [1], 0.25) == 9);
+    }}
+}
+
+// A represented probability just above 1/2 has a tiny but observable
+// contribution after multiplication by N+1. Index a lazy expanded sample.
+version(mir_stat_test) @safe unittest
+{
+    import mir.ndslice.topology: iota, map;
+    enum uint n = (1U << 21) + 1, first = (n + 1) / 2;
+    enum p = 0x1.0000000000001p-1;
+    enum expected = 0x1p-32 + 0x1p-52;
+    auto expanded = iota(n).map!(i => cast(int)(i >= first));
+    assert(quantileAssumeSorted!(QuantileAlgo.type6)(expanded, p) == expected);
+    assert(frequencyQuantile!(QuantileAlgo.type6)([0, 1], [first, n - first], p) == expected);
+}
+
+// With N=2^52 and p=1/2+2^-53, N*p is exactly N/2+1/2.
+// The two observations make the returned estimate equal the rank fraction.
+version(mir_stat_test) @safe pure nothrow @nogc unittest
+{
+    alias A = QuantileAlgo;
+    enum ulong n = 1UL << 52;
+    const int[2] values = [0, 1];
+    static foreach (a; [A.type4, A.type5, A.type6, A.type9])
+    {{
+        enum first = a == A.type4 ? n / 2 : n / 2 + 1;
+        enum expected = a == A.type4 ? 0.5 : a == A.type5 ? 0.0 :
+            a == A.type6 ? 0x1p-53 : 0x1p-55;
+        const ulong[2] counts = [first, n - first];
+        assert(rcFrequencyQuantile!a(values, counts, 0x1.0000000000001p-1) == expected);
+        static if (weightedQuantileMaxFrequency == ulong.max)
+        {
+            // (2^64-1)*3/8 is 3*2^61-3/8.
+            enum k = 3UL << 61;
+            enum lower = a == A.type4 ? k - 1 : k;
+            const ulong[2] maximum = [lower, ulong.max - lower];
+            enum fraction = a == A.type4 ? 0.625 : a == A.type5 ? 0.125 :
+                a == A.type6 ? 0.0 : 0.09375;
+            assert(rcFrequencyQuantile!a(values, maximum, 0.375) == fraction);
+        }
+    }}
+}
+
 // Resolve discontinuities against expanded ranks, including boundaries inside a repeated value.
 version(mir_stat_test) @safe unittest
 {
@@ -7398,7 +7494,7 @@ version(mir_stat_test) @safe unittest
     foreach (i; 0 .. data.length) data[i] = ordered[(i * 17) % data.length];
     const double[5] p = [0.1, nextUp(0.1), nextDown(0.1), 0.75, 0.25];
     ulong[frequencyQuantileScratchLength(counts.length)] scratch;
-    static foreach (a; [A.type1, A.type2, A.type3])
+    static foreach (a; [A.type1, A.type2, A.type3, A.type4, A.type5, A.type6, A.type9])
     {{
         alias F = quantileType!(long, a);
         F[5] output;
@@ -7597,7 +7693,7 @@ unittest
 /++ Compute expanded-sample quantiles directly from ordered observation/count rows.
 Params:
     F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
-    algorithm = type1, type2, type3, type7 (default), or type8
+    algorithm = type1 through type9 (default type7)
     allocator = allocator for scratch and any batch result
     data = one-dimensional observations; positive-count rows must be ordered by value, then count within ties
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
@@ -8291,7 +8387,7 @@ struct FrequencyQuantileTable(Iterator, bool customAllocated = false)
 
     /++ Params:
         F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
-        algorithm = type1, type2, type3, type7 (default), or type8
+        algorithm = type1 through type9 (default type7)
         probability = floating-point probability in [0, 1]
     Returns:
         The quantile at the requested probability. Endpoints select the positive-weight extrema.
@@ -8685,7 +8781,7 @@ version(mir_stat_test)
     values[] = 42;
     counts[] = 0;
     assert(table.quantile(0.0) == 0 && table.quantile(1.0) == 10);
-    static assert(!__traits(compiles, table.quantile!(A.type4)(0.5)));
+    static assert(!__traits(compiles, table.quantile!(A.harrellDavis)(0.5)));
     static assert(!__traits(compiles, table.interquartileRange!(A.type2)));
     static assert(!__traits(compiles, table.quantile!int(0.5)));
     static assert(!__traits(compiles, table.interquartileRange!int));
@@ -9266,7 +9362,7 @@ struct PartitionedFrequencyQuantileTable(Iterator, StateIterator, bool customAll
 
     /++ Params:
         F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
-        algorithm = type1, type2, type3, type7 (default), or type8
+        algorithm = type1 through type9 (default type7)
         probability = floating-point probability in [0, 1]
     Returns:
         The quantile at the requested probability. Endpoints select the positive-weight extrema.
@@ -9345,7 +9441,7 @@ private struct PartitionedWeightedQuantileTableImpl(Iterator, StateIterator, boo
 
     /++ Params:
         F = result type; types 1 and 3 default to the observation type
-        algorithm = type1, type2, type3, type7 (default), or type8 for frequencies; type1 (default) or type2 for relative weights
+        algorithm = type1 through type9 (default type7) for frequencies; type1 (default) or type2 for relative weights
         probability = finite scalar probability in [0, 1]
     Returns:
         The weighted quantile as F. The endpoints select the minimum and maximum.
@@ -11099,7 +11195,7 @@ weighted `type7` to use the ordinary default definition with equal weights.
 At a cumulative probability boundary, rounding can cause the two
 implementations to select different observations.
 If the weights count repeated observations, frequency interpretation supports
-types 1, 2, 3, 7, and 8 and matches the corresponding quantile of the expanded
+types 1 through 9 and matches the corresponding quantile of the expanded
 sample. The `QuantileAlgo` documentation describes each weighted
 definition.
 

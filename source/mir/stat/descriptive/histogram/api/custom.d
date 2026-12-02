@@ -2356,8 +2356,8 @@ version(mir_stat_test)
     auto automatic = makeWeightedPercentogram!(Q.type7, W.frequency)(Mallocator.instance, values, counts);
     scope(exit) automatic.dispose(Mallocator.instance);
     assert(automatic.histogram.total == 4);
-    static assert(!__traits(compiles, makeWeightedQuantileAxis!(W.frequency, Q.type4)(Mallocator.instance, values, counts, 2)));
-    static assert(!__traits(compiles, makeWeightedPercentogram!(W.frequency, Q.type4)(Mallocator.instance, values, counts, 2)));
+    static assert(!__traits(compiles, makeWeightedQuantileAxis!(W.frequency, Q.harrellDavis)(Mallocator.instance, values, counts, 2)));
+    static assert(!__traits(compiles, makeWeightedPercentogram!(W.frequency, Q.harrellDavis)(Mallocator.instance, values, counts, 2)));
 }
 
 // Custom allocator attributes propagate to weighted construction and disposal.
