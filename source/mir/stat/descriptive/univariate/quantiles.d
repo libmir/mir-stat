@@ -1011,14 +1011,14 @@ template interquartileRange(string quantileAlgo, bool allowModifySlice = false)
 /++ Compute the median absolute deviation of the sample represented by counts.
 Params:
     F = optional numeric type, inferred from the observations when omitted. Integral types promote to double.
-    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
+    algorithm = type1 through type9 (default type7), applied to both the center and the absolute deviations
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
 Returns:
     The expanded-sample median absolute deviation as a scalar.
 +/
 template frequencyMedianAbsoluteDeviation(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
-    if (isFrequencyMadAlgo!algorithm && (is(F == void) || isIntegral!F || isFloatingPoint!F))
+    if (isHyndmanFanQuantile!algorithm && (is(F == void) || isIntegral!F || isFloatingPoint!F))
 {
     /// ditto
     auto frequencyMedianAbsoluteDeviation(Data, Counts)(scope auto ref Data data, scope auto ref Counts counts)
@@ -1032,7 +1032,7 @@ template frequencyMedianAbsoluteDeviation(F = void, QuantileAlgo algorithm = Qua
 
 /// ditto
 template frequencyMedianAbsoluteDeviation(QuantileAlgo algorithm)
-    if (isFrequencyMadAlgo!algorithm)
+    if (isHyndmanFanQuantile!algorithm)
 {
     alias frequencyMedianAbsoluteDeviation = .frequencyMedianAbsoluteDeviation!(void, algorithm);
 }
@@ -2605,9 +2605,6 @@ private enum selectsObservation(QuantileAlgo algorithm) =
     algorithm == QuantileAlgo.type1 || algorithm == QuantileAlgo.type3;
 
 private enum isFrequencyQuantileAlgo(QuantileAlgo algorithm) = isHyndmanFanQuantile!algorithm;
-
-private enum isFrequencyMadAlgo(QuantileAlgo algorithm) =
-    algorithm == QuantileAlgo.type7 || algorithm == QuantileAlgo.type8;
 
 private enum supportsWeightedTableSpread(WeightInterpretation interpretation, QuantileAlgo algorithm) =
     interpretation == WeightInterpretation.frequency ? isHyndmanFanQuantile!algorithm : isWeightedInverseCDF!algorithm;
@@ -15342,7 +15339,7 @@ template makeMedianAbsoluteDeviation(F)
 /++ Compute the median absolute deviation of the sample represented by counts.
 Params:
     F = optional numeric type, inferred from the observations when omitted. Integral types promote to double.
-    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
+    algorithm = type1 through type9 (default type7), applied to both the center and the absolute deviations
     allocator = allocator for scratch and any batch result
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
@@ -15350,7 +15347,7 @@ Returns:
     The expanded-sample median absolute deviation as a scalar.
 +/
 template makeFrequencyMedianAbsoluteDeviation(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
-    if (isFrequencyMadAlgo!algorithm && (is(F == void) || isIntegral!F || isFloatingPoint!F))
+    if (isHyndmanFanQuantile!algorithm && (is(F == void) || isIntegral!F || isFloatingPoint!F))
 {
     /// ditto
     auto makeFrequencyMedianAbsoluteDeviation(Allocator, Data, Counts)(auto ref Allocator allocator, scope auto ref Data data, scope auto ref Counts counts)
@@ -15363,7 +15360,7 @@ template makeFrequencyMedianAbsoluteDeviation(F = void, QuantileAlgo algorithm =
 
 /// ditto
 template makeFrequencyMedianAbsoluteDeviation(QuantileAlgo algorithm)
-    if (isFrequencyMadAlgo!algorithm)
+    if (isHyndmanFanQuantile!algorithm)
 {
     alias makeFrequencyMedianAbsoluteDeviation = .makeFrequencyMedianAbsoluteDeviation!(void, algorithm);
 }
@@ -15475,7 +15472,8 @@ version(mir_stat_test)
             QuantileTestAllocator!() allocator;
             const result = selectedMakeWeightedMedianAbsoluteDeviation!algorithm(allocator, values, weights);
             assert(result == selectedRcWeightedMedianAbsoluteDeviation!algorithm(values, weights));
-            enum expected = isIntegral!T && algorithm != A.type1 ? 4 : 3;
+            enum expected = !isIntegral!T ? 3 : interpretation == WeightInterpretation.frequency ? 2 :
+                algorithm == A.type1 ? 3 : 4;
             assert(allocator.allocations == expected && allocator.releases == expected);
         }}
         assert(values == [0, 2, 6, 10] && weights == [1, 2, 1, 2]);
@@ -15570,12 +15568,52 @@ version(mir_stat_test)
             }
         }}
     }}
+    foreach (failAt; 1 .. 3)
+    {
+        QuantileTestAllocator!true allocator;
+        allocator.failAt = failAt;
+        assertThrown!Exception(makeFrequencyMedianAbsoluteDeviation(allocator, [0L, 2, 6, 10], [1, 1, 1, 1]));
+        assert(allocator.allocations == failAt && allocator.releases == failAt - 1);
+    }
     static double failRead(double value) { throw new Exception("MAD input read failed"); }
     double[4] values = [0, 2, 6, 10];
     QuantileTestAllocator!() allocator;
     auto throwing = values[].sliced.map!failRead;
     assertThrown!Exception(makeMedianAbsoluteDeviation(allocator, throwing));
     assert(allocator.allocations == 1 && allocator.releases == 1);
+}
+
+// At p = 1/2 the Hyndman-Fan ranks select one observation or average two.
+// Integral observations therefore share a common fractional deviation (0 or 1/2).
+private struct IntegralMADCenter(T)
+{
+    private enum ulong bias = T.min < 0 ? 1UL << 63 : 0;
+    private ulong anchor, half;
+
+    this(G)(QuantileParts!(T, G) center)
+    {
+        assert(center.fraction == 0 || center.fraction == 0.5);
+        const low = cast(ulong)center.low ^ bias;
+        const gap = (cast(ulong)center.high ^ bias) - low;
+        anchor = low + gap / 2;
+        half = gap & 1;
+    }
+
+    ulong opCall(T observation) const
+    {
+        const value = cast(ulong)observation ^ bias;
+        return value <= anchor ? anchor - value : value - anchor - half;
+    }
+
+    F finish(F, G)(QuantileParts!(ulong, G) deviations) const
+    {
+        assert(deviations.fraction == 0 || deviations.fraction == 0.5);
+        if (!half && !deviations.fraction)
+            return cast(F)deviations.low;
+        // A half-integral center bounds every stored distance by ulong.max-1.
+        // Restore that half before rounding the selected distance or midpoint.
+        return midpoint!F(deviations.low + half, deviations.high);
+    }
 }
 
 private meanType!F allocatedWeightedMAD(F, WeightInterpretation interpretation, QuantileAlgo algorithm,
@@ -15596,7 +15634,18 @@ private meanType!F allocatedWeightedMAD(F, WeightInterpretation interpretation, 
         "weightedMedianAbsoluteDeviation: observations must be numeric");
     assert(values.length == masses.length,
         "weightedMedianAbsoluteDeviation: lengths must match");
-    static if (isIntegral!Element)
+    static if (interpretation == WeightInterpretation.frequency && isIntegral!Element)
+    {
+        import mir.ndslice.topology: vmap;
+        auto middle = allocatedWeightedQuantile!(QuantileParts!(Element, real), interpretation, algorithm, allocation)(
+            context, masses, values, 0.5);
+        auto center = IntegralMADCenter!Element(middle);
+        scope auto distances = values.lightScope.vmap(center);
+        auto deviations = allocatedWeightedQuantile!(QuantileParts!(ulong, real), interpretation, algorithm, allocation)(
+            context, masses, distances, 0.5);
+        return center.finish!Result(deviations);
+    }
+    else static if (isIntegral!Element)
     {
         Element anchor = Element.max;
         foreach (i; 0 .. values.length)
@@ -15653,14 +15702,14 @@ private meanType!F allocatedWeightedMAD(F, WeightInterpretation interpretation, 
 /++ Compute the median absolute deviation of the sample represented by counts.
 Params:
     F = optional numeric type, inferred from the observations when omitted. Integral types promote to double.
-    algorithm = QuantileAlgo.type7 (default) or QuantileAlgo.type8
+    algorithm = type1 through type9 (default type7), applied to both the center and the absolute deviations
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
 Returns:
     The expanded-sample median absolute deviation as a scalar.
 +/
 template rcFrequencyMedianAbsoluteDeviation(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
-    if (isFrequencyMadAlgo!algorithm && (is(F == void) || isIntegral!F || isFloatingPoint!F))
+    if (isHyndmanFanQuantile!algorithm && (is(F == void) || isIntegral!F || isFloatingPoint!F))
 {
     /// ditto
     auto rcFrequencyMedianAbsoluteDeviation(Data, Counts)(scope auto ref Data data, scope auto ref Counts counts)
@@ -15674,7 +15723,7 @@ template rcFrequencyMedianAbsoluteDeviation(F = void, QuantileAlgo algorithm = Q
 
 /// ditto
 template rcFrequencyMedianAbsoluteDeviation(QuantileAlgo algorithm)
-    if (isFrequencyMadAlgo!algorithm)
+    if (isHyndmanFanQuantile!algorithm)
 {
     alias rcFrequencyMedianAbsoluteDeviation = .rcFrequencyMedianAbsoluteDeviation!(void, algorithm);
 }
@@ -15761,6 +15810,51 @@ version(mir_stat_test) @safe pure nothrow @nogc unittest
 }
 
 
+// Ordinary MAD fixes the median convention. For other types apply the
+// selected ordinary quantile twice to independently expanded observations.
+version(mir_stat_test) @safe unittest
+{
+    alias A = QuantileAlgo;
+    const int[5] values = [17, -3, 2, 2, 100], counts = [2, 1, 1, 2, 0];
+    const double[6] expanded = [-3, 2, 2, 2, 17, 17];
+    static foreach (a; [A.type1, A.type2, A.type3, A.type4, A.type5,
+                        A.type6, A.type7, A.type8, A.type9])
+    {{
+        foreach (n; [5, 6])
+        {
+            int[5] mass = counts;
+            mass[0] = n - 4;
+            const center = quantileAssumeSorted!a(expanded[0 .. n], 0.5);
+            double[6] distances;
+            import std.math: abs;
+            foreach (i; 0 .. n) distances[i] = abs(expanded[i] - center);
+            const expected = quantile!a(distances[0 .. n], 0.5);
+            assert(frequencyMedianAbsoluteDeviation!a(values, mass) == expected);
+            const double[5] floating = [17, -3, 2, 2, double.nan];
+            assert(rcFrequencyMedianAbsoluteDeviation!a(floating, mass) == expected);
+        }
+    }}
+}
+
+version(mir_stat_test) @safe pure nothrow @nogc unittest
+{
+    alias A = QuantileAlgo;
+    // With type1 the lower median is 2 at both stages. Averaging the
+    // middle deviations (2 and 8) at the second stage would give 5.
+    assert(rcFrequencyMedianAbsoluteDeviation!(A.type1)([0, 2, 10, 25], [1, 1, 1, 1]) == 2);
+    const long[4] wide = [long.min, long.max - 2, long.max - 1, long.max];
+    const int[4] ones = [1, 1, 1, 1];
+    assert(rcFrequencyMedianAbsoluteDeviation!(A.type2)(wide, ones) == 1);
+    assert(rcFrequencyMedianAbsoluteDeviation!(A.type7)(wide, ones) == 1);
+    assert(rcFrequencyMedianAbsoluteDeviation!(A.type3)(wide, ones) == 1);
+    enum ulong count = 1UL << 52;
+    const ulong[2] counts = [count, count];
+    const ulong[2] adjacent = [ulong.max - 1, ulong.max];
+    assert(rcFrequencyMedianAbsoluteDeviation!(A.type9)(adjacent, counts) == 0.5);
+    assert(rcFrequencyMedianAbsoluteDeviation!(A.type4)(adjacent, counts) == 0);
+    assert(rcFrequencyMedianAbsoluteDeviation!(A.type6)(adjacent[0 .. 1], counts[0 .. 1]) == 0);
+}
+
 /++
 Weighted median of the absolute distances from the weighted median.
 
@@ -15781,8 +15875,8 @@ both absolute deviations are 5, and MAD is 5.
 Choose $(D type1) when both quantile stages should select an observed
 value instead of averaging at a boundary. For the same example it selects
 center 0, then deviation 0, giving MAD 0. Use $(LREF rcFrequencyMedianAbsoluteDeviation) with
-$(D type7) (its default) or $(D type8) to use expanded-sample quantiles with
-whole-number counts. These also give MAD 5. Fractional relative weights are
+types 1 through 9 to use expanded-sample quantiles with whole-number counts.
+The default, type7, also gives MAD 5. Fractional relative weights are
 accepted by the default, so no frequency option is needed just to match the
 usual median convention.
 
@@ -15893,20 +15987,11 @@ private @fmamath meanType!F allocatedMAD(F, QuantileAllocation allocation,
         foreach (i; 0 .. flat.length) owner[i] = cast(ulong) flat[i] ^ bias;
         scope auto workspace = owner.lightScope;
         const middle = selectQuantile!(QuantileAlgo.type7)(workspace, 0.5);
-        const gap = middle.high - middle.low;
-        const anchor = middle.fraction == 0 ? middle.low : middle.low + gap / 2;
-        const ulong half = middle.fraction == 0 ? 0 : gap & 1;
-        // With a half-integral center every deviation has fractional part
-        // .5. Store just its integer part, then restore that common half.
+        const center = IntegralMADCenter!ulong(middle);
         foreach (ref value; workspace)
-            value = value <= anchor ? anchor - value : value - anchor - half;
+            value = center(value);
         const deviations = selectQuantile!(QuantileAlgo.type7)(workspace, 0.5);
-        // Twice the MAD is integral and no greater than the input range,
-        // so this sum fits in ulong even for the full signed domain.
-        // Combine before conversion, avoiding a second rounding of .5.
-        const ulong twiceMad = deviations.fraction == 0 ?
-            2 * deviations.low + half : deviations.low + deviations.high + half;
-        return cast(G) twiceMad / 2;
+        return center.finish!G(deviations);
     }
     else
     {
