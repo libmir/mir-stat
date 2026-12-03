@@ -2,7 +2,7 @@
 
 This document describes how ordinary, frequency-count, and relative-weight quantiles prepare storage, schedule queries, and select ranks or cumulative masses. Thresholds describe the implementation. The API documentation defines the statistical and ownership contracts.
 
-All three families take `QuantileAlgo`. Ordinary and frequency quantiles support types 1 through 9. Relative quantiles support types 1, 2, 7, 8, Harrellâ€“Davis, and trimmed Harrellâ€“Davis. The ordinary and frequency defaults are type 7, and the relative default is type 1. Prepared tables have narrower support as described below.
+All three families take `QuantileAlgo`. Ordinary and frequency quantiles support types 1 through 9. Relative quantiles support types 1, 2, 4 through 9, Harrellâ€“Davis, and trimmed Harrellâ€“Davis. The ordinary and frequency defaults are type 7, and the relative default is type 1. Prepared tables have narrower support as described below.
 
 ## Entry points and shared implementation
 
@@ -350,14 +350,14 @@ quantile calls and weighted tables. Its forward prefix pass uses
 These views allocate no temporary arrays and add no traversal. Each raw weight
 is read and normalized before its field is replaced by the inclusive prefix.
 
-## Relative type 7 and type 8 query intervals
+## Relative types 4 through 9 query intervals
 
 For at most four positive-weight observations, `weightedUniformQuantileAt` keeps
 the full scan to avoid binary-search overhead. For larger inputs, it searches
 the prepared cumulative weights for the first and last observations overlapping
 its probability window.
-Upper-half queries search the suffix weights in reverse index order. Shifted
-first-window type 7 queries compare boundaries after subtracting the same origin
+These estimators use the uniform CDF window in the [Akinshin reference implementation](https://aakinshin.net/articles/weighted-quantile-estimators/#reference-implementation), with Kish effective sample size and the selected Hyndman-Fan rank. Mir returns the positive-weight extrema at the endpoints. Upper-half queries search the suffix weights in reverse index order. For type 4, reflecting the rank changes its offset from zero to one. Shifted
+first-window type 7 and reflected type 4 queries compare boundaries after subtracting the same origin
 used by their overlap calculation.
 
 Both the value-scale scan and the coefficient/estimate scan visit only the
@@ -365,7 +365,7 @@ resulting observation interval. They retain ascending observation order, the
 existing overlap expressions, Kahan accumulation, and final clamping. Boundary
 searches add no storage. Query cost is O(log n + k), where k is the number of
 observations in the selected interval; broad windows can still require O(n).
-The compensated tiny-weight fallback scans the full range.
+Equal positive masses use the ordinary rank and interpolation rules on the sorted observations. Otherwise, before overwriting the original masses, preparation checks for tiny relative weights and searches the sorted suffixes for boundaries near either limiting window edge. Type 7 approaches these edges from the interior. The boundary check uses a distance of at most `sqrt(real.epsilon) * totalMass` in mass units. Tiny individual masses retain the full compensated scan. For a close clamped boundary with ordinary-sized masses, the two existing mass fields hold the high and low parts of each cumulative mass. Queries binary-search those boundaries and scan only the overlapping rows. Power-of-two normalization preserves the represented ratios for the common-coordinate overlap calculation. Proximity only selects this calculation; the sign of the resulting overlap determines whether a row contributes.
 
 ## Reusable weighted quantile tables
 

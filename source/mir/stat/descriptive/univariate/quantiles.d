@@ -1851,16 +1851,19 @@ enum QuantileAlgo {
     /++
     $(H4 Continuous sample quantile)
 
-    Linear interpolation of the empirical cdf.
+    Linear interpolation of the empirical cdf. With relative weights use
+    $(TT h = nEff*p) in the effective-size window of $(LREF weightedQuantile).
     +/
     type4,
     /++
-    A piece-wise linear function hwere the knots are the values midway through
-    the steps of the empirical cdf. Popular amongst hydrologists.
+    A piece-wise linear function where the knots are the values midway through
+    the steps of the empirical cdf. Popular amongst hydrologists. With relative
+    weights use $(TT h = nEff*p + 1/2) in the window of $(LREF weightedQuantile).
     +/
     type5,
     /++
-    Used by Minitab and by SPSS.
+    Used by Minitab and by SPSS. With relative weights use
+    $(TT h = (nEff + 1)*p) in the window of $(LREF weightedQuantile).
     +/
     type6,
     /++
@@ -1944,8 +1947,9 @@ enum QuantileAlgo {
     +/
     type8,
     /++
-    The resulting quantile estimates are approximately unbiased for the expected
-    order statistics of the input is normally distributed.
+    For ordinary normal samples the estimates are approximately unbiased for
+    the expected order statistics. With relative weights use
+    $(TT h = (nEff + 1/4)*p + 3/8) in the window of $(LREF weightedQuantile).
     +/
     type9,
     /++
@@ -2620,17 +2624,20 @@ private template FrequencyQuantileResult(F, Data, QuantileAlgo algorithm)
         alias FrequencyQuantileResult = F;
 }
 
+private enum isWeightedUniformQuantile(QuantileAlgo algorithm) =
+    algorithm >= QuantileAlgo.type4 && algorithm <= QuantileAlgo.type9;
+
 private enum validWeightedQuantileOptions(WeightInterpretation interpretation, QuantileAlgo algorithm) =
     (interpretation == WeightInterpretation.relative &&
         (isWeightedInverseCDF!algorithm ||
-         algorithm == QuantileAlgo.type7 || algorithm == QuantileAlgo.type8 ||
+         isWeightedUniformQuantile!algorithm ||
          algorithm == QuantileAlgo.harrellDavis || algorithm == QuantileAlgo.trimmedHarrellDavis)) ||
     (interpretation == WeightInterpretation.frequency && isFrequencyQuantileAlgo!algorithm);
 
 private enum weightedQuantileUsesEffectiveSize(WeightInterpretation interpretation, QuantileAlgo algorithm) =
     interpretation == WeightInterpretation.relative &&
     (algorithm == QuantileAlgo.harrellDavis || algorithm == QuantileAlgo.trimmedHarrellDavis ||
-     algorithm == QuantileAlgo.type7 || algorithm == QuantileAlgo.type8);
+     isWeightedUniformQuantile!algorithm);
 
 // Counts must also be exact in the floating-point rank calculation.
 static if (real.mant_dig < 64)
@@ -2845,6 +2852,31 @@ private real weightedUniformShiftedOverlap(Workspace)(scope Workspace workspace,
     return min(right - origin, upper) - max(left - origin, lower);
 }
 
+// Scale the compensated coordinates by this denominator to keep all rank
+// offsets integral multiples of the original squared-weight sum.
+private enum uniformRankDenominator(QuantileAlgo algorithm) =
+    algorithm == QuantileAlgo.type5 ? 2 : algorithm == QuantileAlgo.type8 ? 3 :
+    algorithm == QuantileAlgo.type9 ? 8 : 1;
+
+// extent is the sample size in rank coordinates; step is one rank divided by
+// the denominator above. Reflecting the window changes h to n + 1 - h.
+private T uniformRankEnd(QuantileAlgo algorithm, T)(T extent, T step, T p, bool reflected)
+{
+    static if (algorithm == QuantileAlgo.type4)
+        return reflected ? extent * p + step : extent * p;
+    else static if (algorithm == QuantileAlgo.type5)
+        return extent * p + step;
+    else static if (algorithm == QuantileAlgo.type6)
+        return (extent + step) * p;
+    else static if (algorithm == QuantileAlgo.type7)
+        return (extent - step) * p + step;
+    else static if (algorithm == QuantileAlgo.type8)
+        return (extent + step) * p + step;
+    else static if (algorithm == QuantileAlgo.type9)
+        return (extent + step * T(2)) * p + step * T(3);
+    else static assert(0, "Expected a continuous Hyndman-Fan estimator");
+}
+
 // Uniform-window counterpart of the beta-weighted estimators. Use suffixes
 // for upper windows so small upper masses survive rounded cumulative prefixes.
 private auto weightedUniformQuantileAt(F, QuantileAlgo algorithm, Workspace,
@@ -2862,25 +2894,32 @@ private auto weightedUniformQuantileAt(F, QuantileAlgo algorithm, Workspace,
     const p = reflected ? 1 - probability : probability;
     // Below rank one, adding one to form h can erase the small interpolation
     // offset (e.g. equal weights on [0,1] at p=1e-20). Specialize this window
-    // once per query; leave type8 and later type7 windows on their original path.
+    // once per query. Reflected type 4 has the same unit intercept.
     static if (algorithm == QuantileAlgo.type7 && !shifted)
     {
         if ((effectiveSize - 1) * p < 1)
             return weightedUniformQuantileAt!(F, algorithm, Workspace, true)(
                 workspace, probability, effectiveSize);
     }
+    else static if (algorithm == QuantileAlgo.type4 && !shifted)
+    {
+        if (reflected && effectiveSize * p < 1)
+            return weightedUniformQuantileAt!(F, algorithm, Workspace, true)(
+                workspace, probability, effectiveSize);
+    }
     static if (shifted)
     {
         const origin = 1 / effectiveSize;
-        const upper = (effectiveSize - 1) * p / effectiveSize;
+        static if (algorithm == QuantileAlgo.type4)
+            const upper = min(p, (effectiveSize - 1) / effectiveSize);
+        else
+            const upper = (effectiveSize - 1) * p / effectiveSize;
         const lower = upper - origin;
     }
     else
     {
-        static if (algorithm == QuantileAlgo.type7)
-            const rawH = (effectiveSize - 1) * p + 1;
-        else
-            const rawH = (effectiveSize + 1.0L / 3) * p + 1.0L / 3;
+        enum step = 1.0L / uniformRankDenominator!algorithm;
+        const rawH = uniformRankEnd!algorithm(effectiveSize, step, p, reflected);
         const h = min(effectiveSize, max(1.0L, rawH));
         const lower = (h - 1) / effectiveSize, upper = h / effectiveSize;
     }
@@ -2955,7 +2994,7 @@ private auto weightedUniformQuantileAt(F, QuantileAlgo algorithm, Workspace,
     return cast(F) (normalized * scale);
 }
 
-// Two-term arithmetic for the rare tiny-weight uniform-window path. Inputs
+// Two-term arithmetic for sensitive uniform-window queries. Inputs
 // are normalized masses, counts and probabilities: even the splitter products
 // stay far below real.max for any addressable workspace. This retains low-order
 // terms, not arbitrary precision; normalized-weight underflow remains possible.
@@ -3011,7 +3050,7 @@ private struct WeightedQuantileExpansion
 // Work in unnormalized interval coordinates C*W rather than C/W. For type 7,
 // the window ends at (W*W-Q)*p+Q and has width Q. Type 8 uses three times these
 // coordinates to avoid rounding thirds: upper=(3*W*W+Q)*p+Q, width=3*Q.
-private F compensatedWeightedUniformAt(F, QuantileAlgo algorithm, Workspace, P)(
+private F compensatedWeightedUniformAt(F, QuantileAlgo algorithm, bool indexed = false, Workspace, P)(
     scope Workspace workspace, P probability,
     WeightedQuantileExpansion total, WeightedQuantileExpansion squares)
 {
@@ -3029,31 +3068,63 @@ private F compensatedWeightedUniformAt(F, QuantileAlgo algorithm, Workspace, P)(
     const p = E(reflected ? 1 - cast(real) probability : cast(real) probability);
     auto extent = total * total;
     auto width = squares;
-    E upper;
-    static if (algorithm == QuantileAlgo.type7)
-        upper = (extent - squares) * p + squares;
-    else
+    enum denominator = uniformRankDenominator!algorithm;
+    static if (denominator != 1)
     {
-        extent = extent * E(3);
-        width = squares * E(3);
-        upper = (extent + squares) * p + squares;
+        extent = extent * E(denominator);
+        width = width * E(denominator);
     }
-    upper = max(width, min(extent, upper));
+    const rawUpper = uniformRankEnd!algorithm(extent, squares, p, reflected);
+    const upper = max(width, min(extent, rawUpper));
     const lower = upper - width;
+    size_t first;
+    static if (indexed)
+    {
+        size_t last = workspace.length;
+        E boundary(size_t j)
+        {
+            const k = reflected ? workspace.length - j : j;
+            E prefix;
+            if (k)
+            {
+                prefix.hi = workspace[k - 1].cumulative;
+                prefix.lo = workspace[k - 1].upper;
+            }
+            auto mass = reflected ? total - prefix : prefix;
+            auto position = mass * total;
+            static if (denominator != 1) position = position * E(denominator);
+            return position;
+        }
+
+        // Locate the first row whose right boundary exceeds the window start.
+        // End the scan at the first boundary reaching the window end.
+        while (first < last)
+        {
+            const mid = first + (last - first) / 2;
+            if (boundary(mid + 1) <= lower) first = mid + 1;
+            else last = mid;
+        }
+    }
     real scale = 0;
     Summator!(real, Summation.kbn) coefficients, estimate;
-    // Scale only contributing observations, so an excluded extreme cannot
-    // underflow all values inside the window. Reuse the same overlap arithmetic.
     static foreach (accumulate; [false, true])
     {{
-        E cumulative, previous;
-        foreach (j; 0 .. workspace.length)
+        static if (indexed)
+            auto previous = boundary(first);
+        else
+            E cumulative, previous;
+        foreach (j; first .. workspace.length)
         {
             const i = reflected ? workspace.length - 1 - j : j;
-            cumulative = cumulative + E(workspace[i].cumulative);
-            auto current = cumulative * total;
-            static if (algorithm == QuantileAlgo.type8)
-                current = current * E(3);
+            static if (indexed)
+                auto current = boundary(j + 1);
+            else
+            {
+                cumulative = cumulative + E(workspace[i].cumulative);
+                auto current = cumulative * total;
+                static if (denominator != 1)
+                    current = current * E(denominator);
+            }
             const overlap = (min(current, upper) - max(previous, lower)).value;
             if (overlap > 0)
             {
@@ -3064,6 +3135,7 @@ private F compensatedWeightedUniformAt(F, QuantileAlgo algorithm, Workspace, P)(
                 }
                 else scale = max(scale, fabs(cast(real) workspace[i].value));
             }
+            static if (indexed) if (current >= upper) break;
             previous = current;
         }
         static if (!accumulate) if (scale == 0) return cast(F) 0;
@@ -3075,17 +3147,30 @@ private F compensatedWeightedUniformAt(F, QuantileAlgo algorithm, Workspace, P)(
 }
 
 private WeightedQuantileState!(interpretation, algorithm) prepareCompensatedWeightedUniform(
-    WeightInterpretation interpretation, QuantileAlgo algorithm, Masses)(scope Masses masses, real maximum)
+    WeightInterpretation interpretation, QuantileAlgo algorithm, Masses, Low = typeof(null))(
+    scope Masses masses, real maximum, scope Low low = Low.init)
 {
     alias E = WeightedQuantileExpansion;
     WeightedQuantileState!(interpretation, algorithm) state;
-    state.compensated = true;
-    foreach (ref weight; masses)
+    import std.math : frexp, ldexp;
+    int exponent;
+    frexp(maximum, exponent);
+    static if (is(Low == typeof(null)))
+        state.uniform = UniformQuantileStorage.masses;
+    else
+        state.uniform = UniformQuantileStorage.expandedPrefixes;
+    foreach (i; 0 .. masses.length)
     {
-        weight /= maximum;
-        const mass = E(weight);
+        // Preserve representable mass ratios before forming the products C*W and Q.
+        const mass = E(ldexp(masses[i], 1 - exponent));
         state.total = state.total + mass;
         state.squares = state.squares + mass * mass;
+        static if (!is(Low == typeof(null)))
+        {
+            masses[i] = state.total.hi;
+            low[i] = state.total.lo;
+        }
+        else masses[i] = mass.hi;
     }
     return state;
 }
@@ -3464,7 +3549,7 @@ private auto weightedQuantileAt(F, WeightInterpretation interpretation, Quantile
         if (rank.index == 0 && rank.fraction == 0) return cast(F) workspace[0].value;
         return frequencyQuantileFromRank!(F, algorithm)(workspace, rank.index, rank.fraction);
     }
-    else static if (algorithm == QuantileAlgo.type7 || algorithm == QuantileAlgo.type8)
+    else static if (isWeightedUniformQuantile!algorithm)
         return weightedUniformQuantileAt!(F, algorithm)(workspace, cast(real) probability, effectiveSize);
     else static if (algorithm == QuantileAlgo.harrellDavis ||
         algorithm == QuantileAlgo.trimmedHarrellDavis)
@@ -3735,6 +3820,8 @@ private WeightedQuantileInput validateWeightedQuantileInput(WeightInterpretation
     return WeightedQuantileInput(count, maximum);
 }
 
+private enum UniformQuantileStorage { cumulative, equalMass, masses, expandedPrefixes }
+
 // Metadata has no ownership or references to the input/workspace. Most
 // algorithms need only an effective sample size (or no runtime metadata).
 // The uniform fallback instead retains expansion totals for normalized masses.
@@ -3745,9 +3832,9 @@ private struct WeightedQuantileState(WeightInterpretation interpretation, Quanti
     else
         enum real effectiveSize = 1;
     static if (interpretation == WeightInterpretation.relative &&
-        (algorithm == QuantileAlgo.type7 || algorithm == QuantileAlgo.type8))
+        isWeightedUniformQuantile!algorithm)
     {
-        bool compensated;
+        UniformQuantileStorage uniform;
         WeightedQuantileExpansion total, squares;
     }
 }
@@ -4127,12 +4214,44 @@ private WeightedQuantileState!(interpretation, algorithm) accumulateWeightedQuan
         return accumulateWeightedQuantileMasses!(interpretation, algorithm)(cumulative, maximum);
 }
 
+// A clamped window has width Q/W in mass units, where Q is the sum of
+// squared masses and W is their total. Check both ends against the already
+// ordered suffixes while the original row masses are still available.
+private bool clampNearMassBoundary(Upper)(scope Upper suffix, real total, real squares)
+{
+    import std.math : fabs, sqrt;
+    const width = squares / total;
+    // As with tiny individual weights, use two-term arithmetic when an
+    // overlap can lose half the working precision through subtraction.
+    // This cutoff never discards a contribution.
+    enum threshold = sqrt(real.epsilon);
+    const tolerance = threshold * total;
+    foreach (target; [width, total - width])
+    {
+        // suffix[0] is the whole sample. Only interior boundaries can
+        // introduce a contribution from an adjacent observation.
+        size_t lo = 1, hi = suffix.length;
+        while (lo < hi)
+        {
+            const mid = lo + (hi - lo) / 2;
+            if (suffix[mid] > target) lo = mid + 1;
+            else hi = mid;
+        }
+        if ((lo < suffix.length && fabs(suffix[lo] - target) <= tolerance) ||
+            (lo > 1 && fabs(suffix[lo - 1] - target) <= tolerance))
+            return true;
+    }
+    return false;
+}
+
 private auto accumulateWeightedQuantileMasses(WeightInterpretation interpretation, QuantileAlgo algorithm,
     Cumulative, Upper = typeof(null))(scope Cumulative cumulativeWeights, real maximum, scope Upper upperWeights = Upper.init)
 {
-    enum uniform = algorithm == QuantileAlgo.type7 || algorithm == QuantileAlgo.type8;
+    enum uniform = isWeightedUniformQuantile!algorithm;
+    WeightedQuantileState!(interpretation, algorithm) state;
     static if (weightedQuantileUsesEffectiveSize!(interpretation, algorithm))
     {
+        static if (uniform) bool equalMass = true;
         Summator!(real, Summation.kahan) suffix, squares;
         foreach_reverse (i; 0 .. cumulativeWeights.length)
         {
@@ -4140,6 +4259,7 @@ private auto accumulateWeightedQuantileMasses(WeightInterpretation interpretatio
             static if (uniform)
             {
                 import std.math: sqrt;
+                equalMass &= cumulativeWeights[i] == maximum;
                 // Inspect ratios already computed by preparation. Raw masses
                 // remain intact until the prefix pass, so fallback needs no
                 // additional allocation or scan of the original inputs.
@@ -4150,6 +4270,18 @@ private auto accumulateWeightedQuantileMasses(WeightInterpretation interpretatio
             suffix.put(mass);
             squares.put(mass * mass);
             upperWeights[i] = suffix.sum;
+        }
+        static if (uniform)
+        {
+            if (equalMass)
+            {
+                state.uniform = UniformQuantileStorage.equalMass;
+                return state;
+            }
+            // Type 7 approaches these limiting windows near the endpoints.
+            if (clampNearMassBoundary(upperWeights, suffix.sum, squares.sum))
+                return prepareCompensatedWeightedUniform!(interpretation, algorithm)(
+                    cumulativeWeights, maximum, upperWeights);
         }
     }
     import mir.ndslice.topology: vmap;
@@ -4202,7 +4334,6 @@ private auto accumulateWeightedQuantileMasses(WeightInterpretation interpretatio
             cumulativeSumInto(normalized, cumulativeWeights, cumulative);
         }
     }
-    WeightedQuantileState!(interpretation, algorithm) state;
     static if (weightedQuantileUsesEffectiveSize!(interpretation, algorithm))
     {
         state.effectiveSize = cumulative.sum * cumulative.sum / squares.sum;
@@ -4232,9 +4363,22 @@ private F preparedWeightedQuantileAt(F, WeightInterpretation interpretation, Qua
     scope Workspace workspace, P probability, const ref WeightedQuantileState!(interpretation, algorithm) state)
 {
     static if (interpretation == WeightInterpretation.relative &&
-        (algorithm == QuantileAlgo.type7 || algorithm == QuantileAlgo.type8))
-        if (state.compensated)
+        isWeightedUniformQuantile!algorithm)
+    {
+        if (state.uniform == UniformQuantileStorage.equalMass)
+        {
+            assert(probability >= 0 && probability <= 1, "weightedQuantile: invalid probability");
+            if (workspace.length == 1 || probability == 0) return cast(F)workspace[0].value;
+            if (probability == 1) return cast(F)workspace[$ - 1].value;
+            const ranks = quantileRanks!algorithm(workspace.length, probability);
+            if (ranks.lower == ranks.upper) return cast(F)workspace[ranks.lower].value;
+            return interpolateQuantile!F(workspace[ranks.lower].value, workspace[ranks.upper].value, ranks.fraction);
+        }
+        if (state.uniform == UniformQuantileStorage.expandedPrefixes)
+            return compensatedWeightedUniformAt!(F, algorithm, true)(workspace, probability, state.total, state.squares);
+        if (state.uniform == UniformQuantileStorage.masses)
             return compensatedWeightedUniformAt!(F, algorithm)(workspace, probability, state.total, state.squares);
+    }
     return weightedQuantileAt!(F, interpretation, algorithm)(workspace, probability, state.effectiveSize);
 }
 
@@ -4552,6 +4696,12 @@ default algorithm is type7, matching ordinary quantile. For values [0, 10] and
 counts [2, 2], frequency type7 gives a first quartile of 0, as for [0, 0, 10, 10].
 Relative type7 gives 2.5 because the weights describe emphasis on two rows.
 
+For relative types 4 through 9, the Akinshin estimator uses the selected
+Hyndman-Fan rank with the Kish effective sample size. Each observation contributes
+in proportion to the overlap of its cumulative weight interval with the rank
+window. Equal positive weights recover the ordinary estimator. The endpoints
+return the positive-weight extrema, which can differ from the interior limits.
+
 An optional result type comes first, followed by the estimator. The default
 relative quantile and interquartile range use type1. Relative median
 and median absolute deviation use type2 by default.
@@ -4575,8 +4725,8 @@ rescaling of all weights. Frequency interpretation uses exact cumulative integer
 For probability-weight algorithms, cumulative masses use compensated summation
 in $(TT real). Types 1 and 2 scale weights by a common power
 of two to avoid raw-sum overflow without introducing division roundoff into
-otherwise exactly representable weights. Other probability-weight algorithms
-divide by the largest weight. For type1 and type2, compare the query with the cumulative mass of each
+otherwise exactly representable weights. The compensated uniform-window path also uses a power-of-two scale.
+Other effective-size calculations divide by the largest weight. For type1 and type2, compare the query with the cumulative mass of each
 distinct outcome divided by total mass, rounded to the probability type promoted
 to at least double. Type 2 also averages immediately below an isolated boundary
 when the ordinary type 2 tolerance reaches it. If adjacent boundaries coincide
@@ -4596,7 +4746,7 @@ $(TT O(n log n + k log n)) time. Harrell-Davis takes
 $(TT O(n log n + k*n)) time, including beta CDF evaluations, and reuses effective
 sample size and cumulative masses across probabilities. Trimmed Harrell-Davis
 adds a bounded interval search per probability and skips excluded intervals.
-Relative type 7 and type 8 also take $(TT O(n log n + k*n)) time, using
+Relative types 4 through 9 also take $(TT O(n log n + k*n)) time, using
 arithmetic interval overlaps without beta evaluations or a root search.
 All algorithms use $(TT O(n + k)) storage. Scratch storage is needed even for a scalar result.
 
@@ -4607,9 +4757,12 @@ probability tails to reduce cancellation. Computed negative coefficients are
 clipped to zero and the coefficient sum is normalized to correct roundoff.
 Values are scaled during accumulation to avoid overflow; roundoff outside the
 input range is clamped.
-Relative type 7 and type 8 use compensated interval arithmetic when the smallest
+Relative types 4 through 9 use compensated interval arithmetic when the smallest
 positive weight divided by the largest is less than sqrt(real.epsilon). This
-threshold is a dispatch heuristic, not an error bound. The compensated path retains tiny contributions that separately rounded cumulative masses and effective
+threshold is a dispatch heuristic, not an error bound. Equal positive weights
+use ordinary ranks in the query precision. Preparation also selects compensated evaluation when a limiting window edge
+is close to an interior cumulative boundary. In that case, two-term cumulative
+masses support a bounded search even when the window only approaches the edge. The compensated path retains tiny contributions that separately rounded cumulative masses and effective
 sample size can lose. The fallback reuses the sorted workspace and leaves the
 quantile definition unchanged. It costs more arithmetic per query; ordinary
 weight ratios use the usual path. Normalized weights can still round or underflow,
@@ -6119,6 +6272,105 @@ unittest
     assert(reweighted[0].approxEqual(25.0));
     assert(reweighted[1].approxEqual(375.0 / 13));
     assert(reweighted[2].approxEqual(30.0));
+}
+
+// At weights [1,2,1], Kish size is 8/3 and cumulative boundaries are
+// [0,1/4,3/4,1]. The expected values are direct forward-CDF differences.
+version(mir_stat_test) @safe pure nothrow unittest
+{
+    import std.math : abs;
+    alias A = QuantileAlgo;
+    const double[3] levels = [0.25, 0.5, 0.75];
+    const int[4] values = [0, 10, 30, 60];
+    const double[3][4] reference = [
+        [10.0/3, 20.0/3, 10], [5.0, 10, 20],
+        [10.0/3, 10, 70.0/3], [35.0/8, 10, 85.0/4]];
+    static foreach (i, algorithm; [A.type4, A.type5, A.type6, A.type9])
+    {{
+        foreach (tail; [0.0, 0x1p-70])
+        foreach (scale; [1.0, 0x1p40])
+        {
+            // A tiny tail selects compensated arithmetic without changing
+            // these interior estimates by as much as one double ulp.
+            const double[4] weights = [scale, 2*scale, scale, tail*scale];
+            const result = rcWeightedQuantile!algorithm(values, weights, levels);
+            foreach (j; 0 .. levels.length)
+                assert(abs(result[j] - reference[i][j]) <= 8 * double.epsilon * reference[i][j]);
+            assert(rcWeightedQuantile!algorithm(values, weights, 0.0) == 0);
+            assert(rcWeightedQuantile!algorithm(values, weights, 1.0) == (tail ? 60 : 30));
+        }
+        const int[4] equal = [1, 1, 1, 1];
+        foreach (p; [0.125, 0.5, 0.75, 0.875])
+            assert(abs(rcWeightedQuantile!algorithm(values, equal, p) -
+                rcquantile!algorithm(values, p)) <= 16 * double.epsilon * 60);
+    }}
+}
+
+// Unit mass on the positive rows must use the ordinary represented rank.
+version(mir_stat_test) @safe pure nothrow @nogc unittest
+{
+    import std.math : nextDown, nextUp;
+    alias A = QuantileAlgo;
+    const double[2] values = [-1e300, 0];
+    const double[3] masked = [-1e300, double.nan, 0];
+    const int[3] weights = [7, 0, 7];
+    const knot = 2.0 / 3;
+    static foreach (a; [A.type4, A.type5, A.type6, A.type7, A.type8, A.type9])
+    {{
+        foreach (p; [nextDown(knot), knot, nextUp(knot)])
+            assert(rcWeightedQuantile!a(masked, weights, p) == rcquantile!a(values, p));
+    }}
+}
+
+// With masses [a,b,c], the clamped lower window overlaps the second row
+// exactly when b*b+c*c > a*(b+c). Touching it contributes nothing.
+version(mir_stat_test) @safe pure nothrow @nogc unittest
+{
+    import std.math : abs, nextDown, nextUp;
+    alias A = QuantileAlgo;
+    const double[3] values = [0, 1e300, 1e300];
+    static foreach (a; [A.type4, A.type5, A.type6, A.type8, A.type9])
+    {{
+        const int[3][2] contacts = [[5, 2, 6], [13, 3, 15]];
+        foreach (weights; contacts)
+            assert(rcWeightedQuantile!a(values, weights, 0.001) == 0);
+        const double[3] inside = [nextDown(5.0), 2, 6], outside = [nextUp(5.0), 2, 6];
+        const expected = ((5 - inside[0]) * 8 / (inside[0] * inside[0] + 40)) * 1e300;
+        assert(abs(rcWeightedQuantile!a(values, inside, 0.001) - expected) < 1e-13 * expected);
+        assert(rcWeightedQuantile!a(values, outside, 0.001) == 0);
+        static if (a != A.type4)
+        {
+            const double[3] reverse = [-1e300, -1e300, 0];
+            const int[3] masses = [6, 2, 5];
+            assert(rcWeightedQuantile!a(reverse, masses, 0.999) == 0);
+        }
+    }}
+    // The limiting type 7 window exactly spans the final row. Just below
+    // p=1 the preceding observation gains (nEff-1)*(1-p) of its width.
+    const int[6] observed = [-13, -10, -7, -3, -1, 0], masses = [6, 2, 5, 6, 2, 5];
+    const p = nextDown(1.0);
+    const expected = -(21.0 / 5) * (1 - p);
+    assert(abs(rcWeightedQuantile!(A.type7)(observed, masses, p) - expected) <=
+        8 * double.epsilon * abs(expected));
+}
+
+// Only the tiny final row contributes. Its prefix can round to one; the
+// compensated upper-tail overlap must retain the mass on that row.
+version(mir_stat_test) @safe pure nothrow @nogc unittest
+{
+    import std.math : abs;
+    alias A = QuantileAlgo;
+    const double[4] values = [0, 0, 0, 1];
+    enum tiny = 0x1p-40;
+    const double[4] weights = [1, 1, 1, tiny];
+    const double total = 3 + tiny, squares = 3 + tiny * tiny;
+    enum tail = 0x1p-53;
+    const expected = (tiny - tail * total) * total / squares;
+    assert(abs(rcWeightedQuantile!(A.type4)(values, weights, 1-tail) - expected) <=
+        8 * double.epsilon * expected);
+    static foreach (a; [A.type5, A.type6, A.type9])
+        assert(abs(rcWeightedQuantile!a(values, weights, 0.875) - tiny * total / squares) <=
+            8 * double.epsilon * tiny);
 }
 
 /// Averaging gives the midpoint when half the weight lies on either side.
@@ -17336,7 +17588,7 @@ version(mir_stat_test)
                     workspace, values[].sliced, masses[].sliced, input.maximum);
                 static if (interpretation == WeightInterpretation.relative &&
                     (algorithm == A.type7 || algorithm == A.type8))
-                    assert(state.compensated == tiny);
+                    assert(state.uniform == (tiny ? UniformQuantileStorage.masses : UniformQuantileStorage.cumulative));
                 const(Entry)[] readOnly = storage[];
                 values[] = 123;
                 masses[] = 0;
