@@ -4268,6 +4268,9 @@ private struct FractionalRankState
     // the binary unit 2^(minimumExponent - real.mant_dig).
     bool rawMasses;
     int minimumExponent;
+    int scale;
+    WeightedQuantileExpansion total;
+    real guard;
 }
 
 private auto accumulateWeightedQuantileMasses(WeightInterpretation interpretation, QuantileAlgo algorithm,
@@ -4288,7 +4291,21 @@ private auto accumulateWeightedQuantileMasses(WeightInterpretation interpretatio
         {
             int minimumExponent;
             frexp(minimum, minimumExponent);
-            return FractionalRankState(false, true, minimumExponent);
+            // Each pair of spare fields holds both words of its ending prefix.
+            WeightedQuantileExpansion sum;
+            foreach (i; 0 .. cumulativeWeights.length)
+            {
+                sum = sum + WeightedQuantileExpansion(ldexp(cumulativeWeights[i], 1 - exponent));
+                if (i & 1)
+                {
+                    upperWeights[i - 1] = sum.hi;
+                    upperWeights[i] = sum.lo;
+                }
+            }
+            // See the error budget in design/quantile-selection.md.
+            const guard = 65536.0L * (cast(real)cumulativeWeights.length + 1) *
+                (real.epsilon * real.epsilon * sum.hi + real.min_normal);
+            return FractionalRankState(false, true, minimumExponent, 1 - exponent, sum, guard);
         }
         WeightedQuantileExpansion prefix;
         foreach (i; 0 .. cumulativeWeights.length)
@@ -4557,9 +4574,10 @@ private F rawFractionalRankQuantileAt(F, QuantileAlgo algorithm, Workspace, P)(
 }
 
 // Locate p in the cumulative masses, retaining both terms at each boundary.
-private F fractionalRankQuantileAt(F, QuantileAlgo algorithm, Workspace, P)(
-    scope Workspace workspace, P probability)
+private F fractionalRankQuantileAt(F, QuantileAlgo algorithm, bool guarded = false, Workspace, P)(
+    scope Workspace workspace, P probability, const ref FractionalRankState state)
 {
+    import std.math : fabs;
     assert(probability >= 0 && probability <= 1, "weightedQuantile: invalid probability");
     const last = workspace.length - 1;
     if (!last || probability == 0) return cast(F)workspace[0].value;
@@ -4568,12 +4586,27 @@ private F fractionalRankQuantileAt(F, QuantileAlgo algorithm, Workspace, P)(
     E prefix(size_t i)
     {
         E result;
-        result.hi = workspace[i].cumulative;
-        result.lo = workspace[i].upper;
+        static if (guarded)
+        {
+            import std.math : ldexp;
+            const end = (i + 1) & ~size_t(1);
+            if (end)
+            {
+                result.hi = workspace[end - 2].upper;
+                result.lo = workspace[end - 1].upper;
+            }
+            if (!(i & 1)) result = result + E(ldexp(workspace[i].cumulative, state.scale));
+        }
+        else
+        {
+            result.hi = workspace[i].cumulative;
+            result.lo = workspace[i].upper;
+        }
         return result;
     }
     const p = E(probability);
-    const target = prefix(last) * p;
+    static if (guarded) const target = state.total * p;
+    else const target = prefix(last) * p;
     size_t low, high = last;
     while (low < high)
     {
@@ -4583,12 +4616,20 @@ private F fractionalRankQuantileAt(F, QuantileAlgo algorithm, Workspace, P)(
     }
     const before = low ? prefix(low - 1) : E(0);
     const mass = prefix(low) - before;
+    static if (guarded)
+    {
+        if ((target - before).value <= state.guard || (prefix(low) - target).value <= state.guard)
+            return rawFractionalRankQuantileAt!(F, algorithm)(workspace, probability, state.minimumExponent);
+    }
     if (mass <= E(0)) return cast(F)workspace[low].value;
     // h = low + (target - before) / mass + m. Form the local
     // numerator without rounding away the fraction against a large row index.
     const denominator = E(uniformRankDenominator!algorithm);
     const width = mass * denominator;
     auto right = (target - before) * denominator + uniformRankEnd!algorithm(E(0), mass, p, false);
+    static if (guarded)
+        if (fabs((right - width).value) <= state.guard)
+            return rawFractionalRankQuantileAt!(F, algorithm)(workspace, probability, state.minimumExponent);
     size_t lower;
     if (right >= width)
     {
@@ -4600,9 +4641,32 @@ private F fractionalRankQuantileAt(F, QuantileAlgo algorithm, Workspace, P)(
         if (!low) return cast(F)workspace[0].value;
         lower = low - 1;
     }
-    if (lower == last || right <= E(0)) return cast(F)workspace[lower].value;
+    if (lower == last) return cast(F)workspace[lower].value;
+    static if (guarded)
+        if (right.value <= state.guard)
+            return rawFractionalRankQuantileAt!(F, algorithm)(workspace, probability, state.minimumExponent);
+    if (right <= E(0)) return cast(F)workspace[lower].value;
     const left = width - right;
+    static if (guarded)
+        if (left.value <= state.guard)
+            return rawFractionalRankQuantileAt!(F, algorithm)(workspace, probability, state.minimumExponent);
     if (left <= E(0)) return cast(F)workspace[lower + 1].value;
+    static if (guarded)
+    {
+        import std.math : nextDown, nextUp;
+        const near = right <= left ? right : left;
+        auto f = near.value / width.value;
+        const adjustment = (near - E(f) * width).value / width.value;
+        f += adjustment;
+        const residual = near - E(f) * width;
+        // Compare in mass units so the quotient rounding does not choose a side.
+        if (!(f > 0 && f <= 0.5L) || fabs((right - left).value) <= state.guard ||
+            residual.value + state.guard >= (nextUp(f) - f) * 0.5L * width.value ||
+            -residual.value + state.guard >= (f - nextDown(f)) * 0.5L * width.value)
+            return rawFractionalRankQuantileAt!(F, algorithm)(workspace, probability, state.minimumExponent);
+        if (right <= left) return interpolateQuantile!F(workspace[lower].value, workspace[lower + 1].value, f);
+        return interpolateQuantile!F(workspace[lower + 1].value, workspace[lower].value, f);
+    }
     if (right <= left)
         return interpolateQuantile!F(workspace[lower].value, workspace[lower + 1].value, right.value / width.value);
     return interpolateQuantile!F(workspace[lower + 1].value, workspace[lower].value, left.value / width.value);
@@ -4630,8 +4694,8 @@ private F preparedWeightedQuantileAt(F, WeightInterpretation interpretation, Qua
         static if (method == RelativeQuantileMethod.fractionalRank)
         {
             if (state.rawMasses)
-                return rawFractionalRankQuantileAt!(F, algorithm)(workspace, probability, state.minimumExponent);
-            return fractionalRankQuantileAt!(F, algorithm)(workspace, probability);
+                return fractionalRankQuantileAt!(F, algorithm, true)(workspace, probability, state);
+            return fractionalRankQuantileAt!(F, algorithm)(workspace, probability, state);
         }
         else
         {
@@ -5246,6 +5310,21 @@ version(mir_stat_test) @safe pure nothrow @nogc unittest
         assert(type7(values, weights, unit) == (last > step ? unit : 0));
         assert(type7(values, weights, 3 * unit) == (last < step ? unit : 2 * unit));
     }
+}
+
+// Adding a positive mass far below one ulp must preserve the indexed
+// interior estimates as well as the ambiguous central probability.
+version(mir_stat_test) @safe pure nothrow @nogc unittest
+{
+    alias A = QuantileAlgo;
+    alias M = RelativeQuantileMethod;
+    const real[5] weights = [1, 1, 0x1p-200L, 1, 1];
+    const int[5] x = [0, 10, 20, 30, 40];
+    const double[3] levels = [0.1875, 0.5, 0.8125];
+    real[10] scratch;
+    double[3] result;
+    weightedQuantileAssumeSortedInto!(A.type7, M.fractionalRank)(x, weights, levels, result, scratch);
+    assert(result == [5.625, 20, 34.375]);
 }
 
 private auto dispatchSortedWeightedQuantile(F, WeightInterpretation interpretation, QuantileAlgo algorithm,
