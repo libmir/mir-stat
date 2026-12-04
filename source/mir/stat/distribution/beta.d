@@ -228,6 +228,112 @@ version(mir_stat_test)
     assert(betaPDF(half, T(2), T(false, 1000, UInt!64(1))) == T(0));
 }
 
+// Lower beta tail near the mean for two large finite shapes. The caller supplies
+// lambda = a - (a+b)*x, evaluated in the precision of the original coordinates.
+// Reflection exchanges a and b for a query on the other side of the mean.
+//
+// Use the signed likelihood coordinate t of DLMF 8.18.9-10 (Temme).
+// The coefficient recurrence below follows directly from the beta density.
+// See https://dlmf.nist.gov/8.18.ii .
+private real betaLargeShapeCDF(real a, real b, real lambda)
+    @safe pure nothrow @nogc
+{
+    import std.math : sqrt, exp, PI;
+    import std.mathspecial : erfc;
+
+    assert(a >= 65536 && b >= 65536 && a <= real.max && b <= real.max);
+    const small = a < b ? a : b;
+    const large = a < b ? b : a;
+    const ratio = small / large;
+    const minorShare = ratio / (1 + ratio);
+    const majorShare = 1 / (1 + ratio);
+    const mean = a < b ? minorShare : majorShare;
+    const complement = a < b ? majorShare : minorShare;
+    const massScale = sqrt(small / (1 + ratio)); // sqrt(ab/(a+b))
+    const v = -lambda / massScale;
+    assert(v >= -10 && v <= 0);
+    if (lambda == 0 && a == b) return 0.5L;
+
+    // t^2/v^2 is a weighted sum of 2*(u-log1p(u))/u^2. At tiny u
+    // the linear approximation also avoids underflow in the denominator.
+    static real devianceRatio(real u)
+    {
+        import std.math : fabs;
+        if (fabs(u) < sqrt(real.epsilon))
+            return 1 - (2.0L / 3) * u;
+        return -2 * betaLog1pmx(u) / (u * u);
+    }
+    const t = v * sqrt(complement * devianceRatio(-lambda / a) +
+        mean * devianceRatio(lambda / b));
+    const gaussian = erfc(-t / sqrt(2.0L)) / 2;
+    const density = exp(-t * t / 2) / sqrt(2.0L * PI);
+
+    // In the t coordinate the beta density is proportional to exp(-t^2/2)*h,
+    // with h=t/v. Differentiating the defining logarithms gives
+    // t*h' = h - h^3 - c*t*h^2 + d*t^2*h. Equate powers of t with h(0)=1.
+    const c = (complement - mean) / massScale;
+    const d = (1 / large) / (1 + ratio);
+    // With the smaller shape >= 2^16 and |v| <= 10, retain through t^18.
+    enum degree = 18;
+    real[degree + 1] h = 0, square = 0;
+    h[0] = square[0] = 1;
+    real integral = gaussian, normalization = 1;
+    real evenMoment = gaussian, oddMoment = -density, fullEvenMoment = 1;
+    real boundary = density;
+    foreach (j; 1 .. degree + 1)
+    {
+        real pairs = 0, triples = 0;
+        foreach (i; 1 .. j)
+        {
+            pairs += h[i] * h[j - i];
+            triples += h[i] * square[j - i];
+        }
+        h[j] = ((j > 1 ? d * h[j - 2] : 0) - c * square[j - 1]
+            - pairs - triples) / (j + 2);
+        square[j] = 2 * h[j] + pairs;
+
+        // Integrate the Taylor terms against the Gaussian. Integration by
+        // parts gives M_j=(j-1)*M_(j-2)-t^(j-1)*density for the lower tail.
+        if (j & 1)
+        {
+            if (j > 1) oddMoment = (j - 1) * oddMoment - boundary;
+            integral += h[j] * oddMoment;
+        }
+        else
+        {
+            evenMoment = (j - 1) * evenMoment - boundary;
+            fullEvenMoment *= j - 1;
+            integral += h[j] * evenMoment;
+            normalization += h[j] * fullEvenMoment;
+        }
+        boundary *= t;
+    }
+    return integral / normalization;
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.algorithm : max;
+    import std.math : fabs;
+
+    // Independently integrate the beta density in its linear coordinate using
+    // 56-decimal-digit arithmetic. The tolerance grows with distance because
+    // rounding the Gaussian argument affects the relative tail probability.
+    void check(real a, real b, real lambda, real expected, uint ulps)
+    {
+        const actual = betaLargeShapeCDF(a, b, lambda);
+        assert(fabs(actual / expected - 1) <= max(1e-18L, ulps * real.epsilon));
+    }
+    assert(betaLargeShapeCDF(real.max, real.max, 0) == 0.5L);
+    check(0x1p52L, 0x1p52L, 0x1p25L, 0.239750061093476734207516212971532929L, 8);
+    // Mean of a skewed beta and lower tails at almost ten standard deviations.
+    check(65536, 983040, 0, 0.500469430553497186597804990092176308L, 8);
+    check(65536, 65536, 1810, 7.55699397408840858828517562792874e-24L, 128);
+    check(65536, 0x1p52L, 2559, 2.07652327712260390412851471806317e-24L, 128);
+    check(0x1p52L, 65536, 2559, 2.80346415680074867598867637648909e-23L, 128);
+}
+
 /++
 Computes the beta cumulative distribution function (CDF).
 
