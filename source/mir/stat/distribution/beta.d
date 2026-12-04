@@ -1126,6 +1126,30 @@ real betaProductError(real a, real b, real product)
     return ((ah * bh - product) + ah * bl + al * bh) + al * bl;
 }
 
+// Return scaledA*(1-x) - scaledB*x in the caller's power-of-two scale.
+// The caller reflects x to [0,1/2] and scales both shapes into [0,1].
+// Keep the low parts of the products and of 1-x when the leading terms cancel.
+private @safe pure nothrow @nogc
+real betaScaledDisplacement(real x, real scaledA, real scaledB)
+{
+    const q = 1 - x;
+    const aq = scaledA * q;
+    const bx = scaledB * x;
+    return (aq - bx) + (betaProductError(scaledA, q, aq)
+        - betaProductError(scaledB, x, bx) + scaledA * ((1 - q) - x));
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    // The two rounded products coincide; the exact first product is smaller.
+    const e = real.epsilon;
+    assert(betaScaledDisplacement(0.25L, 0.25L + e / 4, 0.75L + e) == -e / 16);
+    // At this x, 1-x rounds to one and its residual determines the sign.
+    const x = e / 8;
+    assert(betaScaledDisplacement(x, x, 1) == -x * x);
+}
+
 // log(1+z)-z for |z|<=1/2, without subtracting its nearly equal linear term.
 // With t=z/(2+z), log(1+z)=2*(t+t^3/3+t^5/5+...), and 2*t-z=-z*t.
 // Here |t|<=1/3, so the series converges rapidly even at the boundary.
@@ -1181,11 +1205,7 @@ real betaLargeShapeLPDF(real x, real a, real b)
     frexp(large, exponent);
     const scaledA = ldexp(a, -exponent);
     const scaledB = ldexp(b, -exponent);
-    const q = 1 - x;
-    const aq = scaledA * q;
-    const bx = scaledB * x;
-    const d = (aq - bx) + (betaProductError(scaledA, q, aq)
-        - betaProductError(scaledB, x, bx) + scaledA * ((1 - q) - x));
+    const d = betaScaledDisplacement(x, scaledA, scaledB);
     const za = -d / scaledA;
     const zb = d / scaledB;
     real centered;
