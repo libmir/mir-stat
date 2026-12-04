@@ -251,7 +251,7 @@ private real betaLargeShapeCDF(real a, real b, real lambda)
     import std.math : sqrt, exp, PI;
     import std.mathspecial : erfc;
 
-    assert(a >= 65536 && b >= 65536 && a <= real.max && b <= real.max);
+    assert(useLargeShapeBeta(a, b));
     const small = a < b ? a : b;
     const large = a < b ? b : a;
     const ratio = small / large;
@@ -342,8 +342,7 @@ private @safe pure nothrow @nogc
 real betaLargeShapeOuterCDF(real x, real a, real b, real lambda)
 {
     import std.math : exp, sqrt, PI;
-    assert(x >= 0 && x <= 1 && a >= 65536 && b >= 65536 &&
-        a <= real.max && b <= real.max && lambda >= 0);
+    assert(x >= 0 && x <= 1 && useLargeShapeBeta(a, b) && lambda >= 0);
     const small = a < b ? a : b;
     const large = a < b ? b : a;
     const ratio = small / large;
@@ -435,10 +434,54 @@ version(mir_stat_test)
     assert(betaLargeShapeOuterCDF(0.125L, 65536, 65536, 49152) == 0);
 }
 
+private enum betaLargeShapeMinimum = 65_536;
+
+private bool useLargeShapeBeta(T)(T a, T b)
+    @safe pure nothrow @nogc
+{
+    return a >= betaLargeShapeMinimum && b >= betaLargeShapeMinimum &&
+        a <= T.max && b <= T.max;
+}
+
+// Evaluate the tail on the same side of the mean as x. Take its complement
+// only when the caller requested the other side.
+private real betaLargeShapeTail(bool upper)(real x, real a, real b)
+    @safe pure nothrow @nogc
+{
+    import std.math : frexp, ldexp, sqrt;
+    if (x == 0) return upper ? 1 : 0;
+    if (x == 1) return upper ? 0 : 1;
+
+    const large = a > b ? a : b;
+    const small = a > b ? b : a;
+    int exponent;
+    frexp(large, exponent);
+    const scaled = betaScaledDisplacement(x, ldexp(a, -exponent), ldexp(b, -exponent));
+    // LDC 1.43 can turn an exact zero into a nonzero value in ldexp (ldc-developers/ldc#5302).
+    const displacement = scaled == 0 ? 0.0L : ldexp(scaled, exponent);
+    const reflect = displacement < 0;
+    if (reflect)
+    {
+        x = 1 - x;
+        const originalA = a;
+        a = b;
+        b = originalA;
+    }
+    const lambda = reflect ? -displacement : displacement;
+    const scale = sqrt(small / (1 + small / large));
+    const tail = lambda / scale <= 10 ? betaLargeShapeCDF(a, b, lambda)
+        : betaLargeShapeOuterCDF(x, a, b, lambda);
+    return upper == reflect ? tail : 1 - tail;
+}
+
 /++
 Computes the beta cumulative distribution function (CDF).
 
-Returns the lower-tail probability $(D P(X <= x)).
+Returns the lower-tail probability $(D P(X <= x)). For finite shapes both at
+least 65,536, a centered expansion evaluates probabilities near the mean and
+a continued fraction evaluates the outer tail. Both use a compensated distance
+from the mean. With a smaller shape below 65,536 the native CDF delegates to
+Phobos; its accuracy can deteriorate for very unequal shapes.
 
 Special values:
 $(TABLE
@@ -466,6 +509,8 @@ T betaCDF(T)(const T x, const T alpha, const T beta)
 {
     import std.mathspecial: betaIncomplete;
 
+    if (useLargeShapeBeta(alpha, beta))
+        return cast(T) betaLargeShapeTail!false(x, alpha, beta);
     return betaIncomplete(alpha, beta, x);
 }
 
@@ -535,7 +580,9 @@ For small $(D x), forming $(D 1 - x) can discard significant digits. Simply
 subtracting the CDF from one is also inaccurate when the remaining upper tail
 is tiny. For $(D x < 1.0 / 16), $(D alpha <= 1), and $(D beta <= 128), a
 fallback can instead add the probability between $(D x) and an interior
-point to the upper tail starting at that point. Other parameter regimes use
+point to the upper tail starting at that point. When both shapes are finite
+and at least 65,536, the large-shape calculation described in $(LREF betaCDF)
+evaluates the upper tail by reflection for inputs above the mean. Other regimes use
 Phobos's complementary incomplete-beta function, whose accuracy depends on
 the installed Phobos version. Versions without that function use the reflected
 calculation with the subtraction performed in $(D real).
@@ -569,6 +616,8 @@ T betaCCDF(T)(const T x, const T alpha, const T beta)
 {
     static import std.mathspecial;
 
+    if (useLargeShapeBeta(alpha, beta))
+        return cast(T) betaLargeShapeTail!true(x, alpha, beta);
     if (x < T(0.0625) && alpha <= 1 && beta <= 128)
         return cast(T) betaSmallInputCCDF(x, alpha, beta);
     static if (__traits(hasMember, std.mathspecial, "betaIncompleteCompl"))
@@ -589,6 +638,50 @@ unittest
     assert(0.5.betaCCDF(1, 1).approxEqual(0.5));
     assert(0.75.betaCCDF(1, 2).approxEqual(0.0625));
     assert(0.25.betaCCDF(0.5, 4).approxEqual(0.1411133));
+}
+
+// Public large-shape CDF and CCDF regressions. The numerical references
+// integrate the beta density at the represented input coordinates.
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.math : fabs, nextDown, nextUp;
+
+    const a = 0x1p52;
+    const center = 0.5 - 0x1p-28;
+    const expected = 0.239750061093476734207516212971532929;
+    assert(fabs(betaCDF(center, a, a) - expected) < 2 * double.epsilon);
+    assert(fabs(betaCCDF(1 - center, a, a) - expected) < 2 * double.epsilon);
+    // The displacement at the nearest binary64 value to 1/3 is nonzero.
+    assert(fabs(betaCDF(1.0 / 3, a, 2 * a) - 0.49999999898878544589107) < 2 * double.epsilon);
+
+    // A small right-tail probability survives even when the lower CDF rounds to one.
+    const outer = 0x1.fffffc76e73ffp-2;
+    const upper = 1 - outer;
+    const lowerTail = betaCDF(outer, a, a);
+    assert(fabs(lowerTail / 7.61985241002206360926217624875e-24 - 1) < 256 * double.epsilon);
+    assert(betaCDF(upper, a, a) == 1);
+    // Rounding 1-outer changes its exact displacement on binary64.
+    assert(fabs(betaCCDF(upper, a, a) / 7.61985322077974829268971786450e-24 - 1)
+        < 256 * double.epsilon);
+    const inner = nextUp(outer);
+    assert(lowerTail < betaCDF(inner, a, a));
+    assert(betaCCDF(nextDown(upper), a, a) > betaCCDF(upper, a, a));
+
+    // 1-x rounds to one on binary64. Both tails still resolve the skewed mean.
+    const x = 0x1p-64, b = 0x1p80;
+    assert(fabs(betaCCDF(x, 65536.0, b) - 0.499480543861693956765) < 4 * double.epsilon);
+    assert(betaCDF(x, 65536.0, b) + betaCCDF(x, 65536.0, b) == 1);
+    // At and just above the smaller-shape cutoff, keep the displacement
+    // for the represented shapes, including exact zero for the first pair.
+    const threshold = 65536.0;
+    assert(fabs(betaCDF(0.0625, threshold, 983040.0) - 0.5004694305534971866) < 4 * double.epsilon);
+    assert(fabs(betaCDF(0.0625, nextUp(threshold), 983040.0) - 0.5004694305534752294) < 4 * double.epsilon);
+    assert(fabs(betaCDF(0.0625f, 65536f, 983040f) - 0.50046943f) <= float.epsilon);
+    assert(betaCDF(0.5L, real.max, real.max) == 0.5L);
+    assert(betaCCDF(0.5L, real.max, real.max) == 0.5L);
+    assert(betaCDF(0f, float.max, float.max) == 0 && betaCCDF(0f, float.max, float.max) == 1);
+    assert(betaCDF(1f, float.max, float.max) == 1 && betaCCDF(1f, float.max, float.max) == 0);
 }
 
 /++
@@ -1228,7 +1321,7 @@ real betaProductError(real a, real b, real product)
 }
 
 // Return scaledA*(1-x) - scaledB*x in the caller's power-of-two scale.
-// The caller reflects x to [0,1/2] and scales both shapes into [0,1].
+// x and the scaled shapes are in [0,1]. For x >= 1/2, 1-x is exact.
 // Keep the low parts of the products and of 1-x when the leading terms cancel.
 private @safe pure nothrow @nogc
 real betaScaledDisplacement(real x, real scaledA, real scaledB)
