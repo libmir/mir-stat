@@ -228,6 +228,16 @@ version(mir_stat_test)
     assert(betaPDF(half, T(2), T(false, 1000, UInt!64(1))) == T(0));
 }
 
+// 2*(u-log1p(u))/u^2, including its limiting value at zero.
+private @safe pure nothrow @nogc real betaDevianceRatio(real u)
+{
+    import std.math : fabs, log1p, sqrt;
+    if (fabs(u) < sqrt(real.epsilon))
+        return 1 - (2.0L / 3) * u;
+    const remainder = fabs(u) <= 0.5L ? betaLog1pmx(u) : log1p(u) - u;
+    return -2 * remainder / (u * u);
+}
+
 // Lower beta tail near the mean for two large finite shapes. The caller supplies
 // lambda = a - (a+b)*x, evaluated in the precision of the original coordinates.
 // Reflection exchanges a and b for a query on the other side of the mean.
@@ -254,17 +264,8 @@ private real betaLargeShapeCDF(real a, real b, real lambda)
     assert(v >= -10 && v <= 0);
     if (lambda == 0 && a == b) return 0.5L;
 
-    // t^2/v^2 is a weighted sum of 2*(u-log1p(u))/u^2. At tiny u
-    // the linear approximation also avoids underflow in the denominator.
-    static real devianceRatio(real u)
-    {
-        import std.math : fabs;
-        if (fabs(u) < sqrt(real.epsilon))
-            return 1 - (2.0L / 3) * u;
-        return -2 * betaLog1pmx(u) / (u * u);
-    }
-    const t = v * sqrt(complement * devianceRatio(-lambda / a) +
-        mean * devianceRatio(lambda / b));
+    const t = v * sqrt(complement * betaDevianceRatio(-lambda / a) +
+        mean * betaDevianceRatio(lambda / b));
     const gaussian = erfc(-t / sqrt(2.0L)) / 2;
     const density = exp(-t * t / 2) / sqrt(2.0L * PI);
 
@@ -332,6 +333,106 @@ version(mir_stat_test)
     check(65536, 65536, 1810, 7.55699397408840858828517562792874e-24L, 128);
     check(65536, 0x1p52L, 2559, 2.07652327712260390412851471806317e-24L, 128);
     check(0x1p52L, 65536, 2559, 2.80346415680074867598867637648909e-23L, 128);
+}
+
+// Lower tail beyond the centered expansion. lambda=a*(1-x)-b*x is
+// supplied independently because the distance from the mean can be much
+// more precise than the rounded mass coordinate x.
+private @safe pure nothrow @nogc
+real betaLargeShapeOuterCDF(real x, real a, real b, real lambda)
+{
+    import std.math : exp, sqrt, PI;
+    assert(x >= 0 && x <= 1 && a >= 65536 && b >= 65536 &&
+        a <= real.max && b <= real.max && lambda >= 0);
+    const small = a < b ? a : b;
+    const large = a < b ? b : a;
+    const ratio = small / large;
+    const scale = sqrt(small / (1 + ratio));
+    const v = lambda / scale;
+    assert(v >= 10);
+
+    // Chernoff's bound is exp(-D), where D is the sum of the two positive
+    // log-deviance terms. Either relative displacement reaching 3/4 gives
+    // D >= 65536*(0.75-log1p(0.75)), beyond the binary128 underflow limit.
+    const left = lambda / a, right = lambda / b;
+    if (left >= 0.75L || right >= 0.75L) return 0;
+    const minor = ratio / (1 + ratio), major = 1 / (1 + ratio);
+    const deviance = (v / 2) * v * ((a < b ? major : minor) * betaDevianceRatio(-left)
+        + (a < b ? minor : major) * betaDevianceRatio(right));
+    const likelihood = exp(-deviance);
+    if (likelihood == 0) return 0;
+
+    // Pair the terms of the beta continued fraction (DLMF 8.17.22-23)
+    // and multiply denominator j by a+2*j+1. The resulting positive
+    // fraction has diagonals lambda+1+2*j*(1+(b-j)*x/(a+2*j-1)).
+    // Evaluate backwards so the near cancellation in 1-(a+b)*x/(a+1)
+    // never occurs. Keep products of shapes in ratio form.
+    // Adjacent convergents bracket the integral. Each backwards step
+    // attenuates the relative terminal error by at most about (j+1)/v^2:
+    // the denominator is at least lambda, and b*x <= ab/(a+b).
+    // At v=10 the products 28!/100^28 and 52!/100^52 are below the
+    // respective significand precisions, including the factors (aj+3)/(aj+2).
+    enum depth = real.mant_dig <= 64 ? 28 : 52;
+    real denominator = lambda + 1;
+    foreach_reverse (j; 0 .. depth)
+    {
+        const aj = a + 2 * j;
+        const weight = (b - j) * x;
+        const diagonal = lambda + 1 + 2 * j * (1 + weight / (aj - 1));
+        const coupling = ((a + j) / aj) * ((a - lambda + j * x) / (aj + 1))
+            * ((aj + 3) / (aj + 2)) * (j + 1);
+        denominator = diagonal + coupling * (((b - j - 1) * x) / denominator);
+    }
+    const correction = betaStirlingCorrection((1 / large) / (1 + ratio))
+        - betaStirlingCorrection(1 / a) - betaStirlingCorrection(1 / b);
+    return likelihood * ((scale / denominator) * (1 + 1 / a) *
+        (exp(correction) / sqrt(2.0L * PI)));
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.math : fabs, nextDown, nextUp;
+
+    // The ten-unit boundary is dyadic for these shapes. Compare the two
+    // methods on adjacent input probabilities and against the beta integral.
+    const a = 0x1p43L;
+    const x = 0.5L - 5 * 0x1p-22L;
+    real displacement(real y) { return (0.5L - y) * (2 * a); }
+    const outer = betaLargeShapeOuterCDF(nextDown(x), a, a, displacement(nextDown(x)));
+    const atSwitch = betaLargeShapeCDF(a, a, displacement(x));
+    const inner = betaLargeShapeCDF(a, a, displacement(nextUp(x)));
+    assert(outer < atSwitch && atSwitch < inner);
+    const same = betaLargeShapeOuterCDF(x, a, a, displacement(x));
+    assert(fabs(same / atSwitch - 1) < 256 * real.epsilon + 1e-21L);
+
+    // Reference integrals evaluated independently in 56-digit arithmetic.
+    void check(real a, real b, real lambda, real expected)
+    {
+        const x = (a - lambda) / (a + b);
+        const result = betaLargeShapeOuterCDF(x, a, b, lambda);
+        assert(fabs(result / expected - 1) < 2048 * real.epsilon + 1e-20L);
+    }
+    check(65536, 65536, 1811, 7.14660492214507260881649617721637e-24L);
+    check(983040, 65536, 6941, 1.88270843079123603375071922698556e-162L);
+    check(0x1p52L, 0x1p52L, 521984461, 1.91065954475313302574224004724586e-28L);
+    // This probability is 13.3632... units of the smallest binary64 subnormal.
+    static if (real.mant_dig == 53 && real.min_exp == -1021)
+    {
+        const subnormalX = (0x1p31L - 1258291) / 0x1p32L;
+        assert(betaLargeShapeOuterCDF(subnormalX, 0x1p31L, 0x1p31L, 1258291) ==
+            13 * (real.min_normal * real.epsilon));
+    }
+    // A relative displacement above 1/2 can still have a representable tail
+    // on targets with extended exponent range.
+    static if (real.min_exp <= -16381)
+    {
+        const skewedX = (0x1p30L - 35000) / (0x1p30L + 65536);
+        const result = betaLargeShapeOuterCDF(skewedX, 0x1p30L, 65536, 35000);
+        assert(fabs(result / 1.699040904240259467115181016737e-3024L - 1)
+            < 32768 * real.epsilon + 1e-18L);
+    }
+    assert(betaLargeShapeOuterCDF(0.125L, 65536, 65536, 49152) == 0);
 }
 
 /++
