@@ -443,6 +443,58 @@ private bool useLargeShapeBeta(T)(T a, T b)
         a <= T.max && b <= T.max;
 }
 
+// The mixed-shape prefactor uses Stirling's correction. Its first omitted
+// term at 128 is below binary128 precision as well.
+private enum betaMixedShapeMinimum(T) = T.mant_dig <= 64 ? 16 : 128;
+
+private bool useLargeShapeBetaTail(T)(T a, T b)
+    @safe pure nothrow @nogc
+{
+    return (a >= betaLargeShapeMinimum || b >= betaLargeShapeMinimum) &&
+        a >= betaMixedShapeMinimum!T && b >= betaMixedShapeMinimum!T &&
+        a <= T.max && b <= T.max;
+}
+
+private @safe pure nothrow @nogc
+real betaMixedShapeCDF(real x, real a, real b, real lambda, real scale)
+{
+    import std.math : exp, fabs, log, log1p, sqrt, PI;
+
+    const left = lambda / a, right = lambda / b;
+    // Near the lower endpoint 1-left can round to zero. Form x/mean
+    // directly there. Near the mean retain both quadratic remainders.
+    const logLeft = left > 0.5L ? log(x + (b * x) / a) + left : betaLog1pmx(-left);
+    const logRight = right > 0.5L ? log1p(right) - right : betaLog1pmx(right);
+    const small = a < b ? a : b, large = a < b ? b : a;
+    const correction = betaStirlingCorrection((1 / large) / (1 + small / large))
+        - betaStirlingCorrection(1 / a) - betaStirlingCorrection(1 / b);
+    const likelihood = exp(a * logLeft + b * logRight + correction);
+    if (likelihood == 0) return 0;
+
+    // Evaluate the paired fraction used by betaLargeShapeOuterCDF forwards
+    // with Lentz's recurrence. Scaling each diagonal by lambda+1 gives
+    // an initial denominator of one. Near the mean the depth varies.
+    const norm = lambda + 1;
+    real denominator = 1, c = 1, d = 0;
+    foreach (j; 1 .. 4097)
+    {
+        const prev = a + 2 * (j - 1);
+        const weight = (b - j) * x;
+        const diagonal = 1 + (2.0L * j / norm) * (1 + weight / (prev + 1));
+        const coupling = ((a + (j - 1)) / prev) *
+            ((a * x + b * x + (j - 1) * x) / (prev + 1)) * ((prev + 3) / (prev + 2)) * j;
+        const term = (coupling / norm) * (weight / norm);
+        d = 1 / (diagonal + term * d);
+        c = diagonal + term / c;
+        const step = c * d;
+        denominator *= step;
+        if (term == 0 || fabs(step - 1) <= 2 * real.epsilon)
+            return likelihood * (scale / norm / denominator) * ((1 + 1 / a) / sqrt(2.0L * PI));
+    }
+    // Signal exhaustion so the public entry point can use its general path.
+    return real.nan;
+}
+
 // Evaluate the tail on the same side of the mean as x. Take its complement
 // only when the caller requested the other side.
 private real betaLargeShapeTail(bool upper)(real x, real a, real b)
@@ -469,7 +521,8 @@ private real betaLargeShapeTail(bool upper)(real x, real a, real b)
     }
     const lambda = reflect ? -displacement : displacement;
     const scale = sqrt(small / (1 + small / large));
-    const tail = lambda / scale <= 10 ? betaLargeShapeCDF(a, b, lambda)
+    const tail = small < betaLargeShapeMinimum ? betaMixedShapeCDF(x, a, b, lambda, scale)
+        : lambda / scale <= 10 ? betaLargeShapeCDF(a, b, lambda)
         : betaLargeShapeOuterCDF(x, a, b, lambda);
     return upper == reflect ? tail : 1 - tail;
 }
@@ -480,8 +533,10 @@ Computes the beta cumulative distribution function (CDF).
 Returns the lower-tail probability $(D P(X <= x)). For finite shapes both at
 least 65,536, a centered expansion evaluates probabilities near the mean and
 a continued fraction evaluates the outer tail. Both use a compensated distance
-from the mean. With a smaller shape below 65,536 the native CDF delegates to
-Phobos; its accuracy can deteriorate for very unequal shapes.
+from the mean. When only one shape reaches 65,536, an adaptive continued
+fraction handles smaller shapes down to 16 (128 for binary128 results).
+Other inputs and unconverged fractions use Phobos, whose accuracy can
+deteriorate for very unequal shapes.
 
 Special values:
 $(TABLE
@@ -509,8 +564,11 @@ T betaCDF(T)(const T x, const T alpha, const T beta)
 {
     import std.mathspecial: betaIncomplete;
 
-    if (useLargeShapeBeta(alpha, beta))
-        return cast(T) betaLargeShapeTail!false(x, alpha, beta);
+    if (useLargeShapeBetaTail(alpha, beta))
+    {
+        const tail = betaLargeShapeTail!false(x, alpha, beta);
+        if (tail >= 0 && tail <= 1) return cast(T) tail;
+    }
     return betaIncomplete(alpha, beta, x);
 }
 
@@ -580,9 +638,8 @@ For small $(D x), forming $(D 1 - x) can discard significant digits. Simply
 subtracting the CDF from one is also inaccurate when the remaining upper tail
 is tiny. For $(D x < 1.0 / 16), $(D alpha <= 1), and $(D beta <= 128), a
 fallback can instead add the probability between $(D x) and an interior
-point to the upper tail starting at that point. When both shapes are finite
-and at least 65,536, the large-shape calculation described in $(LREF betaCDF)
-evaluates the upper tail by reflection for inputs above the mean. Other regimes use
+point to the upper tail starting at that point. In the large-shape regimes
+described in $(LREF betaCDF), the native calculation evaluates the upper tail by reflection for inputs above the mean. Other regimes use
 Phobos's complementary incomplete-beta function, whose accuracy depends on
 the installed Phobos version. Versions without that function use the reflected
 calculation with the subtraction performed in $(D real).
@@ -616,8 +673,11 @@ T betaCCDF(T)(const T x, const T alpha, const T beta)
 {
     static import std.mathspecial;
 
-    if (useLargeShapeBeta(alpha, beta))
-        return cast(T) betaLargeShapeTail!true(x, alpha, beta);
+    if (useLargeShapeBetaTail(alpha, beta))
+    {
+        const tail = betaLargeShapeTail!true(x, alpha, beta);
+        if (tail >= 0 && tail <= 1) return cast(T) tail;
+    }
     if (x < T(0.0625) && alpha <= 1 && beta <= 128)
         return cast(T) betaSmallInputCCDF(x, alpha, beta);
     static if (__traits(hasMember, std.mathspecial, "betaIncompleteCompl"))
@@ -682,6 +742,37 @@ version(mir_stat_test)
     assert(betaCCDF(0.5L, real.max, real.max) == 0.5L);
     assert(betaCDF(0f, float.max, float.max) == 0 && betaCCDF(0f, float.max, float.max) == 1);
     assert(betaCDF(1f, float.max, float.max) == 1 && betaCCDF(1f, float.max, float.max) == 0);
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.math : fabs, nextDown;
+    const threshold = 65536.0;
+    // The last representable smaller shape below the centered expansion.
+    const below = nextDown(threshold);
+    const mean = below / (below + 0x1p52);
+    assert(fabs(betaCDF(mean, below, 0x1p52) - 0.500519456138294699) < 12 * double.epsilon);
+    assert(fabs(betaCCDF(mean, below, 0x1p52) - 0.499480543861705301) < 12 * double.epsilon);
+    static assert(useLargeShapeBetaTail(16f, 65536f));
+    static assert(useLargeShapeBetaTail(65536.0, 16.0));
+    static assert(useLargeShapeBetaTail(16.0L, 65536.0L) == (real.mant_dig <= 64));
+    static assert(useLargeShapeBetaTail(128.0L, 65536.0L));
+    assert(!useLargeShapeBetaTail(nextDown(16.0), threshold));
+    assert(!useLargeShapeBetaTail(below, below));
+
+    // Integer shapes give an independent finite binomial sum for the tail.
+    assert(fabs(betaCDF(0x1p-12, 16.0, threshold) - 0.533630567222694112)
+        < 4 * double.epsilon);
+    const upper = 7.97836670235764718e-37;
+    assert(fabs(betaCCDF(0x1p-9, 16.0, threshold) / upper - 1) < 128 * double.epsilon);
+    assert(fabs(betaCDF(1 - 0x1p-9, threshold, 16.0) / upper - 1) < 128 * double.epsilon);
+
+    const x = 0x1p-9L;
+    assert(fabs(betaCDF(x, 128.0L, 65536.0L)
+        - 0.5205291000064540333546022771317536690103321L) < 16 * real.epsilon);
+    assert(fabs(betaCCDF(x, 128.0L, 65536.0L)
+        - 0.4794708999935459666453977228682463309896679L) < 16 * real.epsilon);
 }
 
 /++
