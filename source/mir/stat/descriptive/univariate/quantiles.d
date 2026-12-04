@@ -563,7 +563,7 @@ Call $(LREF rcWeightedInterquartileRange) to retain that allocation policy and s
 +/
 template weightedInterquartileRange(F, QuantileAlgo algorithm = QuantileAlgo.type1)
     if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm) &&
-        (isFloatingPoint!F || (algorithm == QuantileAlgo.type1 && isIntegral!F)))
+        (isFloatingPoint!F || (selectsObservation!algorithm && isIntegral!F)))
 {
     /++
     Params:
@@ -669,7 +669,7 @@ Returns:
 +/
 template weightedInterquartileRangeAssumeSorted(F, QuantileAlgo algorithm = QuantileAlgo.type1)
     if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm) &&
-        (isFloatingPoint!F || (algorithm == QuantileAlgo.type1 && isIntegral!F)))
+        (isFloatingPoint!F || (selectsObservation!algorithm && isIntegral!F)))
 {
     /// ditto
     F weightedInterquartileRangeAssumeSorted(Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
@@ -1703,7 +1703,7 @@ Types 1 through 9 are the Hyndman-Fan estimators provided by R's `quantile` func
 
 Ordinary quantiles support types 1 through 9 and default to type7.
 Frequency quantiles support types 1 through 9 and default to type7.
-Relative quantiles support types 1, 2, 7, 8 and both Harrell-Davis estimators,
+Relative quantiles support types 1 through 9 and both Harrell-Davis estimators,
 and default to type1. Choose the function according to what the weights represent.
 
 To migrate from `WeightedQuantileAlgo`, use `QuantileAlgo.type1` for
@@ -1846,6 +1846,12 @@ enum QuantileAlgo {
     keep the result monotonic. R's default rank tolerance can give a different
     result just below a boundary. For observations 1 through 10, Mir selects
     2 just below and exactly at p = 0.25, then 3 just above it.
+
+    With unequal relative weights, round the weighted fractional rank to the
+    nearest one-based rank. The transition from k to k+1 is halfway between
+    their normalized cumulative weights. An exact tie selects the even rank.
+    Zero-weight rows are omitted. Equal positive weights use the ordinary
+    represented boundaries above. The inferred result has the observation type.
     +/
     type3,
     /++
@@ -2043,7 +2049,8 @@ unittest
     static assert(!__traits(compiles, frequencyQuantile!(Q.harrellDavis)(data, weights, 0.5)));
 
     static assert(__traits(compiles, weightedQuantile!(Q.type1)(data, weights, 0.5)));
-    static assert(!__traits(compiles, weightedQuantile!(Q.type3)(data, weights, 0.5)));
+    static assert(is(typeof(weightedQuantile!(Q.type3)(data, weights, 0.5)) == int));
+    static assert(!__traits(compiles, weightedQuantile!(Q.type3, RelativeQuantileMethod.akinshin)(data, weights, 0.5)));
 }
 
 /++
@@ -2608,9 +2615,9 @@ unittest
 /++ Method for extending quantile estimators to relative weights. +/
 enum RelativeQuantileMethod
 {
-    /// Use the empirical CDF for types 1 and 2 and Akinshin for continuous estimators.
+    /// Use the empirical CDF for types 1 and 2, fractional rank for type 3, and Akinshin for continuous estimators.
     automatic,
-    /// Interpolate adjacent observations using the fractional rank in cumulative weight.
+    /// Use the rank within a cumulative weight interval to select or interpolate observations.
     fractionalRank,
     /// Use Kish effective sample size for continuous estimators.
     akinshin,
@@ -2618,9 +2625,10 @@ enum RelativeQuantileMethod
 
 private enum validRelativeQuantileMethod(QuantileAlgo algorithm, RelativeQuantileMethod method) =
     validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm) &&
-    (method == RelativeQuantileMethod.automatic || method == RelativeQuantileMethod.akinshin ||
+    (method == RelativeQuantileMethod.automatic ||
+     (method == RelativeQuantileMethod.akinshin && algorithm != QuantileAlgo.type3) ||
      (method == RelativeQuantileMethod.fractionalRank &&
-      (isWeightedInverseCDF!algorithm || isWeightedUniformQuantile!algorithm)));
+      isHyndmanFanQuantile!algorithm));
 
 private enum isWeightedInverseCDF(QuantileAlgo algorithm) =
     algorithm == QuantileAlgo.type1 || algorithm == QuantileAlgo.type2;
@@ -2646,8 +2654,7 @@ private enum isWeightedUniformQuantile(QuantileAlgo algorithm) =
 
 private enum validWeightedQuantileOptions(WeightInterpretation interpretation, QuantileAlgo algorithm) =
     (interpretation == WeightInterpretation.relative &&
-        (isWeightedInverseCDF!algorithm ||
-         isWeightedUniformQuantile!algorithm ||
+        (isHyndmanFanQuantile!algorithm ||
          algorithm == QuantileAlgo.harrellDavis || algorithm == QuantileAlgo.trimmedHarrellDavis)) ||
     (interpretation == WeightInterpretation.frequency && isFrequencyQuantileAlgo!algorithm);
 
@@ -2656,6 +2663,14 @@ private enum weightedQuantileUsesEffectiveSize(WeightInterpretation interpretati
     (algorithm == QuantileAlgo.harrellDavis || algorithm == QuantileAlgo.trimmedHarrellDavis ||
      isWeightedUniformQuantile!algorithm);
 
+private enum needsSecondWeightField(WeightInterpretation interpretation, QuantileAlgo algorithm) =
+    weightedQuantileUsesEffectiveSize!(interpretation, algorithm) ||
+    (interpretation == WeightInterpretation.relative && algorithm == QuantileAlgo.type3);
+
+private enum validRelativeQuantileResult(F, QuantileAlgo algorithm) =
+    algorithm == QuantileAlgo.type1 || isFloatingPoint!F ||
+    (algorithm == QuantileAlgo.type3 && isIntegral!F);
+
 // Counts must also be exact in the floating-point rank calculation.
 static if (real.mant_dig < 64)
     private enum ulong weightedQuantileMaxFrequency = 1UL << real.mant_dig;
@@ -2663,18 +2678,23 @@ else
     private enum ulong weightedQuantileMaxFrequency = ulong.max;
 
 // Algorithms with the same workspace layout can share allocation and sorting code.
-private alias WeightedQuantileEntry(T, WeightInterpretation interpretation, QuantileAlgo algorithm) =
-    WeightedQuantileStorage!(T, interpretation == WeightInterpretation.frequency,
-        weightedQuantileUsesEffectiveSize!(interpretation, algorithm));
+private enum needsIntegralType3Mass(WeightInterpretation interpretation, QuantileAlgo algorithm, Weight) =
+    interpretation == WeightInterpretation.relative && algorithm == QuantileAlgo.type3 &&
+    isIntegral!Weight && Weight.sizeof * 8 > real.mant_dig;
 
-private struct WeightedQuantileStorage(T, bool frequencies, bool effectiveSize)
+private alias WeightedQuantileEntry(T, WeightInterpretation interpretation, QuantileAlgo algorithm, Weight = real) =
+    WeightedQuantileStorage!(T, interpretation == WeightInterpretation.frequency ||
+        needsIntegralType3Mass!(interpretation, algorithm, Weight),
+        needsSecondWeightField!(interpretation, algorithm));
+
+private struct WeightedQuantileStorage(T, bool integralMass, bool secondWeightField)
 {
     T value;
-    static if (frequencies)
+    static if (integralMass)
         ulong cumulative;
     else
         real cumulative;
-    static if (effectiveSize)
+    static if (secondWeightField)
         real upper;
 }
 
@@ -3769,7 +3789,7 @@ private WeightedQuantileInput validateWeightedQuantileInput(WeightInterpretation
     static if (interpretation == WeightInterpretation.frequency) ulong frequencyTotal;
     static if (checkOrder)
     {
-        alias Entry = WeightedQuantileEntry!(Unqual!(DeepElementType!Values), interpretation, algorithm);
+        alias Entry = WeightedQuantileEntry!(Unqual!(DeepElementType!Values), interpretation, algorithm, Weight);
         Entry previous;
     }
     static if (checkPartitions)
@@ -4225,7 +4245,7 @@ private auto accumulateWeightedQuantileWorkspace(
 {
     import mir.ndslice.topology : map;
     scope auto cumulative = workspace.map!"a.cumulative";
-    static if (weightedQuantileUsesEffectiveSize!(interpretation, algorithm))
+    static if (needsSecondWeightField!(interpretation, algorithm))
         return accumulateWeightedQuantileMasses!(interpretation, algorithm, method)(cumulative, maximum, workspace.map!"a.upper");
     else
         return accumulateWeightedQuantileMasses!(interpretation, algorithm, method)(cumulative, maximum);
@@ -4264,8 +4284,8 @@ private bool clampNearMassBoundary(Upper)(scope Upper suffix, real total, real s
 private struct FractionalRankState
 {
     bool equalMass;
-    // When rawMasses is set, the retained positive weights share
-    // the binary unit 2^(minimumExponent - real.mant_dig).
+    // The exact scan uses integer units for integral masses and units of
+    // 2^(minimumExponent - real.mant_dig) for floating-point masses.
     bool rawMasses;
     int minimumExponent;
     int scale;
@@ -4273,10 +4293,54 @@ private struct FractionalRankState
     real guard;
 }
 
+private WeightedQuantileExpansion fractionalMassExpansion(M)(M mass, int scale)
+{
+    static if (isIntegral!M)
+    {
+        // Both 32-bit pieces are exactly representable on binary64 targets.
+        const bits = cast(ulong) mass;
+        return WeightedQuantileExpansion.normalized(cast(real)(bits >> 32) * 0x1p32L, cast(uint)bits);
+    }
+    else
+    {
+        import std.math : ldexp;
+        return WeightedQuantileExpansion(ldexp(mass, scale));
+    }
+}
+
+private FractionalRankState indexRawFractionalMasses(Cumulative, Upper)(
+    scope Cumulative cumulativeWeights, scope Upper upperWeights, int minimumExponent, int scale)
+{
+    // Each pair of spare fields holds both words of its ending prefix.
+    WeightedQuantileExpansion sum;
+    foreach (i; 0 .. cumulativeWeights.length)
+    {
+        sum = sum + fractionalMassExpansion(cumulativeWeights[i], scale);
+        if (i & 1)
+        {
+            upperWeights[i - 1] = sum.hi;
+            upperWeights[i] = sum.lo;
+        }
+    }
+    // See the error budget in design/quantile-selection.md.
+    const guard = 65536.0L * (cast(real)cumulativeWeights.length + 1) *
+        (real.epsilon * real.epsilon * sum.hi + real.min_normal);
+    return FractionalRankState(false, true, minimumExponent, scale, sum, guard);
+}
+
 private auto accumulateWeightedQuantileMasses(WeightInterpretation interpretation, QuantileAlgo algorithm,
     RelativeQuantileMethod method = RelativeQuantileMethod.automatic, Cumulative, Upper = typeof(null))(scope Cumulative cumulativeWeights, real maximum, scope Upper upperWeights = Upper.init)
 {
-    static if (method == RelativeQuantileMethod.fractionalRank && isWeightedUniformQuantile!algorithm)
+    static if (needsIntegralType3Mass!(interpretation, algorithm, typeof(cumulativeWeights[0])))
+    {
+        const first = cumulativeWeights[0];
+        foreach (i; 1 .. cumulativeWeights.length)
+            if (cumulativeWeights[i] != first)
+                return indexRawFractionalMasses(cumulativeWeights, upperWeights, 0, 0);
+        return FractionalRankState(true);
+    }
+    else static if (interpretation == WeightInterpretation.relative && (algorithm == QuantileAlgo.type3 ||
+        (method == RelativeQuantileMethod.fractionalRank && isWeightedUniformQuantile!algorithm)))
     {
         import std.math : frexp, ldexp;
         int exponent;
@@ -4287,25 +4351,12 @@ private auto accumulateWeightedQuantileMasses(WeightInterpretation interpretatio
         if (minimum == maximum) return FractionalRankState(true);
         // When a row is below an ulp of the possible total, keep its raw
         // mass. A lost prefix increment can move an estimate by a whole rank.
-        if (minimum / maximum <= real.epsilon * cumulativeWeights.length)
+        // Type 3 needs the original masses to distinguish an exact tie.
+        if (algorithm == QuantileAlgo.type3 || minimum / maximum <= real.epsilon * cumulativeWeights.length)
         {
             int minimumExponent;
             frexp(minimum, minimumExponent);
-            // Each pair of spare fields holds both words of its ending prefix.
-            WeightedQuantileExpansion sum;
-            foreach (i; 0 .. cumulativeWeights.length)
-            {
-                sum = sum + WeightedQuantileExpansion(ldexp(cumulativeWeights[i], 1 - exponent));
-                if (i & 1)
-                {
-                    upperWeights[i - 1] = sum.hi;
-                    upperWeights[i] = sum.lo;
-                }
-            }
-            // See the error budget in design/quantile-selection.md.
-            const guard = 65536.0L * (cast(real)cumulativeWeights.length + 1) *
-                (real.epsilon * real.epsilon * sum.hi + real.min_normal);
-            return FractionalRankState(false, true, minimumExponent, 1 - exponent, sum, guard);
+            return indexRawFractionalMasses(cumulativeWeights, upperWeights, minimumExponent, 1 - exponent);
         }
         WeightedQuantileExpansion prefix;
         foreach (i; 0 .. cumulativeWeights.length)
@@ -4474,11 +4525,16 @@ private F rawFractionalRankQuantileAt(F, QuantileAlgo algorithm, Workspace, P)(
     }
     Mass units(size_t row)
     {
-        int exponent;
-        Mass result;
-        result = significand(workspace[row].cumulative, exponent);
-        result <<= exponent - minimumExponent;
-        return result;
+        static if (isIntegral!(typeof(workspace[row].cumulative)))
+            return Mass(cast(ulong) workspace[row].cumulative);
+        else
+        {
+            int exponent;
+            Mass result;
+            result = significand(workspace[row].cumulative, exponent);
+            result <<= exponent - minimumExponent;
+            return result;
+        }
     }
 
     int probabilityExponent;
@@ -4503,6 +4559,23 @@ private F rawFractionalRankQuantileAt(F, QuantileAlgo algorithm, Workspace, P)(
         width <<= shift;
     }
 
+    static if (algorithm == QuantileAlgo.type3)
+    {
+        remaining <<= 1;
+        // row and row+1 are the adjacent one-based ranks. Clamp rank zero.
+        if (row && (remaining < width || (remaining == width && !(row & 1)))) --row;
+        return cast(F)workspace[row].value;
+    }
+    else
+        return interpolateRawFractionalRank!(F, algorithm)(workspace, row, remaining, width, mass, numerator);
+}
+
+private F interpolateRawFractionalRank(F, QuantileAlgo algorithm, Workspace, Mass, Numerator)(
+    scope Workspace workspace, size_t row, ref Mass remaining, ref Mass width,
+    ref Mass mass, const ref Numerator numerator)
+{
+    import std.math : ldexp;
+    const last = workspace.length - 1;
     // Express the ordinary offset as (base + slope*p) / denominator.
     enum denominator = uniformRankDenominator!algorithm;
     enum base = uniformRankEnd!algorithm(0, 1, 0, false);
@@ -4588,14 +4661,13 @@ private F fractionalRankQuantileAt(F, QuantileAlgo algorithm, bool guarded = fal
         E result;
         static if (guarded)
         {
-            import std.math : ldexp;
             const end = (i + 1) & ~size_t(1);
             if (end)
             {
                 result.hi = workspace[end - 2].upper;
                 result.lo = workspace[end - 1].upper;
             }
-            if (!(i & 1)) result = result + E(ldexp(workspace[i].cumulative, state.scale));
+            if (!(i & 1)) result = result + fractionalMassExpansion(workspace[i].cumulative, state.scale);
         }
         else
         {
@@ -4611,22 +4683,52 @@ private F fractionalRankQuantileAt(F, QuantileAlgo algorithm, bool guarded = fal
     while (low < high)
     {
         const mid = low + (high - low) / 2;
-        if (prefix(mid) < target) low = mid + 1;
-        else high = mid;
+        static if (algorithm == QuantileAlgo.type3)
+        {
+            // The transition after this row is halfway between its cumulative
+            // mass and the next one. Compare in mass units without dividing.
+            static assert(guarded);
+            const distance = (target - prefix(mid)) - (prefix(mid + 1) - target);
+            if (fabs(distance.value) <= state.guard)
+                return rawFractionalRankQuantileAt!(F, algorithm)(workspace, probability, state.minimumExponent);
+            if (distance > E(0)) low = mid + 1;
+            else high = mid;
+        }
+        else
+        {
+            if (prefix(mid) < target) low = mid + 1;
+            else high = mid;
+        }
     }
-    const before = low ? prefix(low - 1) : E(0);
-    const mass = prefix(low) - before;
-    static if (guarded)
+    static if (algorithm == QuantileAlgo.type3)
+        return cast(F)workspace[low].value;
+    else
     {
-        if ((target - before).value <= state.guard || (prefix(low) - target).value <= state.guard)
-            return rawFractionalRankQuantileAt!(F, algorithm)(workspace, probability, state.minimumExponent);
+        const before = low ? prefix(low - 1) : E(0);
+        const displacement = target - before;
+        const through = prefix(low);
+        static if (guarded)
+            if (displacement.value <= state.guard || (through - target).value <= state.guard)
+                return rawFractionalRankQuantileAt!(F, algorithm)(workspace, probability, state.minimumExponent);
+        return interpolateIndexedFractionalRank!(F, algorithm, guarded)(workspace, probability,
+            state, low, displacement, through - before);
     }
+}
+
+private F interpolateIndexedFractionalRank(F, QuantileAlgo algorithm, bool guarded, Workspace, P)(
+    scope Workspace workspace, P probability, const ref FractionalRankState state,
+    size_t low, WeightedQuantileExpansion displacement, WeightedQuantileExpansion mass)
+{
+    import std.math : fabs;
+    alias E = WeightedQuantileExpansion;
+    const p = E(probability);
+    const last = workspace.length - 1;
     if (mass <= E(0)) return cast(F)workspace[low].value;
     // h = low + (target - before) / mass + m. Form the local
     // numerator without rounding away the fraction against a large row index.
     const denominator = E(uniformRankDenominator!algorithm);
     const width = mass * denominator;
-    auto right = (target - before) * denominator + uniformRankEnd!algorithm(E(0), mass, p, false);
+    auto right = displacement * denominator + uniformRankEnd!algorithm(E(0), mass, p, false);
     static if (guarded)
         if (fabs((right - width).value) <= state.guard)
             return rawFractionalRankQuantileAt!(F, algorithm)(workspace, probability, state.minimumExponent);
@@ -4672,13 +4774,13 @@ private F fractionalRankQuantileAt(F, QuantileAlgo algorithm, bool guarded = fal
     return interpolateQuantile!F(workspace[lower + 1].value, workspace[lower].value, left.value / width.value);
 }
 
-private F preparedWeightedQuantileAt(F, WeightInterpretation interpretation, QuantileAlgo algorithm, RelativeQuantileMethod method = RelativeQuantileMethod.automatic, Workspace, P, State)(
+private F preparedWeightedQuantileAt(F, WeightInterpretation interpretation, QuantileAlgo algorithm, Workspace, P, State)(
     scope Workspace workspace, P probability, const ref State state)
 {
     static if (interpretation == WeightInterpretation.relative &&
-        isWeightedUniformQuantile!algorithm)
+        (algorithm == QuantileAlgo.type3 || isWeightedUniformQuantile!algorithm))
     {
-        static if (method == RelativeQuantileMethod.fractionalRank)
+        static if (is(State == FractionalRankState))
             const equalMass = state.equalMass;
         else
             const equalMass = state.uniform == UniformQuantileStorage.equalMass;
@@ -4691,7 +4793,9 @@ private F preparedWeightedQuantileAt(F, WeightInterpretation interpretation, Qua
             if (ranks.lower == ranks.upper) return cast(F)workspace[ranks.lower].value;
             return interpolateQuantile!F(workspace[ranks.lower].value, workspace[ranks.upper].value, ranks.fraction);
         }
-        static if (method == RelativeQuantileMethod.fractionalRank)
+        static if (algorithm == QuantileAlgo.type3)
+            return fractionalRankQuantileAt!(F, algorithm, true)(workspace, probability, state);
+        else static if (is(State == FractionalRankState))
         {
             if (state.rawMasses)
                 return fractionalRankQuantileAt!(F, algorithm, true)(workspace, probability, state);
@@ -4705,7 +4809,7 @@ private F preparedWeightedQuantileAt(F, WeightInterpretation interpretation, Qua
                 return compensatedWeightedUniformAt!(F, algorithm)(workspace, probability, state.total, state.squares);
         }
     }
-    static if (!(method == RelativeQuantileMethod.fractionalRank && isWeightedUniformQuantile!algorithm))
+    static if (!is(State == FractionalRankState))
         return weightedQuantileAt!(F, interpretation, algorithm)(workspace, probability, state.effectiveSize);
 }
 
@@ -4751,7 +4855,7 @@ private auto allocatedWeightedQuantile(F, WeightInterpretation interpretation, Q
         enum checkOrderBeforeAllocation = false;
     const input = validateWeightedQuantileInput!(interpretation, algorithm, checkOrderBeforeAllocation)(
         values.lightScope, masses.lightScope);
-    alias Entry = WeightedQuantileEntry!(Element, interpretation, algorithm);
+    alias Entry = WeightedQuantileEntry!(Element, interpretation, algorithm, Weight);
     auto scratch = allocateQuantiles!(Entry, allocation)(context, input.count);
     static if (allocation == QuantileAllocation.custom)
         scope(exit) releaseQuantiles(context, scratch);
@@ -4805,7 +4909,7 @@ private auto allocatedWeightedQuantile(F, WeightInterpretation interpretation, Q
         static if (selectBatch)
             if (batch.ready)
                 return batch.values[0];
-        return preparedWeightedQuantileAt!(F, interpretation, algorithm, method)(workspace, probabilities, state);
+        return preparedWeightedQuantileAt!(F, interpretation, algorithm)(workspace, probabilities, state);
     }
     else
     {
@@ -4830,7 +4934,7 @@ private auto allocatedWeightedQuantile(F, WeightInterpretation interpretation, Q
                 return result;
             }
         foreach (i; 0 .. levels.length)
-            result[i] = preparedWeightedQuantileAt!(F, interpretation, algorithm, method)(workspace, levels[i], state);
+            result[i] = preparedWeightedQuantileAt!(F, interpretation, algorithm)(workspace, levels[i], state);
         return result;
     }
 }
@@ -5041,11 +5145,11 @@ These requirements are checked with assertions.
 
 Inputs are never modified. A scalar probability returns a scalar. A probability
 array/slice or multiple probabilities returns an owning slice. Omitting
-probabilities requests $(TT [0, 0.25, 0.5, 0.75, 1]). For type1 the inferred
+probabilities requests $(TT [0, 0.25, 0.5, 0.75, 1]). For types 1 and 3 the inferred
 output type is the unqualified observation type, including integral types.
 All other algorithms promote integral observations to double and preserve
 floating observation types. An explicit F selects the result type; algorithms
-other than type1 require a floating-point F.
+other than types 1 and 3 require a floating-point F.
 
 With relative interpretation, the mathematical result is invariant to positive
 rescaling of all weights. Frequency interpretation uses exact cumulative integer counts and the total frequency as sample size.
@@ -5073,11 +5177,11 @@ $(TT O(n log n + k log n)) time. Harrell-Davis takes
 $(TT O(n log n + k*n)) time, including beta CDF evaluations, and reuses effective
 sample size and cumulative masses across probabilities. Trimmed Harrell-Davis
 adds a bounded interval search per probability and skips excluded intervals.
-Fractional-rank types 4 through 9 usually take $(TT O(log n)) per query after preparation.
-When the ratio of smallest to largest positive weight is at most $(TT n * real.epsilon)
-for $(TT n) positive rows, a query scans the retained weights in exact binary units
-to distinguish cumulative boundaries. This takes $(TT O(n)) time per query and
-uses bounded stack storage. Both paths interpolate at most two observations.
+Fractional-rank types 3 through 9 usually take $(TT O(log n)) per query after preparation.
+Type 3 retains unequal raw weights so an ambiguous midpoint can be compared exactly.
+Types 4 through 9 retain raw weights when the smallest-to-largest positive weight
+ratio is at most $(TT n * real.epsilon) for $(TT n) positive rows. A query that
+needs the exact scan takes $(TT O(n)) time and uses bounded stack storage.
 Akinshin types 4 through 9 take $(TT O(n log n + k*n)) time, using
 arithmetic interval overlaps without beta evaluations or a root search.
 All algorithms use $(TT O(n + k)) storage. Scratch storage is needed even for a scalar result.
@@ -5089,7 +5193,7 @@ probability tails to reduce cancellation. Computed negative coefficients are
 clipped to zero and the coefficient sum is normalized to correct roundoff.
 Values are scaled during accumulation to avoid overflow; roundoff outside the
 input range is clamped.
-Relative types 4 through 9 use compensated interval arithmetic when the smallest
+Akinshin types 4 through 9 use compensated interval arithmetic when the smallest
 positive weight divided by the largest is less than sqrt(real.epsilon). This
 threshold is a dispatch heuristic, not an error bound. Equal positive weights
 use ordinary ranks in the query precision. Preparation also selects compensated evaluation when a limiting window edge
@@ -5106,14 +5210,14 @@ These safeguards do not guarantee uniform accuracy in extreme beta tails.
 Params:
     F = explicit result type; inferred from observations when omitted
     algorithm = type1 by default
-    method = relative estimation method (automatic by default). Types 4 through 9 use
+    method = relative estimation method (automatic by default). Type 3 uses fractional rank. Types 4 through 9 use
         Akinshin by default. Select fractionalRank to interpolate adjacent observations.
 See_also:
     $(LREF QuantileAlgo), $(LREF rcWeightedQuantile), $(LREF makeWeightedQuantile)
 +/
 template weightedQuantile(F, QuantileAlgo algorithm = QuantileAlgo.type1,
     RelativeQuantileMethod method = RelativeQuantileMethod.automatic)
-    if (!is(F : RelativeQuantileMethod) && validRelativeQuantileMethod!(algorithm, method) && (algorithm == QuantileAlgo.type1 || isFloatingPoint!F))
+    if (!is(F : RelativeQuantileMethod) && validRelativeQuantileMethod!(algorithm, method) && validRelativeQuantileResult!(F, algorithm))
 {
     /++
     Params:
@@ -5327,6 +5431,99 @@ version(mir_stat_test) @safe pure nothrow @nogc unittest
     assert(result == [5.625, 20, 34.375]);
 }
 
+/// Return an observed value at a relative-weight nearest-even rank.
+version(mir_stat_test) @safe pure nothrow @nogc unittest
+{
+    const int[3] x = [0, 10, 20], weights = [1, 2, 1];
+    // At p = 0.5 and 0.875, fractional ranks 1.5 and 2.5 both select rank 2.
+    assert(rcWeightedQuantile!(QuantileAlgo.type3)(x, weights, 0.5) == 10);
+    assert(rcWeightedQuantile!(QuantileAlgo.type3)(x, weights, 0.875) == 10);
+}
+
+version(mir_stat_test) @safe pure nothrow @nogc unittest
+{
+    import std.math : nextDown, nextUp;
+    alias A = QuantileAlgo;
+    alias M = RelativeQuantileMethod;
+    const long[4] x = [long.max - 20, 0, long.max - 10, long.max];
+    const int[4] w = [1, 0, 2, 1];
+    const double[8] levels = [0, nextDown(0.5), 0.5, nextUp(0.5),
+        nextDown(0.875), 0.875, nextUp(0.875), 1];
+    const long[8] expected = [x[0], x[0], x[2], x[2], x[2], x[2], x[3], x[3]];
+    auto rows = assumeWeightedSorted(x[], w[]);
+    real[weightedQuantileScratchLength!(A.type3)(4, 3)] scratch;
+    long[8] results;
+    weightedQuantileAssumeSortedInto!(A.type3, M.fractionalRank)(rows, levels, results, scratch);
+    assert(results == expected);
+    const int[4] scaled = [13, 0, 26, 13];
+    foreach (i, p; levels)
+        assert(rcWeightedQuantile!(A.type3)(x, scaled, p) == expected[i]);
+}
+
+version(mir_stat_test) @safe pure nothrow @nogc unittest
+{
+    enum a = QuantileAlgo.type3;
+    const ulong large = 1UL << 53;
+    const int[2] values = [10, 20];
+    const double[1] levels = [0.75];
+    int[1] output;
+    real[weightedQuantileScratchLength!a(5, 2)] scratch;
+    foreach (lowFirst; [false, true])
+    {
+        ulong[2] weights = [large + !lowFirst, large + lowFirst];
+        const expected = lowFirst ? 20 : 10;
+        assert(rcWeightedQuantile!a(values, weights, levels[0]) == expected);
+        int[5] sparse = [9, 10, 13, 20, 0];
+        ulong[5] masses = [0, weights[0], 0, weights[1], 0];
+        weightedQuantileAssumeSortedInto!a(sparse, masses, levels, output, scratch);
+        assert(output[0] == expected);
+        weightedQuantileSortFirstInto!a(sparse, masses, levels, output, scratch);
+        assert(output[0] == expected);
+    }
+    // The midpoint is exact, but the total exceeds ulong.max.
+    const ulong edge = (1UL << 62) + 1;
+    const ulong[3] wide = [edge, 2 * edge + 1, edge];
+    const int[3] x = [10, 20, 30];
+    const double[1] half = [0.5];
+    assert(rcWeightedQuantile!a(x, wide, half[0]) == 20);
+    real[weightedQuantileScratchLength!a(3, 3)] tieScratch;
+    weightedQuantileAssumeSortedInto!a(x, wide, half, output, tieScratch);
+    assert(output[0] == 20);
+}
+
+version(mir_stat_test) @safe pure nothrow @nogc unittest
+{
+    import std.math : nextDown, nextUp;
+    alias A = QuantileAlgo;
+    const int[3] x = [0, 10, 20], equal = [3, 3, 3];
+    // The second ordinary half-rank is represented in the query precision.
+    const knot = 2.5 / 3;
+    foreach (p; [nextDown(knot), knot, nextUp(knot)])
+        assert(rcWeightedQuantile!(A.type3)(x, equal, p) == rcquantile!(A.type3)(x, p));
+
+    // A tiny middle mass straddles p=0.5. Its exact midpoint selects rank 2.
+    const int[5] values = [0, 10, 20, 30, 40];
+    const real tiny = 0x1p-200L;
+    const real[5] weights = [1, 0x1p-80L, tiny, 0x1p-80L, 1];
+    assert(rcWeightedQuantile!(A.type3)(values, weights, 0.5) == 10);
+    assert(rcWeightedQuantile!(A.type3)(values, weights, nextUp(0.5)) == 30);
+    // Equal observations are ordered by weight even when the input is permuted.
+    const int[3] tied = [0, 10, 10], first = [1, 1, 2], second = [1, 2, 1];
+    assert(rcWeightedQuantile!(A.type3)(tied, first, 0.4375) == 10);
+    assert(rcWeightedQuantile!(A.type3)(tied, second, 0.4375) == 10);
+}
+
+version(mir_stat_test) @safe pure nothrow @nogc unittest
+{
+    enum a = QuantileAlgo.type3;
+    const long[3] x = [long.max - 2, long.max - 1, long.max];
+    const int[3] weights = [1, 2, 1];
+    assert(rcWeightedInterquartileRange!a(x, weights) == 1);
+    const long[3] wide = [0, long.max - 1, long.max];
+    const int[3] rightHeavy = [1, 1, 2];
+    assert(rcWeightedMedianAbsoluteDeviation!a(wide, rightHeavy) == 1);
+}
+
 private auto dispatchSortedWeightedQuantile(F, WeightInterpretation interpretation, QuantileAlgo algorithm,
     QuantileAllocation allocation, WeightedQuantilePreparation preparation = WeightedQuantilePreparation.assumeSorted,
     RelativeQuantileMethod method = RelativeQuantileMethod.automatic, Context, Data, Weights, P...)(ref Context context, scope auto ref Data data,
@@ -5414,7 +5611,7 @@ Returns:
 template weightedQuantileSortFirst(F = void, QuantileAlgo algorithm = QuantileAlgo.type1,
     RelativeQuantileMethod method = RelativeQuantileMethod.automatic)
     if (!is(F : RelativeQuantileMethod) && validRelativeQuantileMethod!(algorithm, method) &&
-        (is(F == void) || algorithm == QuantileAlgo.type1 || isFloatingPoint!F))
+        (is(F == void) || validRelativeQuantileResult!(F, algorithm)))
 {
     /// ditto
     auto weightedQuantileSortFirst(Data, Weights, P...)(
@@ -5566,7 +5763,7 @@ Returns:
 template rcWeightedQuantileSortFirst(F = void, QuantileAlgo algorithm = QuantileAlgo.type1,
     RelativeQuantileMethod method = RelativeQuantileMethod.automatic)
     if (!is(F : RelativeQuantileMethod) && validRelativeQuantileMethod!(algorithm, method) &&
-        (is(F == void) || algorithm == QuantileAlgo.type1 || isFloatingPoint!F))
+        (is(F == void) || validRelativeQuantileResult!(F, algorithm)))
 {
     /// ditto
     auto rcWeightedQuantileSortFirst(Data, Weights, P...)(
@@ -5682,7 +5879,7 @@ Returns:
 template makeWeightedQuantileSortFirst(F = void, QuantileAlgo algorithm = QuantileAlgo.type1,
     RelativeQuantileMethod method = RelativeQuantileMethod.automatic)
     if (!is(F : RelativeQuantileMethod) && validRelativeQuantileMethod!(algorithm, method) &&
-        (is(F == void) || algorithm == QuantileAlgo.type1 || isFloatingPoint!F))
+        (is(F == void) || validRelativeQuantileResult!(F, algorithm)))
 {
     /// ditto
     auto makeWeightedQuantileSortFirst(Allocator, Data, Weights, P...)(
@@ -5804,7 +6001,7 @@ order alone; the caller also guarantees the weight order within ties.
 Params:
     method = relative estimation method, as for $(LREF weightedQuantile); defaults to automatic
     F = optional numeric result type. Defaults to the observation type for
-        type1 and otherwise promotes integral observations to double and preserves floating-point types.
+        types 1 and 3. Other estimators promote integral observations to double and preserve floating-point types.
     algorithm = weighted estimator, default type1
     data = one-dimensional array or Mir slice. Positive-weight observations
         must be finite and ascending. A default ascending Phobos SortedRange
@@ -5823,7 +6020,7 @@ Returns:
 template weightedQuantileAssumeSorted(F, QuantileAlgo algorithm = QuantileAlgo.type1,
     RelativeQuantileMethod method = RelativeQuantileMethod.automatic)
     if (!is(F : RelativeQuantileMethod) && !is(F == void) && validRelativeQuantileMethod!(algorithm, method) &&
-        (algorithm == QuantileAlgo.type1 || isFloatingPoint!F))
+        validRelativeQuantileResult!(F, algorithm))
 {
     /// ditto
     auto weightedQuantileAssumeSorted(Data, Weights, P...)(
@@ -6037,7 +6234,7 @@ private template quantileScratchLengthImpl(WeightInterpretation interpretation =
     size_t quantileScratchLengthImpl(size_t rows, size_t positiveRows) @safe pure nothrow @nogc
     {
         alias Mass = WeightedMass!interpretation;
-        enum sums = 1 + weightedQuantileUsesEffectiveSize!(interpretation, algorithm);
+        enum sums = 1 + needsSecondWeightField!(interpretation, algorithm);
         assert(positiveRows <= rows);
         const fields = sums + (rows - positiveRows <= 2 ? 0 : weightedRowIndexWords!Mass(rows));
         if (positiveRows > size_t.max / fields)
@@ -6070,7 +6267,7 @@ version(mir_stat_test) @system unittest
     assertThrown!OutOfMemoryError(required(limit + 1));
 }
 
-private struct BorrowedWeightedRows(Values, Mass, bool withUpper)
+private struct BorrowedWeightedRows(Values, Mass, bool withUpper, SourceWeights = void)
 {
     Values values;
     Mass[] cumulative;
@@ -6109,13 +6306,28 @@ private struct BorrowedWeightedRows(Values, Mass, bool withUpper)
         return row;
     }
 
+    static if (!is(SourceWeights == void))
+    {
+        SourceWeights sourceWeights;
+        // Present the positive rows in the same logical order as the observations.
+        struct PositiveWeights
+        {
+            BorrowedWeightedRows rows;
+            size_t length() const { return rows.length; }
+            auto opIndex(size_t i) { return rows.sourceWeights[rows.sourceRow(i)]; }
+        }
+    }
+
     private struct Row
     {
         BorrowedWeightedRows rows;
         size_t index;
 
         @property auto value() { return rows.values[rows.sourceRow(index)]; }
-        @property Mass cumulative() { return rows.cumulative[index]; }
+        static if (is(SourceWeights == void))
+            @property Mass cumulative() { return rows.cumulative[index]; }
+        else
+            @property auto cumulative() { return rows.sourceWeights[rows.sourceRow(index)]; }
         static if (withUpper)
             @property Mass upper() { return rows.upper[index]; }
     }
@@ -6212,16 +6424,20 @@ private void weightedQuantileIntoImpl(WeightInterpretation interpretation, Quant
     const count = input.count;
     const needed = quantileScratchLengthImpl!(interpretation, algorithm)(sortFirst ? count : values.length, count);
     assert(scratch.length >= needed, "Insufficient weighted quantile scratch");
-    enum withUpper = weightedQuantileUsesEffectiveSize!(interpretation, algorithm);
-    scope auto workspace = BorrowedWeightedRows!(typeof(values.lightScope), Mass, withUpper)(
+    enum withUpper = needsSecondWeightField!(interpretation, algorithm);
+    enum wideType3 = needsIntegralType3Mass!(interpretation, algorithm, DeepElementType!(typeof(masses)));
+    static if (wideType3) alias SourceWeights = typeof(masses.lightScope);
+    else alias SourceWeights = void;
+    scope auto workspace = BorrowedWeightedRows!(typeof(values.lightScope), Mass, withUpper, SourceWeights)(
         values.lightScope, scratch[0 .. count]);
     static if (withUpper)
         workspace.upper = scratch[count .. 2 * count];
     static if (sortFirst)
     {
         orderPositiveWeightedRows(values.lightScope, masses.lightScope);
-        foreach (i; 0 .. count)
-            workspace.cumulative[i] = cast(Mass) masses[i];
+        static if (!wideType3)
+            foreach (i; 0 .. count)
+                workspace.cumulative[i] = cast(Mass) masses[i];
     }
     else
     {
@@ -6231,11 +6447,14 @@ private void weightedQuantileIntoImpl(WeightInterpretation interpretation, Quant
             if (masses[i] > 0)
             {
                 const mass = cast(Mass) masses[i];
-                assert(!k || values[previous] < values[i] ||
+                static if (wideType3)
+                    assert(!k || !weightedRowLess(values[i], masses[i], values[previous], masses[previous]),
+                        "Expected ascending observations and ascending weights within ties");
+                else assert(!k || values[previous] < values[i] ||
                     (values[previous] == values[i] && workspace.cumulative[k - 1] <= mass),
                     "Expected ascending observations and ascending weights within ties");
                 previous = i;
-                workspace.cumulative[k] = mass;
+                static if (!wideType3) workspace.cumulative[k] = mass;
                 workspace.recordSourceRow(k, i);
                 ++k;
             }
@@ -6245,14 +6464,20 @@ private void weightedQuantileIntoImpl(WeightInterpretation interpretation, Quant
                 else workspace.secondSkippedRank = k;
             }
     }
-    static if (withUpper)
+    static if (wideType3)
+    {
+        workspace.sourceWeights = masses.lightScope;
+        const state = accumulateWeightedQuantileMasses!(interpretation, algorithm, method)(
+            typeof(workspace).PositiveWeights(workspace), input.maximum, workspace.upper.sliced);
+    }
+    else static if (withUpper)
         const state = accumulateWeightedQuantileMasses!(interpretation, algorithm, method)(
             workspace.cumulative.sliced, input.maximum, workspace.upper.sliced);
     else
         const state = accumulateWeightedQuantileMasses!(interpretation, algorithm, method)(
             workspace.cumulative.sliced, input.maximum);
     foreach (i; 0 .. levels.length)
-        destination[i] = preparedWeightedQuantileAt!(F, interpretation, algorithm, method)(workspace, levels[i], state);
+        destination[i] = preparedWeightedQuantileAt!(F, interpretation, algorithm)(workspace, levels[i], state);
 }
 
 /++ Write expanded-sample quantiles after sorting observation/count pairs in place.
@@ -6956,7 +7181,7 @@ Params:
 +/
 template rcWeightedQuantile(F, QuantileAlgo algorithm = QuantileAlgo.type1,
     RelativeQuantileMethod method = RelativeQuantileMethod.automatic)
-    if (!is(F : RelativeQuantileMethod) && validRelativeQuantileMethod!(algorithm, method) && (algorithm == QuantileAlgo.type1 || isFloatingPoint!F))
+    if (!is(F : RelativeQuantileMethod) && validRelativeQuantileMethod!(algorithm, method) && validRelativeQuantileResult!(F, algorithm))
 {
     /++
     Params:
@@ -7180,7 +7405,7 @@ Returns:
 template rcWeightedQuantileAssumeSorted(F, QuantileAlgo algorithm = QuantileAlgo.type1,
     RelativeQuantileMethod method = RelativeQuantileMethod.automatic)
     if (!is(F : RelativeQuantileMethod) && !is(F == void) && validRelativeQuantileMethod!(algorithm, method) &&
-        (algorithm == QuantileAlgo.type1 || isFloatingPoint!F))
+        validRelativeQuantileResult!(F, algorithm))
 {
     /// ditto
     auto rcWeightedQuantileAssumeSorted(Data, Weights, P...)(
@@ -7327,7 +7552,7 @@ Params:
 +/
 template makeWeightedQuantile(F, QuantileAlgo algorithm = QuantileAlgo.type1,
     RelativeQuantileMethod method = RelativeQuantileMethod.automatic)
-    if (!is(F : RelativeQuantileMethod) && validRelativeQuantileMethod!(algorithm, method) && (algorithm == QuantileAlgo.type1 || isFloatingPoint!F))
+    if (!is(F : RelativeQuantileMethod) && validRelativeQuantileMethod!(algorithm, method) && validRelativeQuantileResult!(F, algorithm))
 {
     /++
     Params:
@@ -8550,7 +8775,7 @@ Returns:
 template makeWeightedQuantileAssumeSorted(F, QuantileAlgo algorithm = QuantileAlgo.type1,
     RelativeQuantileMethod method = RelativeQuantileMethod.automatic)
     if (!is(F : RelativeQuantileMethod) && !is(F == void) && validRelativeQuantileMethod!(algorithm, method) &&
-        (algorithm == QuantileAlgo.type1 || isFloatingPoint!F))
+        validRelativeQuantileResult!(F, algorithm))
 {
     /// ditto
     auto makeWeightedQuantileAssumeSorted(Allocator, Data, Weights, P...)(
@@ -12005,7 +12230,7 @@ Omitting probabilities returns the minimum, quartiles, and maximum using
 
 $(H4 Choosing a weighted counterpart)
 
-With equal positive relative weights, types 1, 2, 7 and 8 have the same
+With equal positive relative weights, types 1 through 9 have the same
 mathematical definition as their ordinary counterparts.
 
 Weighted quantiles with relative weights default to `type1`. Select
@@ -14845,7 +15070,7 @@ private F allocatedWeightedSpread(F, WeightInterpretation interpretation, Quanti
             context, weights, data, probabilities);
         return quantileSpreadFromParts!(F, real)(quartiles[0], quartiles[1]);
     }
-    else static if (algorithm == QuantileAlgo.type1 && isIntegral!Element)
+    else static if (selectsObservation!algorithm && isIntegral!Element)
     {
         auto quartiles = allocatedWeightedQuantile!(Element, interpretation, algorithm, allocation, 2, preparation)(
             context, weights, data, probabilities);
@@ -14924,7 +15149,7 @@ $(UL
     $(LI $(LREF rcFrequencyInterquartileRange) with types 1 through 9 (default type7) uses
         whole-number occurrence counts and the corresponding expanded-sample
         quantile convention. Rescaling counts changes the sample.)
-    $(LI For the six supported relative estimators, scaling
+    $(LI For relative estimators, scaling
         all weights by a common positive factor leaves the mathematical result
         unchanged. See $(LREF QuantileAlgo) for their definitions.)
 )
@@ -14938,7 +15163,7 @@ storage as in $(LREF rcWeightedQuantile). Input requirements, zero-weight
 exclusion, weight validation, and algorithm-specific limits follow
 $(LREF weightedQuantile). Only one-dimensional inputs are supported.
 
-For type1 with integral observations, subtract selected observations
+For types 1 and 3 with integral observations, subtract selected observations
 before conversion to preserve small differences at large offsets. An integral
 result must fit the result type. Other cases use real intermediates and convert
 the final difference to the result type. Interpolated quartiles are still
@@ -14951,7 +15176,7 @@ Params:
 +/
 template rcWeightedInterquartileRange(F, QuantileAlgo algorithm = QuantileAlgo.type1)
     if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm) &&
-        (isFloatingPoint!F || (algorithm == QuantileAlgo.type1 && isIntegral!F)))
+        (isFloatingPoint!F || (selectsObservation!algorithm && isIntegral!F)))
 {
     /++
     Params:
@@ -15756,7 +15981,7 @@ Params:
 +/
 template makeWeightedInterquartileRange(F, QuantileAlgo algorithm = QuantileAlgo.type1)
     if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm) &&
-        (isFloatingPoint!F || (algorithm == QuantileAlgo.type1 && isIntegral!F)))
+        (isFloatingPoint!F || (selectsObservation!algorithm && isIntegral!F)))
 {
     /++
     Params:
@@ -16493,7 +16718,7 @@ private meanType!F allocatedWeightedMAD(F, WeightInterpretation interpretation, 
         foreach (i; 0 .. values.length)
             if (masses[i] > 0)
                 offsets[i] = cast(ulong) values[i] - cast(ulong) anchor;
-        static if (algorithm == QuantileAlgo.type1)
+        static if (selectsObservation!algorithm)
         {
             const center = allocatedWeightedQuantile!(ulong, interpretation, algorithm, allocation)(context, masses, offsets, 0.5);
             foreach (ref value; offsets)
