@@ -497,7 +497,7 @@ real betaMixedShapeCDF(real x, real a, real b, real lambda, real scale)
 
 // Evaluate the tail on the same side of the mean as x. Take its complement
 // only when the caller requested the other side.
-private real betaLargeShapeTail(bool upper)(real x, real a, real b)
+private real betaLargeShapeTailAt(bool upper)(real x, real a, real b)
     @safe pure nothrow @nogc
 {
     import std.math : frexp, ldexp, sqrt;
@@ -527,6 +527,63 @@ private real betaLargeShapeTail(bool upper)(real x, real a, real b)
     return upper == reflect ? tail : 1 - tail;
 }
 
+// Round the complement once to the requested result type. At a midpoint
+// created by the wider subtraction, recover its residual before narrowing.
+private T betaTailComplement(T)(real tail)
+    @safe pure nothrow @nogc
+{
+    const wide = 1 - tail;
+    const rounded = cast(T) wide;
+    static if (T.mant_dig < real.mant_dig)
+    {
+        import std.math : nextDown, nextUp;
+        if (tail < 0.5L && wide != rounded && 1 - wide != tail)
+        {
+            const other = wide > rounded ? nextUp(rounded) : nextDown(rounded);
+            if (wide - rounded == other - wide)
+                return ((1 - wide > tail) == (other > rounded)) ? other : rounded;
+        }
+    }
+    return rounded;
+}
+
+// Mixed-shape continued-fraction updates can accumulate several ulps of
+// rounding error on nearby inputs. Interpolate between shared dyadic
+// endpoints so those updates do not determine the order within a cell.
+private real betaLargeShapeTail(bool upper, T)(real x, real a, real b)
+    @safe pure nothrow @nogc
+{
+    import std.math : floor, frexp, ldexp;
+    if ((a >= betaLargeShapeMinimum && b >= betaLargeShapeMinimum) || x == 0 || x == 1)
+        return betaLargeShapeTailAt!upper(x, a, b);
+    if (x > 0.5L)
+        return betaLargeShapeTail!(!upper, T)(1 - x, b, a);
+
+    int exponent;
+    const significand = frexp(x, exponent);
+    // A cell spans 256 ulps of the smaller endpoint coordinate. Reflection
+    // keeps that spacing relative to the distance from the nearest endpoint.
+    // Inputs with eight spare significand bits already lie on the grid.
+    enum bits = real.mant_dig - 8;
+    const position = ldexp(significand, bits);
+    const index = floor(position);
+    const fraction = position - index;
+    const xLo = fraction == 0 ? x : ldexp(index, exponent - bits);
+    // Use the same tail throughout the cell. Near one its complement
+    // retains the information lost by rounding the two large endpoints.
+    const useUpper = b * xLo > a * (1 - xLo);
+    real tail = useUpper ? betaLargeShapeTailAt!true(xLo, a, b)
+                         : betaLargeShapeTailAt!false(xLo, a, b);
+    if (fraction != 0)
+    {
+        const xHi = ldexp(index + 1, exponent - bits);
+        const hi = useUpper ? betaLargeShapeTailAt!true(xHi, a, b)
+                            : betaLargeShapeTailAt!false(xHi, a, b);
+        tail += fraction * (hi - tail);
+    }
+    return upper == useUpper ? tail : betaTailComplement!T(tail);
+}
+
 /++
 Computes the beta cumulative distribution function (CDF).
 
@@ -535,6 +592,8 @@ least 65,536, a centered expansion evaluates probabilities near the mean and
 a continued fraction evaluates the outer tail. Both use a compensated distance
 from the mean. When only one shape reaches 65,536, an adaptive continued
 fraction handles smaller shapes down to 16 (128 for binary128 results).
+Between nearby dyadic inputs, linear interpolation limits the effect of
+continued-fraction rounding on differences between adjacent probabilities.
 Other inputs and unconverged fractions use Phobos, whose accuracy can
 deteriorate for very unequal shapes.
 
@@ -566,7 +625,7 @@ T betaCDF(T)(const T x, const T alpha, const T beta)
 
     if (useLargeShapeBetaTail(alpha, beta))
     {
-        const tail = betaLargeShapeTail!false(x, alpha, beta);
+        const tail = betaLargeShapeTail!(false, T)(x, alpha, beta);
         if (tail >= 0 && tail <= 1) return cast(T) tail;
     }
     return betaIncomplete(alpha, beta, x);
@@ -675,7 +734,7 @@ T betaCCDF(T)(const T x, const T alpha, const T beta)
 
     if (useLargeShapeBetaTail(alpha, beta))
     {
-        const tail = betaLargeShapeTail!true(x, alpha, beta);
+        const tail = betaLargeShapeTail!(true, T)(x, alpha, beta);
         if (tail >= 0 && tail <= 1) return cast(T) tail;
     }
     if (x < T(0.0625) && alpha <= 1 && beta <= 128)
@@ -768,7 +827,29 @@ version(mir_stat_test)
     assert(fabs(betaCCDF(0x1p-9, 16.0, threshold) / upper - 1) < 128 * double.epsilon);
     assert(fabs(betaCDF(1 - 0x1p-9, threshold, 16.0) / upper - 1) < 128 * double.epsilon);
 
+    // A finite binomial sum gives distinct, ordered tails at adjacent inputs.
+    // Subtracting these CDFs gives the mass used by Harrell-Davis quantiles.
+    const x0 = 0x1.ff007fc01fef8p-10, x1 = 0x1.ff007fc01fef9p-10;
+    const lo0 = betaCDF(x0, 128.0, threshold), lo1 = betaCDF(x1, 128.0, threshold);
+    const hi0 = betaCCDF(x0, 128.0, threshold), hi1 = betaCCDF(x1, 128.0, threshold);
+    assert(lo0 < lo1 && hi0 > hi1);
+    assert(fabs(lo0 - 0.511720076976447088) < 4 * double.epsilon);
+    assert(fabs(hi1 - 0.488279923023552410) < 4 * double.epsilon);
+
+    // The binomial upper tail lies just above half the spacing below one.
+    const nearOne = 0x1.295d807581580p-10;
+    assert(betaCDF(nearOne, 16.0, threshold) == nextDown(1.0));
+    assert(betaCCDF(nearOne, 16.0, threshold) > 0x1p-54);
+
+    // The power of two is a grid endpoint at every native real precision.
+    // Its immediate neighbors exercise interpolation in the two adjoining cells.
+    import std.math : nextUp;
     const x = 0x1p-9L;
+    const left = nextDown(x), right = nextUp(x);
+    const lower = betaCDF(x, 128.0L, 65536.0L);
+    const upperAtX = betaCCDF(x, 128.0L, 65536.0L);
+    assert(betaCDF(left, 128.0L, 65536.0L) < lower && lower < betaCDF(right, 128.0L, 65536.0L));
+    assert(betaCCDF(left, 128.0L, 65536.0L) > upperAtX && upperAtX > betaCCDF(right, 128.0L, 65536.0L));
     assert(fabs(betaCDF(x, 128.0L, 65536.0L)
         - 0.5205291000064540333546022771317536690103321L) < 16 * real.epsilon);
     assert(fabs(betaCCDF(x, 128.0L, 65536.0L)
