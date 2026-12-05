@@ -1701,7 +1701,7 @@ Algorithms used to calculate the quantile of an input `x` at probability `p`.
 
 Types 1 through 9 are the Hyndman-Fan estimators provided by R's `quantile` function.
 
-Ordinary quantiles support types 1 through 9 and default to type7.
+Ordinary quantiles support all eleven estimators and default to type7.
 Frequency quantiles support types 1 through 9 and default to type7.
 Relative quantiles support types 1 through 9 and both Harrell-Davis estimators,
 and default to type1. Choose the function according to what the weights represent.
@@ -1959,7 +1959,7 @@ enum QuantileAlgo {
     +/
     type9,
     /++
-    Weighted Harrell-Davis smoothing estimator following Akinshin.
+    Harrell-Davis smoothing estimator with Akinshin’s extension to relative weights.
 
     Use this when estimating quantiles that should change smoothly as observation
     weights change. For example, a time series can give more weight to recent
@@ -1967,7 +1967,8 @@ enum QuantileAlgo {
     across observations avoids the abrupt switches between observed values made
     by type1, but can make the estimate sensitive to extreme observations.
 
-    Let $(TT t_i) be cumulative normalized weights of sorted observations, with
+    For ordinary data use the sample size n and boundaries $(TT t_i = i/n).
+    For relative weights, let $(TT t_i) be cumulative normalized weights of sorted observations, with
     $(TT t_0 = 0) and $(TT t_n = 1). Compute Kish effective sample size
     $(TT nEff = (sum w)^2 / sum(w^2)) from the original positive-weight rows.
     For $(TT 0 < p < 1), set $(TT a = (nEff + 1)*p) and
@@ -1997,7 +1998,7 @@ enum QuantileAlgo {
     +/
     harrellDavis,
     /++
-    Trimmed weighted Harrell-Davis estimator following Akinshin.
+    Trimmed Harrell-Davis estimator following Akinshin. For ordinary data the trimming width is $(TT 1 / sqrt(n)).
 
     Use this when Harrell-Davis smoothing is useful but extreme observations
     should have less opportunity to influence a central estimate. For example,
@@ -2030,6 +2031,9 @@ enum QuantileAlgo {
     trimmedHarrellDavis,
 }
 
+private enum isHarrellDavis(QuantileAlgo algorithm) =
+    algorithm == QuantileAlgo.harrellDavis || algorithm == QuantileAlgo.trimmedHarrellDavis;
+
 package(mir.stat) enum isHyndmanFanQuantile(QuantileAlgo algorithm) =
     algorithm >= QuantileAlgo.type1 && algorithm <= QuantileAlgo.type9;
 
@@ -2040,10 +2044,10 @@ unittest
     int[2] data = [1, 3], weights = [1, 1];
 
     static assert(__traits(compiles, quantile!(Q.type7)(data, 0.5)));
-    static assert(!__traits(compiles, quantile!(Q.harrellDavis)(data, 0.5)));
+    static assert(__traits(compiles, quantile!(Q.harrellDavis)(data, 0.5)));
 
     static assert(__traits(compiles, quantileAssumeSorted!("type7")(data, 0.5)));
-    static assert(!__traits(compiles, quantileAssumeSorted!("trimmedHarrellDavis")(data, 0.5)));
+    static assert(__traits(compiles, quantileAssumeSorted!("trimmedHarrellDavis")(data, 0.5)));
 
     static assert(__traits(compiles, frequencyQuantile!(Q.type7)(data, weights, 0.5)));
     static assert(!__traits(compiles, frequencyQuantile!(Q.harrellDavis)(data, weights, 0.5)));
@@ -2054,7 +2058,7 @@ unittest
 }
 
 /++
-For ordinary Hyndman-Fan estimators other than $(LINK2 #.QuantileAlgo.type1, $(D QuantileAlgo.type1)) and $(LINK2 #.QuantileAlgo.type3, $(D QuantileAlgo.type3)),
+For ordinary estimators other than $(LINK2 #.QuantileAlgo.type1, $(D QuantileAlgo.type1)) and $(LINK2 #.QuantileAlgo.type3, $(D QuantileAlgo.type3)),
 this is an alias to the $(MATHREF stat, meanType) of `T`
 
 For $(LINK2 #.QuantileAlgo.type1, $(D QuantileAlgo.type1)) and $(LINK2 #.QuantileAlgo.type3, $(D QuantileAlgo.type3)), this is an alias to the
@@ -2062,7 +2066,7 @@ $(MATHREF sum, elementType) of `T`.
 +/
 package(mir.stat)
 template quantileType(T, QuantileAlgo quantileAlgo)
-    if (isHyndmanFanQuantile!quantileAlgo)
+    if (isHyndmanFanQuantile!quantileAlgo || isHarrellDavis!quantileAlgo)
 {
     static if (quantileAlgo == QuantileAlgo.type1 ||
                quantileAlgo == QuantileAlgo.type3)
@@ -2709,17 +2713,13 @@ private template WeightedQuantileResult(Data, QuantileAlgo algorithm)
         alias WeightedQuantileResult = Element;
 }
 
-// Fixed-width maximum-mass interval for the beta shapes reachable here:
-// a+b=nEff+1>=2, so both shapes cannot be below one. Boundary modes have
-// one-sided intervals; interior modes have equal endpoint densities.
-private real weightedTrimmedHDLower(real a, real b, real width)
+// An asymmetric interior highest-density interval has equal endpoint densities.
+private real trimmedHDInteriorLower(real a, real b, real width)
     @safe pure nothrow @nogc
 {
     import std.algorithm: min, max;
     import std.math: log1p;
-    if (width >= 1 || a <= 1) return 0;
-    if (b <= 1) return 1 - width;
-    if (a == b) return (1 - width) / 2;
+    assert(a > 1 && b > 1 && a != b);
     const mode = (a - 1) / (a + b - 2);
     real low = max(0.0L, mode - width), high = min(mode, 1 - width);
     // Stop when the bracket has no representable midpoint. A bound also
@@ -2734,6 +2734,34 @@ private real weightedTrimmedHDLower(real a, real b, real width)
         else high = mid;
     }
     return low + (high - low) / 2;
+}
+
+private struct TrimmedHDWindow
+{
+    real lower, upper, lowerTail, upperTail;
+}
+
+private TrimmedHDWindow trimmedHDWindow(real a, real b, real effectiveSize)
+    @safe pure nothrow @nogc
+{
+    import std.algorithm: min;
+    import std.math: sqrt;
+
+    const root = sqrt(effectiveSize), width = 1 / root;
+    if (a <= 1 || b <= 1 || a == b)
+    {
+        // Rationalize 1 - 1/sqrt(n) to avoid cancellation near n=1.
+        // For square n, exact row boundaries then round like the row
+        // coordinates. Reflect the window to obtain its tail coordinates.
+        const remaining = (effectiveSize - 1) / (effectiveSize + root);
+        if (a <= 1) return TrimmedHDWindow(0, width, 1, remaining);
+        if (b <= 1) return TrimmedHDWindow(remaining, 1, width, 0);
+        const lower = remaining / 2, upper = (root + 1) / (2 * root);
+        return TrimmedHDWindow(lower, upper, upper, lower);
+    }
+    const lower = trimmedHDInteriorLower(a, b, width);
+    const upper = min(1.0L, lower + width);
+    return TrimmedHDWindow(lower, upper, 1 - lower, 1 - upper);
 }
 
 // Use the smaller independently accumulated mass as the beta argument. Even
@@ -2757,6 +2785,7 @@ private auto weightedHarrellDavisAt(F, bool trimmed, Workspace)(scope Workspace 
     const highValue = cast(real) workspace[$ - 1].value;
     if (workspace[0].value == workspace[$ - 1].value)
         return cast(F) workspace[0].value;
+    enum ordinary = is(Workspace == OrdinaryHarrellDavisRows!V, V);
     real scale = 0;
     const a = (effectiveSize + 1) * probability;
     const b = (effectiveSize + 1) * (1 - probability);
@@ -2765,26 +2794,36 @@ private auto weightedHarrellDavisAt(F, bool trimmed, Workspace)(scope Workspace 
     static if (trimmed)
     {
         import std.algorithm: min, max;
-        import std.math: sqrt;
-        const width = min(1.0L, 1 / sqrt(effectiveSize));
-        const lower = weightedTrimmedHDLower(a, b, width);
-        const upper = min(1.0L, lower + width);
+        const window = trimmedHDWindow(a, b, effectiveSize);
+        const lower = window.lower, upper = window.upper;
         // Excluded observations must not set the scale: a huge excluded value
         // could otherwise make every retained value underflow on division.
+        static if (ordinary)
+            real infiniteContribution = 0;
         foreach (i; 0 .. workspace.length)
         {
             const left = i == 0 ? 0.0L : workspace[i - 1].cumulative / total;
             const right = i + 1 == workspace.length ? 1.0L : workspace[i].cumulative / total;
-            const leftTail = left >= lower ? workspace[i].upper / total : 1 - lower;
+            const leftTail = left >= lower ? workspace[i].upper / total : window.lowerTail;
             const rightTail = right <= upper ?
-                (i + 1 == workspace.length ? 0.0L : workspace[i + 1].upper / total) : 1 - upper;
+                (i + 1 == workspace.length ? 0.0L : workspace[i + 1].upper / total) : window.upperTail;
             if (min(right, upper) <= max(left, lower) && rightTail >= leftTail) continue;
-            scale = max(scale, fabs(cast(real) workspace[i].value));
+            const value = cast(real) workspace[i].value;
+            static if (ordinary)
+                if (fabs(value) == real.infinity)
+                    infiniteContribution += value;
+            scale = max(scale, fabs(value));
         }
+        static if (ordinary)
+            if (infiniteContribution != 0) return cast(F) infiniteContribution;
         if (scale == 0) return cast(F) 0;
     }
     else
+    {
         scale = fabs(lowValue) > fabs(highValue) ? fabs(lowValue) : fabs(highValue);
+        static if (ordinary)
+            if (scale == real.infinity) return cast(F)(lowValue + highValue);
+    }
     real lowerCDF = 0;
     real previousTail = 0;
     bool hasPreviousTail = false;
@@ -2796,9 +2835,9 @@ private auto weightedHarrellDavisAt(F, bool trimmed, Workspace)(scope Workspace 
             const right = i + 1 == workspace.length ? 1.0L : workspace[i].cumulative / total;
             const clippedLeft = max(left, lower), clippedRight = min(right, upper);
             // Preserve independently accumulated suffixes for unclipped edges.
-            const leftTail = left >= lower ? workspace[i].upper / total : 1 - lower;
+            const leftTail = left >= lower ? workspace[i].upper / total : window.lowerTail;
             const rightTail = right <= upper ?
-                (i + 1 == workspace.length ? 0.0L : workspace[i + 1].upper / total) : 1 - upper;
+                (i + 1 == workspace.length ? 0.0L : workspace[i + 1].upper / total) : window.upperTail;
             // Equal rounded prefixes may still enclose a nonzero upper mass.
             if (clippedRight <= clippedLeft && rightTail >= leftTail) continue;
             lowerCDF = weightedBetaBoundary(clippedLeft, leftTail, a, b);
@@ -8096,16 +8135,16 @@ unittest
 {
     import mir.math.common: approxEqual;
     import std.math: log;
-    assert(weightedTrimmedHDLower(1, 1, 1) == 0);
-    assert(weightedTrimmedHDLower(0.5L, 3, 0.5L) == 0);
-    assert(weightedTrimmedHDLower(3, 0.5L, 0.5L) == 0.5L);
-    assert(weightedTrimmedHDLower(3, 3, 0.5L) == 0.25L);
-    const left = weightedTrimmedHDLower(2, 5, 0.25L);
+    assert(trimmedHDWindow(1, 1, 1).lower == 0);
+    assert(trimmedHDWindow(0.5L, 4.5L, 4).lower == 0);
+    assert(trimmedHDWindow(4.5L, 0.5L, 4).lower == 0.5L);
+    assert(trimmedHDWindow(2.5L, 2.5L, 4).lower == 0.25L);
+    const left = trimmedHDInteriorLower(2, 5, 0.25L);
     const right = left + 0.25L;
     assert(left > 0 && right < 1);
     assert((log(left) + 4 * log(1-left)).approxEqual(
         log(right) + 4 * log(1-right), 1e-13L, 1e-13L));
-    assert(weightedTrimmedHDLower(5, 2, 0.25L).approxEqual(1-right, 1e-13L, 1e-13L));
+    assert(trimmedHDInteriorLower(5, 2, 0.25L).approxEqual(1-right, 1e-13L, 1e-13L));
 }
 
 // Equal-weight type7 on [0,1] is exactly p mathematically. Check relative
@@ -8927,7 +8966,7 @@ struct QuantileTable(Iterator, BitmapIterator, bool customAllocated = false)
     specifies the result type. Type 1 and type 3 preserve the observation type
     by default; other algorithms return a floating-point result. +/
     auto quantile(F, QuantileAlgo algorithm = QuantileAlgo.type7, P)(P probability)
-        if (isNumeric!F && isFloatingPoint!P &&
+        if (isHyndmanFanQuantile!algorithm && isNumeric!F && isFloatingPoint!P &&
             (isFloatingPoint!F || algorithm == QuantileAlgo.type1 || algorithm == QuantileAlgo.type3))
     {
         assert(length > 0, "QuantileTable: table must not be empty");
@@ -8939,7 +8978,7 @@ struct QuantileTable(Iterator, BitmapIterator, bool customAllocated = false)
 
     /// ditto
     auto quantile(QuantileAlgo algorithm = QuantileAlgo.type7, P)(P probability)
-        if (isFloatingPoint!P)
+        if (isHyndmanFanQuantile!algorithm && isFloatingPoint!P)
     {
         return quantile!(quantileType!(Element, algorithm), algorithm)(probability);
     }
@@ -11151,7 +11190,9 @@ private auto allocatedQuantile(F, QuantileAlgo algorithm, bool modify,
 private auto selectQuantile(F, QuantileAlgo algorithm, bool modify, QuantileAllocation allocation,
     Context, Data, P...)(ref Context context, scope auto ref Data data, scope auto ref P probabilities)
 {
-    static if (isPhobosSortedRange!Data)
+    static if (isHarrellDavis!algorithm)
+        return sortFirstQuantile!(F, algorithm, modify, allocation)(context, data, probabilities);
+    else static if (isPhobosSortedRange!Data)
     {
         scope auto values = sortedQuantileValues(data);
         static if (is(F == void))
@@ -11234,7 +11275,10 @@ private void copyQuantilesInto(alias writeQuantiles, QuantileAlgo algorithm, Dat
         scope auto source = quantileSlice(data);
         alias Element = Unqual!(typeof(source).DeepElement);
         const n = source.elementCount;
-        assert(n >= 2, "A quantile request needs at least two observations");
+        static if (isHarrellDavis!algorithm)
+            assert(n > 0, "Harrell-Davis requires at least one observation");
+        else
+            assert(n >= 2, "A quantile request needs at least two observations");
         scope auto supplied = quantileSlice(storage).flattened;
         static assert(is(typeof(supplied).DeepElement == Element),
             "Observation workspace must have the mutable observation element type");
@@ -11243,7 +11287,7 @@ private void copyQuantilesInto(alias writeQuantiles, QuantileAlgo algorithm, Dat
         scope auto flat = source.lightScope.flattened;
         import mir.ndslice.slice : IteratorOf;
         import std.traits : isPointer;
-        static if (__traits(isSame, writeQuantiles, quantileInto) &&
+        static if (!isHarrellDavis!algorithm && __traits(isSame, writeQuantiles, quantileInto) &&
             (isIntegral!Element || is(Element == float) || is(Element == double)) &&
             canScanEndpoints!(typeof(flat), typeof(levels), Unqual!(typeof(destination).DeepElement)) &&
             isPointer!(IteratorOf!(typeof(workspace))) && isPointer!(IteratorOf!(typeof(destination))))
@@ -11281,7 +11325,7 @@ template quantileCopyInto(QuantileAlgo algorithm = QuantileAlgo.type7)
     /++
     Params:
         data = observations as an array, Mir slice, or supported ascending SortedRange.
-            A nonempty request requires at least two observations.
+            A nonempty request requires two observations for types 1–9 or one for Harrell-Davis.
         probabilities = one-dimensional floating-point probabilities in [0, 1]
         output = one-dimensional writable destination, disjoint from data and probabilities,
             with one element per probability. Its element type determines result precision.
@@ -11382,7 +11426,7 @@ element per probability, and its element type determines the result type.
 The three-argument overload also accepts a default ascending Phobos `SortedRange`
 and forwards to $(LREF quantileAssumeSortedInto), which reads observations directly.
 Workspace, probabilities, and output must not overlap.
-The overload with scratch remembers requested ranks and intermediate pivots
+For types 1 through 9, the overload with scratch remembers requested ranks and intermediate pivots
 during the batch, so later queries partition only unresolved intervals. Use it when requesting
 several quantiles from the same observations. The three-argument overload
 requires no scratch buffer. With directly stored observations, probabilities,
@@ -11390,7 +11434,10 @@ and output, either overload can answer endpoint-only batches with a single
 scan of integer, $(D float), $(D double), or $(D real) observations. The floating-point
 scan orders negative zero before positive zero. Observations must contain no NaNs.
 
-Scratch must contain at least `quantileScratchLength(workspace.elementCount)`
+Both Harrell-Davis estimators sort the workspace once for a nonempty batch, or read
+an ascending sorted range directly. They ignore scratch, which may be empty.
+
+For types 1 through 9, scratch must contain at least `quantileScratchLength(workspace.elementCount)`
 mutable `ulong` elements and must not overlap any other argument. The function
 clears the required prefix before use; any extra elements are untouched. You
 need not initialize or interpret its contents. Reuse the memory for another
@@ -11419,7 +11466,15 @@ template quantileInto(QuantileAlgo algorithm = QuantileAlgo.type7)
     void quantileInto(Data, P, Output)(
         scope auto ref Data workspace, scope auto ref P probabilities, scope auto ref Output output)
     {
-        static if (isPhobosSortedRange!Data)
+        static if (isHarrellDavis!algorithm)
+        {
+            scope auto levels = quantileSlice(probabilities);
+            scope auto destination = quantileSlice(output);
+            assert(destination.length == levels.length, "quantileInto: output length must match probabilities");
+            if (levels.length)
+                quantileSortFirstInto!algorithm(workspace, levels, destination);
+        }
+        else static if (isPhobosSortedRange!Data)
             quantileAssumeSortedInto!algorithm(workspace, probabilities, output);
         else
             quantileIntoImpl!(algorithm, false)(workspace, probabilities, output, null);
@@ -11432,13 +11487,17 @@ template quantileInto(QuantileAlgo algorithm = QuantileAlgo.type7)
         workspace = mutable observations, as a slice or array
         probabilities = one-dimensional floating-point probabilities
         output = one-dimensional mutable result storage
-        scratch = caller-owned selection buffer, sized with $(LREF quantileScratchLength)
+        scratch = caller-owned selection buffer for types 1 through 9, sized with $(LREF quantileScratchLength).
+            Both Harrell-Davis estimators ignore this buffer.
     +/
     void quantileInto(Data, P, Output)(
         scope auto ref Data workspace, scope auto ref P probabilities,
         scope auto ref Output output, scope ulong[] scratch)
     {
-        quantileIntoImpl!(algorithm, true)(workspace, probabilities, output, scratch);
+        static if (isHarrellDavis!algorithm)
+            quantileInto(workspace, probabilities, output);
+        else
+            quantileIntoImpl!(algorithm, true)(workspace, probabilities, output, scratch);
     }
 }
 
@@ -11852,7 +11911,7 @@ template rcquantileInPlace(F = void, QuantileAlgo algorithm = QuantileAlgo.type7
     Params:
         data = observations as an array, Mir slice, or ascending SortedRange.
             Writable observations must be disjoint from probabilities.
-            At least two observations are required for a nonempty request.
+            A nonempty request requires two observations for types 1–9 or one for Harrell-Davis.
         probabilities = scalar, one-dimensional array or slice, or variadic probabilities in [0, 1].
             Omit for the minimum, quartiles, and maximum.
     Returns:
@@ -11994,7 +12053,7 @@ template makeQuantileInPlace(F = void, QuantileAlgo algorithm = QuantileAlgo.typ
         allocator = allocator for scratch and batch results
         data = observations as an array, Mir slice, or ascending SortedRange.
             Writable observations must be disjoint from probabilities.
-            At least two observations are required for a nonempty request.
+            A nonempty request requires two observations for types 1–9 or one for Harrell-Davis.
         probabilities = scalar, one-dimensional array or slice, or variadic probabilities in [0, 1].
             Omit for the minimum, quartiles, and maximum.
     Returns:
@@ -12163,7 +12222,7 @@ template quantileInPlace(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
     Params:
         data = observations as an array, Mir slice, or ascending SortedRange.
             Writable observations must be disjoint from probabilities.
-            At least two observations are required for a nonempty request.
+            A nonempty request requires two observations for types 1–9 or one for Harrell-Davis.
         probabilities = scalar, one-dimensional array or slice, or variadic probabilities in [0, 1].
             Omit for the minimum, quartiles, and maximum.
     Returns:
@@ -12336,13 +12395,141 @@ private auto sortedQuantileValues(Data)(return scope auto ref Data data)
     }
 }
 
+// Present ordinary order statistics to the beta kernel without storing unit weights.
+private struct OrdinaryHarrellDavisRows(V)
+{
+    V values;
+    struct Row
+    {
+        typeof(V.init[0]) value;
+        real cumulative, upper;
+    }
+    @property size_t length() { return values.length; }
+    alias opDollar = length;
+    Row opIndex(size_t i) { return Row(values[i], i + 1, length - i); }
+}
+
+private F sortedQuantileAt(F, QuantileAlgo algorithm, V, P)(scope V values, P probability)
+{
+    static if (isHarrellDavis!algorithm)
+    {
+        assert(values.length > 0, "Harrell-Davis requires at least one observation");
+        assert(probability >= 0 && probability <= 1, "probability must be in [0, 1]");
+        if (probability == 0 || values.length == 1) return cast(F) values[0];
+        if (probability == 1) return cast(F) values[values.length - 1];
+        auto rows = OrdinaryHarrellDavisRows!V(values);
+        return weightedHarrellDavisAt!(F, algorithm == QuantileAlgo.trimmedHarrellDavis)(
+            rows, probability, values.length);
+    }
+    else
+        return quantileRanks!algorithm(values.length, probability).evaluate!(F, algorithm)(values);
+}
+
+version(mir_stat_test)
+@safe unittest
+{
+    import std.math : fabs, isNaN, sqrt;
+    import std.range : assumeSorted;
+    alias A = QuantileAlgo;
+    const int[3] values = [9, 0, 0], ordered = [0, 0, 9], unitWeights = [1, 1, 1];
+    const double[4] levels = [0.5, 1, 0, 0.5];
+    // At the median the beta(2,2) CDF is 3x² - 2x³.
+    double cdf(double x) { return x * x * (3 - 2 * x); }
+    const right = (1 + 1 / sqrt(3.0)) / 2;
+    static foreach (algorithm; [A.harrellDavis, A.trimmedHarrellDavis])
+    {{
+        const expected = algorithm == A.harrellDavis ? 7.0 / 3 :
+            9 * (cdf(right) - cdf(2.0 / 3)) / (cdf(right) - cdf(1 - right));
+        auto result = quantile!algorithm(values, levels);
+        assert(fabs(result[0] - expected) < 2e-14);
+        assert(result[1] == 9 && result[2] == 0 && result[3] == result[0]);
+        assert(rcquantile!algorithm(assumeSorted(ordered[]), 0.5) == result[0]);
+        assert(weightedQuantile!algorithm(values, unitWeights, 0.5) == result[0]);
+        double[4] output;
+        int[3] workspace;
+        quantileCopyInto!algorithm(values, levels, output, workspace);
+        assert(output[] == result);
+        quantileInto!algorithm(workspace, levels, output, null);
+        assert(output[] == result);
+        assert(quantile!algorithm(values[0 .. 1], 0.25) == 9);
+        const double inf = double.infinity;
+        assert(quantile!algorithm([0.0, inf], 0.5) == inf);
+        assert(isNaN(quantile!algorithm([-inf, inf], 0.5)));
+    }}
+    assert(quantile!(A.trimmedHarrellDavis)([-double.infinity, 0, 1], 0.5) == -double.infinity);
+    assert(quantile!(A.trimmedHarrellDavis)([-double.infinity, 1, 1, 1, double.infinity], 0.5) == 1);
+}
+
+version(mir_stat_test)
+@safe unittest
+{
+    alias trimmed = QuantileAlgo.trimmedHarrellDavis;
+    // At n=9 the median window contains exactly the middle three rows.
+    double[9] values = [0, 0, 0, 1, 1, 1, double.max, double.max, double.max];
+    int[9] weights = 1;
+    assert(quantileAssumeSorted!trimmed(values, 0.5) == 1);
+    assert(weightedQuantile!trimmed(values, weights, 0.5) == 1);
+    values[0 .. 3] = -double.infinity;
+    values[6 .. 9] = double.infinity;
+    assert(quantileAssumeSorted!trimmed(values, 0.5) == 1);
+    values[5] = double.infinity;
+    assert(quantileAssumeSorted!trimmed(values, 0.5) == double.infinity);
+
+    // With n=81 the one-sided windows retain exactly nine rows.
+    double[81] tailValues = 1;
+    tailValues[0 .. 72] = -double.infinity;
+    assert(quantileAssumeSorted!trimmed(tailValues, 0.995) == 1);
+    tailValues[] = 1;
+    tailValues[9 .. $] = double.infinity;
+    assert(quantileAssumeSorted!trimmed(tailValues, 0.005) == 1);
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    int[3] workspace = [3, 1, 2];
+    double[] empty;
+    ulong[1] scratch = [42];
+    static foreach (algorithm; [QuantileAlgo.harrellDavis, QuantileAlgo.trimmedHarrellDavis])
+    {
+        quantileInto!algorithm(workspace, empty, empty);
+        assert(workspace == [3, 1, 2]);
+        quantileInto!algorithm(workspace, empty, empty, scratch[]);
+        assert(workspace == [3, 1, 2] && scratch[0] == 42);
+    }
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    alias A = QuantileAlgo;
+    const double[3] levels = [1, 0.5, 0];
+    const double[3] data = [double.max, 0, -double.max];
+    double[3] workspace, output;
+    quantileSortFirstCopyInto!(A.harrellDavis)(data, levels, output, workspace);
+    assert(output[0] == double.max && output[2] == -double.max);
+    assert(output[1] / double.max < 1e-14 && output[1] / double.max > -1e-14);
+}
+
+version(mir_stat_test)
+unittest
+{
+    import std.experimental.allocator : dispose;
+    import std.experimental.allocator.mallocator : Mallocator;
+    const int[3] data = [5, 1, 4];
+    auto result = makeQuantile!(float, QuantileAlgo.trimmedHarrellDavis)(
+        Mallocator.instance, data, 0.75, 0.25);
+    scope(exit) Mallocator.instance.dispose(result.field);
+    assert(result == rcquantileSortFirst!(float, QuantileAlgo.trimmedHarrellDavis)(data, 0.75, 0.25));
+}
+
 private auto sortedQuantileResult(F, QuantileAlgo algorithm, QuantileAllocation allocation, Context, Values, Probability)(
     ref Context context, scope auto ref Values values, scope auto ref Probability probability)
 {
     import std.traits : Unqual;
     alias Result = Unqual!(quantileType!(F, algorithm));
     static if (isFloatingPoint!(Unqual!Probability))
-        return quantileRanks!algorithm(values.length, probability).evaluate!(Result, algorithm)(values);
+        return sortedQuantileAt!(Result, algorithm)(values, probability);
     else
     {
         auto result = allocateQuantiles!(Result, allocation)(context, probability.length);
@@ -12363,7 +12550,7 @@ private void writeSortedQuantiles(QuantileAlgo algorithm, V, P, O)(scope V value
         "Interpolated quantiles require floating-point output");
     assert(output.length == levels.length, "Output length must match probabilities");
     foreach (i; 0 .. levels.length)
-        output[i] = quantileRanks!algorithm(values.length, levels[i]).evaluate!(F, algorithm)(values);
+        output[i] = sortedQuantileAt!(F, algorithm)(values, levels[i]);
 }
 
 // The scratch owner must outlive sorted rank evaluation.
@@ -12419,7 +12606,7 @@ template quantileSortFirstInPlace(F = void, QuantileAlgo algorithm = QuantileAlg
     Params:
         data = observations as an array, Mir slice, or ascending SortedRange.
             Writable observations must be disjoint from probabilities.
-            At least two observations are required for a nonempty request.
+            A nonempty request requires two observations for types 1–9 or one for Harrell-Davis.
         probabilities = scalar, one-dimensional array or slice, or variadic probabilities in [0, 1].
             Omit for the minimum, quartiles, and maximum.
     Returns:
@@ -12484,7 +12671,7 @@ template quantileSortFirst(F, QuantileAlgo algorithm = QuantileAlgo.type7, bool 
     /++
     Params:
         data = observations orderable by ascending comparison in flattened iteration order.
-            At least two observations are required when a probability is requested.
+            A nonempty request requires two observations for types 1–9 or one for Harrell-Davis.
         probabilities = scalar, one-dimensional array or slice, or variadic probabilities in [0, 1];
             omit for the minimum, quartiles, and maximum
     Returns:
@@ -12562,7 +12749,7 @@ template rcquantileSortFirstInPlace(F = void, QuantileAlgo algorithm = QuantileA
     Params:
         data = observations as an array, Mir slice, or ascending SortedRange.
             Writable observations must be disjoint from probabilities.
-            At least two observations are required for a nonempty request.
+            A nonempty request requires two observations for types 1–9 or one for Harrell-Davis.
         probabilities = scalar, one-dimensional array or slice, or variadic probabilities in [0, 1].
             Omit for the minimum, quartiles, and maximum.
     Returns:
@@ -12617,7 +12804,7 @@ template rcquantileSortFirst(F, QuantileAlgo algorithm = QuantileAlgo.type7, boo
     /++
     Params:
         data = observations orderable by ascending comparison in flattened iteration order.
-            At least two observations are required when a probability is requested.
+            A nonempty request requires two observations for types 1–9 or one for Harrell-Davis.
         probabilities = scalar, one-dimensional array or slice, or variadic probabilities in [0, 1];
             omit for the minimum, quartiles, and maximum
     Returns:
@@ -12678,7 +12865,7 @@ template makeQuantileSortFirstInPlace(F = void, QuantileAlgo algorithm = Quantil
         allocator = allocator for scratch and batch results
         data = observations as an array, Mir slice, or ascending SortedRange.
             Writable observations must be disjoint from probabilities.
-            At least two observations are required for a nonempty request.
+            A nonempty request requires two observations for types 1–9 or one for Harrell-Davis.
         probabilities = scalar, one-dimensional array or slice, or variadic probabilities in [0, 1].
             Omit for the minimum, quartiles, and maximum.
     Returns:
@@ -12737,7 +12924,7 @@ template makeQuantileSortFirst(F, QuantileAlgo algorithm = QuantileAlgo.type7, b
     Params:
         allocator = allocator for observation scratch and batch output
         data = observations orderable by ascending comparison in flattened iteration order.
-            At least two observations are required when a probability is requested.
+            A nonempty request requires two observations for types 1–9 or one for Harrell-Davis.
         probabilities = scalar, one-dimensional array or slice, or variadic probabilities in [0, 1];
             omit for the minimum, quartiles, and maximum
     Returns:
@@ -12813,7 +13000,7 @@ template quantileSortFirstCopyInto(QuantileAlgo algorithm = QuantileAlgo.type7)
     /++
     Params:
         data = observations as an array, Mir slice, or supported ascending SortedRange.
-            A nonempty request requires at least two observations.
+            A nonempty request requires two observations for types 1–9 or one for Harrell-Davis.
         probabilities = one-dimensional floating-point probabilities in [0, 1]
         output = one-dimensional writable destination, disjoint from data and probabilities,
             with one element per probability. Its element type determines result precision.
@@ -12871,7 +13058,7 @@ Params:
     algorithm = estimator, default type7
     workspace = mutable array or Mir slice to sort in ascending flattened order,
         or a random-access Phobos SortedRange with a length and the default ascending predicate.
-        At least two observations are required when a probability is requested.
+        A nonempty request requires two observations for types 1–9 or one for Harrell-Davis.
     probabilities = one-dimensional floating-point probabilities in [0, 1]
     output = writable destination with one element per probability. Its element type determines
         result precision. Workspace, probabilities, and output must be disjoint.
