@@ -74,6 +74,7 @@ sources_list = [
     'mir/stat/distribution/internal/fp_log_beta',
     'mir/stat/distribution/internal/fp_gamma',
     'mir/stat/distribution/internal/fp_noncentral_chi2',
+    'mir/stat/distribution/internal/beta_large_shape',
     'mir/stat/distribution/internal/fp_beta',
     'mir/stat/distribution/internal/fp_f',
     'mir/stat/distribution/internal/fp_students_t',

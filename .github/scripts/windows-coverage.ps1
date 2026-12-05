@@ -10,6 +10,7 @@ $buildName = if ($StableBuildPath) { 'mir-stat-coverage' } else { 'mir-stat-cove
 $build = Join-Path $temporaryRoot $buildName
 New-Item -ItemType Directory -Path $build | Out-Null
 
+$sharedReport = 'source-mir-stat-distribution-internal-beta_large_shape.lst'
 try {
     foreach ($group in @('descriptive', 'remaining')) {
         $directory = Join-Path $build $group
@@ -29,10 +30,12 @@ try {
             @'
 
 sourcePaths "source/mir/stat/descriptive"
-sourceFiles "source/mir/stat/internal/borrow.d"
+sourceFiles "source/mir/stat/internal/borrow.d" "source/mir/stat/distribution/internal/beta_large_shape.d"
 importPaths "source"
 '@
         } else {
+            # Seed the shared kernel report so druntime adds hits from both groups.
+            Move-Item -LiteralPath (Join-Path $project $sharedReport) -Destination $directory
             @'
 
 excludedSourceFiles "source/mir/stat/descriptive/*" "source/mir/stat/internal/borrow.d"
@@ -42,7 +45,7 @@ excludedSourceFiles "source/mir/stat/descriptive/*" "source/mir/stat/internal/bo
 
         Set-Location -LiteralPath $directory
         Write-Host "Running Windows LDC general coverage ($group)"
-        & (Join-Path $project '.github/scripts/windows-resources.ps1') Run dub test --build=unittest-cov
+        & (Join-Path $project '.github/scripts/windows-resources.ps1') Run dub test --build=unittest-cov '--' '--DRT-covopt=merge:1'
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
         # Reuse the first group's dependency resolution for later builds.

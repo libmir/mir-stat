@@ -24,6 +24,7 @@ Copyright: 2022-3 Mir Stat Authors.
 module mir.stat.distribution.beta;
 
 import mir.bignum.fp: Fp;
+import mir.stat.distribution.internal.beta_large_shape: betaLargeShapeLPDF, betaLargeShapeTail, useLargeShapeBetaTail;
 import mir.stat.distribution.internal.fp_location_scale: position;
 import mir.internal.utility: isFloatingPoint;
 
@@ -231,7 +232,15 @@ version(mir_stat_test)
 /++
 Computes the beta cumulative distribution function (CDF).
 
-Returns the lower-tail probability $(D P(X <= x)).
+Returns the lower-tail probability $(D P(X <= x)). For finite shapes both at
+least 65,536, a centered expansion evaluates probabilities near the mean and
+a continued fraction evaluates the outer tail. Both use a compensated distance
+from the mean. When only one shape reaches 65,536, an adaptive continued
+fraction handles smaller shapes down to 16 (128 for binary128 results).
+Between nearby dyadic inputs, linear interpolation limits the effect of
+continued-fraction rounding on differences between adjacent probabilities.
+Other inputs and unconverged fractions use Phobos, whose accuracy can
+deteriorate for very unequal shapes.
 
 Special values:
 $(TABLE
@@ -259,6 +268,11 @@ T betaCDF(T)(const T x, const T alpha, const T beta)
 {
     import std.mathspecial: betaIncomplete;
 
+    if (useLargeShapeBetaTail(alpha, beta))
+    {
+        const tail = betaLargeShapeTail!(false, T)(x, alpha, beta);
+        if (tail >= 0 && tail <= 1) return cast(T) tail;
+    }
     return betaIncomplete(alpha, beta, x);
 }
 
@@ -328,7 +342,8 @@ For small $(D x), forming $(D 1 - x) can discard significant digits. Simply
 subtracting the CDF from one is also inaccurate when the remaining upper tail
 is tiny. For $(D x < 1.0 / 16), $(D alpha <= 1), and $(D beta <= 128), a
 fallback can instead add the probability between $(D x) and an interior
-point to the upper tail starting at that point. Other parameter regimes use
+point to the upper tail starting at that point. In the large-shape regimes
+described in $(LREF betaCDF), the native calculation evaluates the upper tail by reflection for inputs above the mean. Other regimes use
 Phobos's complementary incomplete-beta function, whose accuracy depends on
 the installed Phobos version. Versions without that function use the reflected
 calculation with the subtraction performed in $(D real).
@@ -362,6 +377,11 @@ T betaCCDF(T)(const T x, const T alpha, const T beta)
 {
     static import std.mathspecial;
 
+    if (useLargeShapeBetaTail(alpha, beta))
+    {
+        const tail = betaLargeShapeTail!(true, T)(x, alpha, beta);
+        if (tail >= 0 && tail <= 1) return cast(T) tail;
+    }
     if (x < T(0.0625) && alpha <= 1 && beta <= 128)
         return cast(T) betaSmallInputCCDF(x, alpha, beta);
     static if (__traits(hasMember, std.mathspecial, "betaIncompleteCompl"))
@@ -382,6 +402,108 @@ unittest
     assert(0.5.betaCCDF(1, 1).approxEqual(0.5));
     assert(0.75.betaCCDF(1, 2).approxEqual(0.0625));
     assert(0.25.betaCCDF(0.5, 4).approxEqual(0.1411133));
+}
+
+// Public large-shape CDF and CCDF regressions. The numerical references
+// integrate the beta density at the represented input coordinates.
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.math : fabs, nextDown, nextUp;
+
+    const a = 0x1p52;
+    const center = 0.5 - 0x1p-28;
+    const expected = 0.239750061093476734207516212971532929;
+    assert(fabs(betaCDF(center, a, a) - expected) < 2 * double.epsilon);
+    assert(fabs(betaCCDF(1 - center, a, a) - expected) < 2 * double.epsilon);
+    // The displacement at the nearest binary64 value to 1/3 is nonzero.
+    assert(fabs(betaCDF(1.0 / 3, a, 2 * a) - 0.49999999898878544589107) < 2 * double.epsilon);
+
+    // A small right-tail probability survives even when the lower CDF rounds to one.
+    const outer = 0x1.fffffc76e73ffp-2;
+    const upper = 1 - outer;
+    const lowerTail = betaCDF(outer, a, a);
+    assert(fabs(lowerTail / 7.61985241002206360926217624875e-24 - 1) < 256 * double.epsilon);
+    assert(betaCDF(upper, a, a) == 1);
+    // Rounding 1-outer changes its exact displacement on binary64.
+    assert(fabs(betaCCDF(upper, a, a) / 7.61985322077974829268971786450e-24 - 1)
+        < 256 * double.epsilon);
+    const inner = nextUp(outer);
+    assert(lowerTail < betaCDF(inner, a, a));
+    assert(betaCCDF(nextDown(upper), a, a) > betaCCDF(upper, a, a));
+
+    // 1-x rounds to one on binary64. Both tails still resolve the skewed mean.
+    const x = 0x1p-64, b = 0x1p80;
+    assert(fabs(betaCCDF(x, 65536.0, b) - 0.499480543861693956765) < 4 * double.epsilon);
+    assert(betaCDF(x, 65536.0, b) + betaCCDF(x, 65536.0, b) == 1);
+    // At and just above the smaller-shape cutoff, keep the displacement
+    // for the represented shapes, including exact zero for the first pair.
+    const threshold = 65536.0;
+    assert(fabs(betaCDF(0.0625, threshold, 983040.0) - 0.5004694305534971866) < 4 * double.epsilon);
+    assert(fabs(betaCDF(0.0625, nextUp(threshold), 983040.0) - 0.5004694305534752294) < 4 * double.epsilon);
+    assert(fabs(betaCDF(0.0625f, 65536f, 983040f) - 0.50046943f) <= float.epsilon);
+    assert(betaCDF(0.5L, real.max, real.max) == 0.5L);
+    assert(betaCCDF(0.5L, real.max, real.max) == 0.5L);
+    assert(betaCDF(0f, float.max, float.max) == 0 && betaCCDF(0f, float.max, float.max) == 1);
+    assert(betaCDF(1f, float.max, float.max) == 1 && betaCCDF(1f, float.max, float.max) == 0);
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.math : fabs, nextDown;
+    const threshold = 65536.0;
+    // The last representable smaller shape below the centered expansion.
+    const below = nextDown(threshold);
+    const mean = below / (below + 0x1p52);
+    assert(fabs(betaCDF(mean, below, 0x1p52) - 0.500519456138294699) < 12 * double.epsilon);
+    assert(fabs(betaCCDF(mean, below, 0x1p52) - 0.499480543861705301) < 12 * double.epsilon);
+    static assert(useLargeShapeBetaTail(16f, 65536f));
+    static assert(useLargeShapeBetaTail(65536.0, 16.0));
+    static assert(useLargeShapeBetaTail(16.0L, 65536.0L) == (real.mant_dig <= 64));
+    static assert(useLargeShapeBetaTail(128.0L, 65536.0L));
+    assert(!useLargeShapeBetaTail(nextDown(16.0), threshold));
+    assert(!useLargeShapeBetaTail(below, below));
+
+    // Integer shapes give an independent finite binomial sum for the tail.
+    assert(fabs(betaCDF(0x1p-12, 16.0, threshold) - 0.533630567222694112)
+        < 4 * double.epsilon);
+    const upper = 7.97836670235764718e-37;
+    assert(fabs(betaCCDF(0x1p-9, 16.0, threshold) / upper - 1) < 128 * double.epsilon);
+    assert(fabs(betaCDF(1 - 0x1p-9, threshold, 16.0) / upper - 1) < 128 * double.epsilon);
+
+    // A finite binomial sum gives distinct, ordered tails at adjacent inputs.
+    // Subtracting these CDFs gives the mass used by Harrell-Davis quantiles.
+    const x0 = 0x1.ff007fc01fef8p-10, x1 = 0x1.ff007fc01fef9p-10;
+    const lo0 = betaCDF(x0, 128.0, threshold), lo1 = betaCDF(x1, 128.0, threshold);
+    const hi0 = betaCCDF(x0, 128.0, threshold), hi1 = betaCCDF(x1, 128.0, threshold);
+    assert(lo0 < lo1 && hi0 > hi1);
+    assert(fabs(lo0 - 0.511720076976447088) < 4 * double.epsilon);
+    assert(fabs(hi1 - 0.488279923023552410) < 4 * double.epsilon);
+
+    // The binomial upper tail lies just above half the spacing below one.
+    const nearOne = 0x1.295d807581580p-10;
+    assert(betaCDF(nearOne, 16.0, threshold) == nextDown(1.0));
+    assert(betaCCDF(nearOne, 16.0, threshold) > 0x1p-54);
+
+    // Below the mean, both grid endpoints use the lower tail. The
+    // reference is P(Binomial(65663, 1/550) >= 128).
+    assert(fabs(betaCDF(1.0L / 550, 128.0L, 65536.0L)
+        - 0.22661317638237484727591938684312957672398726L) < 16 * real.epsilon);
+
+    // The power of two is a grid endpoint at every native real precision.
+    // Its immediate neighbors exercise interpolation in the two adjoining cells.
+    import std.math : nextUp;
+    const x = 0x1p-9L;
+    const left = nextDown(x), right = nextUp(x);
+    const lower = betaCDF(x, 128.0L, 65536.0L);
+    const upperAtX = betaCCDF(x, 128.0L, 65536.0L);
+    assert(betaCDF(left, 128.0L, 65536.0L) < lower && lower < betaCDF(right, 128.0L, 65536.0L));
+    assert(betaCCDF(left, 128.0L, 65536.0L) > upperAtX && upperAtX > betaCCDF(right, 128.0L, 65536.0L));
+    assert(fabs(betaCDF(x, 128.0L, 65536.0L)
+        - 0.5205291000064540333546022771317536690103321L) < 16 * real.epsilon);
+    assert(fabs(betaCCDF(x, 128.0L, 65536.0L)
+        - 0.4794708999935459666453977228682463309896679L) < 16 * real.epsilon);
 }
 
 /++
@@ -990,120 +1112,6 @@ version(mir_stat_test)
     alias V = Fp!128;
     enum expected = UInt!128.fromHexString("98a4507ad6bae4a2382c9a96ef96ec29");
     assert(betaLPDF(V(0.25), V(4096), V(12288)) == V(false, -125, expected));
-}
-
-// Stirling's log-gamma correction, with r=1/z and z>=16. The first omitted
-// term is smaller than 2e-23 at z=16, below double/80-bit real precision.
-private @safe pure nothrow @nogc
-real betaStirlingCorrection(real r)
-{
-    const r2 = r * r;
-    return r * (1.0L / 12 + r2 * (-1.0L / 360 + r2 * (1.0L / 1260
-        + r2 * (-1.0L / 1680 + r2 * (1.0L / 1188 + r2 * (-691.0L / 360360
-        + r2 * (1.0L / 156 + r2 * (-3617.0L / 122400
-        + r2 * (43867.0L / 244188)))))))));
-}
-
-// Recover rounding discarded by a*b. Splitting each operand into two parts
-// also works on DMD, whose std.math.fma need not provide a fused operation.
-// Callers scale the operands into [0,1], so splitting cannot overflow.
-private @safe pure nothrow @nogc
-real betaProductError(real a, real b, real product)
-{
-    enum real splitter = (1UL << ((real.mant_dig + 1) / 2)) + 1.0L;
-    const ca = splitter * a;
-    const ah = ca - (ca - a);
-    const al = a - ah;
-    const cb = splitter * b;
-    const bh = cb - (cb - b);
-    const bl = b - bh;
-    return ((ah * bh - product) + ah * bl + al * bh) + al * bl;
-}
-
-// log(1+z)-z for |z|<=1/2, without subtracting its nearly equal linear term.
-// With t=z/(2+z), log(1+z)=2*(t+t^3/3+t^5/5+...), and 2*t-z=-z*t.
-// Here |t|<=1/3, so the series converges rapidly even at the boundary.
-private @safe pure nothrow @nogc
-real betaLog1pmx(real z)
-{
-    const t = z / (2 + z);
-    const t2 = t * t;
-    real power = t * t2;
-    real sum = 0;
-    foreach (n; 0 .. 100)
-    {
-        const term = power / (3 + 2 * n);
-        const next = sum + term;
-        if (next == sum)
-            break;
-        sum = next;
-        power *= t2;
-    }
-    return -z * t + 2 * sum;
-}
-
-// For large shapes, the usual formula subtracts huge log-gamma terms to
-// recover a comparatively small log-density. Center the calculation at
-// p=a/(a+b) instead: a*log(x/p)+b*log((1-x)/(1-p)), plus normalization.
-// Near p, the two linear terms cancel mathematically. Remove them before
-// evaluation rather than asking floating-point subtraction to cancel them.
-private @safe pure nothrow @nogc
-real betaLargeShapeLPDF(real x, real a, real b)
-{
-    import std.math: log, log1p, fabs, frexp, ldexp;
-
-    if (x == 0 || x == 1)
-        return -real.infinity;
-    // Reflection keeps x<=1/2; its complement can then be compensated below.
-    if (x > 0.5L)
-    {
-        x = 1 - x;
-        const tmp = a;
-        a = b;
-        b = tmp;
-    }
-    const small = a < b ? a : b;
-    const large = a < b ? b : a;
-    const ratio = small / large;
-    const logRatioSum = log1p(ratio);
-
-    // d=a*(1-x)-b*x measures the displacement from p without rounding p
-    // first. That matters when a very narrow peak lies between adjacent
-    // floating-point values. Power-of-two scaling avoids overflow, and the
-    // product residuals preserve the displacement when the products agree.
-    int exponent;
-    frexp(large, exponent);
-    const scaledA = ldexp(a, -exponent);
-    const scaledB = ldexp(b, -exponent);
-    const q = 1 - x;
-    const aq = scaledA * q;
-    const bx = scaledB * x;
-    const d = (aq - bx) + (betaProductError(scaledA, q, aq)
-        - betaProductError(scaledB, x, bx) + scaledA * ((1 - q) - x));
-    const za = -d / scaledA;
-    const zb = d / scaledB;
-    real centered;
-    if (fabs(za) <= 0.5L && fabs(zb) <= 0.5L)
-        centered = a * betaLog1pmx(za) + b * betaLog1pmx(zb);
-    else
-    {
-        // Away from the peak, ordinary logarithms avoid rounding 1+z to
-        // zero in an extreme tail. Cancellation is no longer severe here.
-        const logSmallRatio = log(small) - log(large) - logRatioSum;
-        const logP = a < b ? logSmallRatio : -logRatioSum;
-        const logQ = a < b ? -logRatioSum : logSmallRatio;
-        // Combine before restoring the scale: an individual negative term
-        // can overflow even when the combined log-density is representable.
-        centered = large * ((a / large) * (log(x) - logP)
-            + (b / large) * (log1p(-x) - logQ));
-    }
-    // Stirling normalization, rearranged so a+b is never formed. In
-    // particular, a*b/(a+b) = small/(1+small/large), without a*b overflow.
-    return centered - log(x) - log1p(-x)
-        + 0.5L * (log(small) - logRatioSum)
-        - 0.9189385332046727417803297364056176398614L // log(sqrt(2*pi))
-        - betaStirlingCorrection(1 / a) - betaStirlingCorrection(1 / b)
-        + betaStirlingCorrection((1 / large) / (1 + ratio));
 }
 
 // Large-shape log densities must retain the small result after normalization.
