@@ -1047,7 +1047,7 @@ the weights move the quantile boundaries as well as changing the bar areas.
 Returns a relative-frequency accumulator with GC-owned boundaries and counts.
 
 The default relative interpretation with type1 selects observed quantiles.
-Choose WeightInterpretation.frequency with types 1 through 9 (type7 by default) for
+Choose WeightInterpretation.frequency with any QuantileAlgo (type7 by default) for
 occurrence counts. WeightInterpretation and QuantileAlgo may appear in
 either order after the optional Counts type; either option may be supplied alone.
 Algorithm-only calls use relative weights. The same convention applies to the RC

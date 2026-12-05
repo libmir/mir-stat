@@ -1702,7 +1702,7 @@ Algorithms used to calculate the quantile of an input `x` at probability `p`.
 Types 1 through 9 are the Hyndman-Fan estimators provided by R's `quantile` function.
 
 Ordinary quantiles support all eleven estimators and default to type7.
-Frequency quantiles support types 1 through 9 and default to type7.
+Frequency quantiles support all eleven estimators and default to type7.
 Relative quantiles support types 1 through 9 and both Harrell-Davis estimators,
 and default to type1. Choose the function according to what the weights represent.
 
@@ -1968,6 +1968,7 @@ enum QuantileAlgo {
     by type1, but can make the estimate sensitive to extreme observations.
 
     For ordinary data use the sample size n and boundaries $(TT t_i = i/n).
+    For occurrence counts use the expanded sample size and cumulative count fractions.
     For relative weights, let $(TT t_i) be cumulative normalized weights of sorted observations, with
     $(TT t_0 = 0) and $(TT t_n = 1). Compute Kish effective sample size
     $(TT nEff = (sum w)^2 / sum(w^2)) from the original positive-weight rows.
@@ -2050,7 +2051,7 @@ unittest
     static assert(__traits(compiles, quantileAssumeSorted!("trimmedHarrellDavis")(data, 0.5)));
 
     static assert(__traits(compiles, frequencyQuantile!(Q.type7)(data, weights, 0.5)));
-    static assert(!__traits(compiles, frequencyQuantile!(Q.harrellDavis)(data, weights, 0.5)));
+    static assert(__traits(compiles, frequencyQuantile!(Q.harrellDavis)(data, weights, 0.5)));
 
     static assert(__traits(compiles, weightedQuantile!(Q.type1)(data, weights, 0.5)));
     static assert(is(typeof(weightedQuantile!(Q.type3)(data, weights, 0.5)) == int));
@@ -2640,7 +2641,8 @@ private enum isWeightedInverseCDF(QuantileAlgo algorithm) =
 private enum selectsObservation(QuantileAlgo algorithm) =
     algorithm == QuantileAlgo.type1 || algorithm == QuantileAlgo.type3;
 
-private enum isFrequencyQuantileAlgo(QuantileAlgo algorithm) = isHyndmanFanQuantile!algorithm;
+private enum isFrequencyQuantileAlgo(QuantileAlgo algorithm) =
+    isHyndmanFanQuantile!algorithm || isHarrellDavis!algorithm;
 
 private enum supportsWeightedTableSpread(WeightInterpretation interpretation, QuantileAlgo algorithm) =
     interpretation == WeightInterpretation.frequency ? isHyndmanFanQuantile!algorithm : isWeightedInverseCDF!algorithm;
@@ -2777,7 +2779,7 @@ private real weightedBetaBoundary(real mass, real complement, real a, real b)
 // Choose both the mass coordinate and the probability tail carefully. The
 // smaller coordinate avoids endpoint rounding; subtracting lower or upper
 // beta probabilities avoids cancellation when forming interval coefficients.
-private auto weightedHarrellDavisAt(F, bool trimmed, Workspace)(scope Workspace workspace,
+private auto weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, Workspace)(scope Workspace workspace,
     real probability, real effectiveSize)
 {
     import std.math: fabs;
@@ -2789,7 +2791,16 @@ private auto weightedHarrellDavisAt(F, bool trimmed, Workspace)(scope Workspace 
     real scale = 0;
     const a = (effectiveSize + 1) * probability;
     const b = (effectiveSize + 1) * (1 - probability);
-    const total = workspace[$ - 1].cumulative;
+    const mass = workspace[$ - 1].cumulative;
+    const real total = mass;
+    real upperCoordinate(size_t i)
+    {
+        static if (frequency)
+            // Subtract exact counts before converting the remaining mass.
+            return i == 0 ? 1.0L : (mass - workspace[i - 1].cumulative) / total;
+        else
+            return workspace[i].upper / total;
+    }
     Summator!(real, Summation.kahan) coefficients, estimate;
     static if (trimmed)
     {
@@ -2804,9 +2815,9 @@ private auto weightedHarrellDavisAt(F, bool trimmed, Workspace)(scope Workspace 
         {
             const left = i == 0 ? 0.0L : workspace[i - 1].cumulative / total;
             const right = i + 1 == workspace.length ? 1.0L : workspace[i].cumulative / total;
-            const leftTail = left >= lower ? workspace[i].upper / total : window.lowerTail;
+            const leftTail = left >= lower ? upperCoordinate(i) : window.lowerTail;
             const rightTail = right <= upper ?
-                (i + 1 == workspace.length ? 0.0L : workspace[i + 1].upper / total) : window.upperTail;
+                (i + 1 == workspace.length ? 0.0L : upperCoordinate(i + 1)) : window.upperTail;
             if (min(right, upper) <= max(left, lower) && rightTail >= leftTail) continue;
             const value = cast(real) workspace[i].value;
             static if (ordinary)
@@ -2835,9 +2846,9 @@ private auto weightedHarrellDavisAt(F, bool trimmed, Workspace)(scope Workspace 
             const right = i + 1 == workspace.length ? 1.0L : workspace[i].cumulative / total;
             const clippedLeft = max(left, lower), clippedRight = min(right, upper);
             // Preserve independently accumulated suffixes for unclipped edges.
-            const leftTail = left >= lower ? workspace[i].upper / total : window.lowerTail;
+            const leftTail = left >= lower ? upperCoordinate(i) : window.lowerTail;
             const rightTail = right <= upper ?
-                (i + 1 == workspace.length ? 0.0L : workspace[i + 1].upper / total) : window.upperTail;
+                (i + 1 == workspace.length ? 0.0L : upperCoordinate(i + 1)) : window.upperTail;
             // Equal rounded prefixes may still enclose a nonzero upper mass.
             if (clippedRight <= clippedLeft && rightTail >= leftTail) continue;
             lowerCDF = weightedBetaBoundary(clippedLeft, leftTail, a, b);
@@ -2846,7 +2857,7 @@ private auto weightedHarrellDavisAt(F, bool trimmed, Workspace)(scope Workspace 
         else
             const upperCDF = i + 1 == workspace.length ? 1.0L :
                 weightedBetaBoundary(workspace[i].cumulative / total,
-                    workspace[i + 1].upper / total, a, b);
+                    upperCoordinate(i + 1), a, b);
         real coefficient;
         if (upperCDF <= 0.5L)
         {
@@ -2859,7 +2870,7 @@ private auto weightedHarrellDavisAt(F, bool trimmed, Workspace)(scope Workspace 
                 const upperTail = weightedBetaBoundary(rightTail, clippedRight, b, a);
             else
                 const upperTail = i + 1 == workspace.length ? 0.0L :
-                    weightedBetaBoundary(workspace[i + 1].upper / total,
+                    weightedBetaBoundary(upperCoordinate(i + 1),
                         workspace[i].cumulative / total, b, a);
             if (lowerCDF >= 0.5L)
             {
@@ -2874,7 +2885,7 @@ private auto weightedHarrellDavisAt(F, bool trimmed, Workspace)(scope Workspace 
                     static if (trimmed)
                         coefficient = weightedBetaBoundary(leftTail, clippedLeft, b, a) - upperTail;
                     else
-                        coefficient = weightedBetaBoundary(workspace[i].upper / total,
+                        coefficient = weightedBetaBoundary(upperCoordinate(i),
                             i == 0 ? 0.0L : workspace[i - 1].cumulative / total, b, a) - upperTail;
                 }
             }
@@ -3617,7 +3628,17 @@ private auto weightedQuantileAt(F, WeightInterpretation interpretation, Quantile
         return cast(F) workspace[0].value;
     if (probability == 1)
         return cast(F) workspace[$ - 1].value;
-    static if (interpretation == WeightInterpretation.frequency)
+    static if (isHarrellDavis!algorithm)
+    {
+        enum frequency = interpretation == WeightInterpretation.frequency;
+        static if (frequency)
+            const sampleSize = workspace[$ - 1].cumulative;
+        else
+            alias sampleSize = effectiveSize;
+        return weightedHarrellDavisAt!(F, algorithm == QuantileAlgo.trimmedHarrellDavis, frequency)(
+            workspace, probability, sampleSize);
+    }
+    else static if (interpretation == WeightInterpretation.frequency)
     {
         const total = workspace[$ - 1].cumulative;
         const rank = frequencyQuantileRank!algorithm(total, probability);
@@ -3627,9 +3648,6 @@ private auto weightedQuantileAt(F, WeightInterpretation interpretation, Quantile
     }
     else static if (isWeightedUniformQuantile!algorithm)
         return weightedUniformQuantileAt!(F, algorithm)(workspace, cast(real) probability, effectiveSize);
-    else static if (algorithm == QuantileAlgo.harrellDavis ||
-        algorithm == QuantileAlgo.trimmedHarrellDavis)
-        return weightedHarrellDavisAt!(F, algorithm == QuantileAlgo.trimmedHarrellDavis)(workspace, cast(real) probability, effectiveSize);
     else
     {
         const target = cast(real) probability * workspace[$ - 1].cumulative;
@@ -4902,12 +4920,13 @@ private auto allocatedWeightedQuantile(F, WeightInterpretation interpretation, Q
     import mir.ndslice.slice: IteratorOf;
     import std.traits: isPointer;
     enum scalar = isFloatingPoint!(Unqual!P);
+    enum selectFrequency = interpretation == WeightInterpretation.frequency && isHyndmanFanQuantile!algorithm;
     enum selectRelative = interpretation == WeightInterpretation.relative && isIntegral!Weight &&
         isWeightedInverseCDF!algorithm;
     static if (scalar)
     {
         enum selectBatch = preparation == WeightedQuantilePreparation.automatic &&
-            (interpretation == WeightInterpretation.frequency || selectRelative);
+            (selectFrequency || selectRelative);
         static if (selectBatch)
             alias levels = probabilities;
     }
@@ -4915,7 +4934,7 @@ private auto allocatedWeightedQuantile(F, WeightInterpretation interpretation, Q
     {
         scope auto levels = quantileSlice(probabilities);
         enum selectBatch = preparation == WeightedQuantilePreparation.automatic &&
-            (interpretation == WeightInterpretation.frequency || selectRelative) &&
+            (selectFrequency || selectRelative) &&
             isPointer!(IteratorOf!(typeof(levels)));
     }
     static if (preparation == WeightedQuantilePreparation.assumeSorted)
@@ -5078,10 +5097,11 @@ version(mir_stat_test) @safe unittest
 Types 1 through 3 select the same ranks as $(LREF quantile) on the expanded sample.
 Type 2 averages adjacent ranks at an ordinary type 2 boundary, including when
 both ranks belong to one observation. Types 4 through 9 interpolate between
-adjacent ranks using the total count as the sample size.
+adjacent ranks using the total count as the sample size. Both Harrell-Davis estimators
+integrate beta mass between cumulative count boundaries using the same total.
 Params:
     F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
-    algorithm = type1 through type9 (default type7)
+    algorithm = any QuantileAlgo estimator (default type7)
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total at most min(ulong.max, 2^^real.mant_dig)
     probabilities = a scalar, a one-dimensional batch, or variadic probabilities in [0, 1]; omit for the minimum, quartiles, and maximum
@@ -5145,6 +5165,74 @@ version(mir_stat_test) @safe pure nothrow @nogc unittest
     const table = rcFrequencyQuantileTableSortFirst(values, counts);
     assert(table.quantile!(QuantileAlgo.type2)(1.0 / total) == 2);
     assert(table.quantile!(QuantileAlgo.type2)(1.5 / total) == 4);
+}
+
+version(mir_stat_test)
+@safe unittest
+{
+    import std.math : fabs;
+    const double[6] levels = [1, 0.125, 0.5, 0, 0.875, 0.5];
+    uint seed = 7;
+    foreach (trial; 0 .. 16)
+    {
+        int[8] data, counts;
+        int[] expanded;
+        foreach (i; 0 .. data.length)
+        {
+            seed = seed * 1664525 + 1013904223;
+            data[i] = cast(int)((seed >> 20) % 7) - 3;
+            counts[i] = i == 0 ? 1 : cast(int)((seed >> 16) % 4);
+            foreach (_; 0 .. counts[i]) expanded ~= data[i];
+        }
+        auto table = frequencyQuantileTableSortFirst(data, counts);
+        static foreach (algo; [QuantileAlgo.harrellDavis, QuantileAlgo.trimmedHarrellDavis])
+        {{
+            auto expected = quantile!algo(expanded, levels);
+            auto actual = frequencyQuantile!algo(data, counts, levels);
+            foreach (i, p; levels)
+            {
+                assert(fabs(actual[i] - expected[i]) < 2e-13);
+                assert(table.quantile!algo(p) == actual[i]);
+            }
+        }}
+    }
+}
+
+version(mir_stat_test)
+@safe unittest
+{
+    import std.math : fabs;
+    alias A = QuantileAlgo;
+    const int[2] values = [0, 1];
+    enum ulong n = 1UL << 32;
+    const ulong left = n / 2 + 16384;
+    const ulong[2] counts = [left, n - left];
+    auto table = frequencyQuantileTableSortFirst(values, counts);
+    auto partitions = frequencyQuantileTableByPartition(values, counts);
+    static assert(!__traits(compiles, partitions.quantile!(A.harrellDavis)(0.5)));
+    static assert(!__traits(compiles, partitions.quantile!(A.trimmedHarrellDavis)(0.5)));
+    // Integrating the symmetric beta density above left/n, over its
+    // full support or its central interval of width 1/sqrt(n).
+    assert(fabs(table.quantile!(A.harrellDavis)(0.5) - 0.308537538713L) < 2e-11);
+    assert(fabs(table.quantile!(A.trimmedHarrellDavis)(0.5) - 0.219546787410L) < 2e-11);
+    static foreach (algo; [A.harrellDavis, A.trimmedHarrellDavis])
+    {{
+        auto split = frequencyQuantile!algo([0, 1, 0], [left - 1, n - left, 1UL], 0.5);
+        assert(fabs(split - table.quantile!algo(0.5)) < 2e-14);
+        assert(frequencyQuantile!algo([7], [1], 0.25) == 7);
+    }}
+    // With N=2^53-1 and p=N/(N+1), the beta(N,1) CDF is x^N.
+    // Only the last occurrence has value one. The discarded lower mass
+    // in the trimmed version is below the floating-point range here.
+    import std.math : expm1, log1p;
+    enum ulong large = (1UL << 53) - 1;
+    const ulong[2] last = [large - 1, 1];
+    const p = 1 - 0x1p-53L;
+    const tail = -expm1(large * log1p(-1.0L / large));
+    static foreach (algo; [A.harrellDavis, A.trimmedHarrellDavis])
+        assert(fabs(frequencyQuantile!(real, algo)(values, last, p) - tail) < 2e-13L);
+    // At total count nine the trimmed median includes only ranks 4 to 6.
+    assert(frequencyQuantile!(A.trimmedHarrellDavis)([0.0, 1.0, double.max], [3, 3, 3], 0.5) == 1);
 }
 
 /++
@@ -5588,7 +5676,7 @@ private auto dispatchSortedWeightedQuantile(F, WeightInterpretation interpretati
 /++ Copy and order positive-count rows before evaluating expanded-sample quantiles.
 Params:
     F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
-    algorithm = type1 through type9 (default type7)
+    algorithm = any QuantileAlgo estimator (default type7)
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
     probabilities = a scalar, a one-dimensional batch, or variadic probabilities in [0, 1]; omit for the minimum, quartiles, and maximum
@@ -5740,7 +5828,7 @@ version(mir_stat_test) @safe unittest
 /++ Copy and order positive-count rows before evaluating expanded-sample quantiles.
 Params:
     F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
-    algorithm = type1 through type9 (default type7)
+    algorithm = any QuantileAlgo estimator (default type7)
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
     probabilities = a scalar, a one-dimensional batch, or variadic probabilities in [0, 1]; omit for the minimum, quartiles, and maximum
@@ -5854,7 +5942,7 @@ version(mir_stat_test) @safe pure nothrow @nogc unittest
 /++ Copy and order positive-count rows before evaluating expanded-sample quantiles.
 Params:
     F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
-    algorithm = type1 through type9 (default type7)
+    algorithm = any QuantileAlgo estimator (default type7)
     allocator = allocator for scratch and any batch result
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
@@ -5986,7 +6074,7 @@ version(mir_stat_test) @system unittest
 /++ Compute expanded-sample quantiles directly from ordered observation/count rows.
 Params:
     F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
-    algorithm = type1 through type9 (default type7)
+    algorithm = any QuantileAlgo estimator (default type7)
     data = one-dimensional observations; positive-count rows must be ordered by value, then count within ties
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
     probabilities = a scalar, a one-dimensional batch, or variadic probabilities in [0, 1]; omit for the minimum, quartiles, and maximum
@@ -6223,7 +6311,7 @@ private size_t weightedRowIndexWords(Mass)(size_t rows) @safe pure nothrow @nogc
 /++ Size a ulong workspace for frequency quantiles.
 Pass the number of rows and optionally the number of positive counts.
 Params:
-    algorithm = type1 through type9 (default type7)
+    algorithm = any QuantileAlgo estimator (default type7)
 Returns:
     The required number of ulong elements, or an upper bound when only the row count is given.
 Throws:
@@ -6523,7 +6611,7 @@ private void weightedQuantileIntoImpl(WeightInterpretation interpretation, Quant
 Positive-count rows come first, ordered by value and then by count within ties.
 The five storage regions must be mutually disjoint, with distinct elements in each writable view.
 Params:
-    algorithm = type1 through type9 (default type7)
+    algorithm = any QuantileAlgo estimator (default type7)
     data = writable one-dimensional observations, finite wherever the count is positive
     counts = aligned writable whole-number counts as for $(LREF frequencyQuantile)
     probabilities = one-dimensional batch of probabilities in [0, 1]
@@ -6696,7 +6784,7 @@ version(mir_stat_test) @safe pure nothrow @nogc unittest
 
 /++ Write expanded-sample quantiles from ordered rows. All storage regions must be mutually disjoint.
 Params:
-    algorithm = type1 through type9 (default type7)
+    algorithm = any QuantileAlgo estimator (default type7)
     data = one-dimensional observations; positive-count rows must be ordered by value, then count within ties
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
     probabilities = one-dimensional batch of probabilities in [0, 1]
@@ -7162,7 +7250,7 @@ unittest
 /++ Compute quantiles of the sample represented by occurrence counts without expanding it.
 Params:
     F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
-    algorithm = type1 through type9 (default type7)
+    algorithm = any QuantileAlgo estimator (default type7)
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
     probabilities = a scalar, a one-dimensional batch, or variadic probabilities in [0, 1]; omit for the minimum, quartiles, and maximum
@@ -7378,7 +7466,7 @@ unittest
 /++ Compute expanded-sample quantiles directly from ordered observation/count rows.
 Params:
     F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
-    algorithm = type1 through type9 (default type7)
+    algorithm = any QuantileAlgo estimator (default type7)
     data = one-dimensional observations; positive-count rows must be ordered by value, then count within ties
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
     probabilities = a scalar, a one-dimensional batch, or variadic probabilities in [0, 1]; omit for the minimum, quartiles, and maximum
@@ -7526,7 +7614,7 @@ version(mir_stat_test) @system unittest
 /++ Compute quantiles of the sample represented by occurrence counts without expanding it.
 Params:
     F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
-    algorithm = type1 through type9 (default type7)
+    algorithm = any QuantileAlgo estimator (default type7)
     allocator = allocator for scratch and any batch result
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
@@ -8745,7 +8833,7 @@ unittest
 /++ Compute expanded-sample quantiles directly from ordered observation/count rows.
 Params:
     F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
-    algorithm = type1 through type9 (default type7)
+    algorithm = any QuantileAlgo estimator (default type7)
     allocator = allocator for scratch and any batch result
     data = one-dimensional observations; positive-count rows must be ordered by value, then count within ties
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
@@ -9444,7 +9532,7 @@ struct FrequencyQuantileTable(Iterator, bool customAllocated = false)
 
     /++ Params:
         F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
-        algorithm = type1 through type9 (default type7)
+        algorithm = any QuantileAlgo estimator (default type7)
         probability = floating-point probability in [0, 1]
     Returns:
         The quantile at the requested probability. Endpoints select the positive-weight extrema.
@@ -9848,7 +9936,7 @@ version(mir_stat_test)
     values[] = 42;
     counts[] = 0;
     assert(table.quantile(0.0) == 0 && table.quantile(1.0) == 10);
-    static assert(!__traits(compiles, table.quantile!(A.harrellDavis)(0.5)));
+    assert(table.quantile!(A.harrellDavis)(0.5).approxEqual(rcquantile!(A.harrellDavis)(expanded, 0.5)));
     static assert(!__traits(compiles, table.interquartileRange!(A.harrellDavis)));
     static assert(!__traits(compiles, table.quantile!int(0.5)));
     static assert(!__traits(compiles, table.interquartileRange!int));
@@ -10499,7 +10587,7 @@ private struct PartitionedWeightedQuantileTableImpl(Iterator, StateIterator, boo
     private enum defaultAlgorithm = weightedTableDefault!interpretation;
     private import std.traits: isNumeric;
     private enum supports(QuantileAlgo algorithm) = interpretation == WeightInterpretation.frequency
-        ? validWeightedQuantileOptions!(interpretation, algorithm) : isWeightedInverseCDF!algorithm;
+        ? isHyndmanFanQuantile!algorithm : isWeightedInverseCDF!algorithm;
     private alias Element = typeof(entries[0].value);
     private alias A = QuantileAlgo;
 
@@ -12289,7 +12377,7 @@ Omitting probabilities returns the minimum, quartiles, and maximum using
 
 $(H4 Choosing a weighted counterpart)
 
-With equal positive relative weights, types 1 through 9 have the same
+With equal positive relative weights, all eleven estimators have the same
 mathematical definition as their ordinary counterparts.
 
 Weighted quantiles with relative weights default to `type1`. Select
@@ -12297,7 +12385,7 @@ weighted `type7` to use the ordinary default definition with equal weights.
 At a cumulative probability boundary, rounding can cause the two
 implementations to select different observations.
 If the weights count repeated observations, frequency interpretation supports
-types 1 through 9 and matches the corresponding quantile of the expanded
+all eleven estimators and matches the corresponding quantile of the expanded
 sample. The `QuantileAlgo` documentation describes each weighted
 definition.
 

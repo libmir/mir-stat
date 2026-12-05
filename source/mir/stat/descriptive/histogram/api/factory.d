@@ -2991,7 +2991,8 @@ package void testQuantileAxes(alias create, alias copy, alias make, alias counts
     const double[3] outcomes = [0, 10, 20];
     const uint[3] occurrences = [2, 3, 4];
     const double[9] expanded = [0, 0, 10, 10, 10, 20, 20, 20, 20];
-    static foreach (q; [Q.type1, Q.type2, Q.type3, Q.type4, Q.type5, Q.type6, Q.type7, Q.type8, Q.type9])
+    import std.traits : EnumMembers;
+    static foreach (q; EnumMembers!Q)
     {{
         import mir.math.common: approxEqual;
         auto axisFromRows = create!q(expanded, levels);
@@ -3008,8 +3009,6 @@ package void testQuantileAxes(alias create, alias copy, alias make, alias counts
     auto frequencyDefaults = weightedMake!(W.frequency)(values, weights, levels);
     auto frequencyExplicit = weightedMake!(Q.type7, W.frequency)(values, weights, levels);
     assert(frequencyDefaults.counts == frequencyExplicit.counts);
-    static assert(!__traits(compiles, weightedCreate!(W.frequency, Q.harrellDavis)(values, weights, levels)));
-    static assert(!__traits(compiles, weightedMake!(W.frequency, Q.harrellDavis)(values, weights, levels)));
     static foreach (quantileOptions; [
         tuple(WeightInterpretation.relative, QuantileAlgo.type1),
         tuple(WeightInterpretation.relative, QuantileAlgo.type7),
