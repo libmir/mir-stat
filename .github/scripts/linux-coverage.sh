@@ -11,6 +11,7 @@ else
     build=$(mktemp -d)
 fi
 trap 'rm -rf -- "$build"' EXIT
+shared_report=source-mir-stat-distribution-internal-beta_large_shape.lst
 for group in descriptive remaining; do
     mkdir "$build/$group"
     cd "$build/$group"
@@ -24,10 +25,12 @@ for group in descriptive remaining; do
         cat >> dub.sdl <<'SDL'
 
 sourcePaths "source/mir/stat/descriptive"
-sourceFiles "source/mir/stat/internal/borrow.d"
+sourceFiles "source/mir/stat/internal/borrow.d" "source/mir/stat/distribution/internal/beta_large_shape.d"
 importPaths "source"
 SDL
     else
+        # Seed the shared kernel report so druntime adds hits from both groups.
+        mv "$project/$shared_report" .
         cat >> dub.sdl <<'SDL'
 
 excludedSourceFiles "source/mir/stat/descriptive/*" "source/mir/stat/internal/borrow.d"
@@ -35,7 +38,7 @@ SDL
     fi
 
     echo "Running Linux general coverage ($group)"
-    bash "$project/.github/scripts/linux-resources.sh" run dub test --build=unittest-cov
+    bash "$project/.github/scripts/linux-resources.sh" run dub test --build=unittest-cov -- --DRT-covopt=merge:1
     # A fresh checkout resolves dependencies on its first build. Reuse that
     # selection for the remaining group and subsequent workflow steps.
     if [[ -f dub.selections.json && ! -f "$project/dub.selections.json" ]]; then
