@@ -560,9 +560,15 @@ return, or $(LREF makeWeightedInterquartileRange) for a custom allocator.
 Migration: this ordinary name previously used reference-counted scratch.
 Call $(LREF rcWeightedInterquartileRange) to retain that allocation policy and support for
 `@nogc` callers. GC scratch can remain allocated until collection.
+
+Params:
+    F = optional result type
+    algorithm = estimator, defaulting to type1
+    method = relative estimation method for both quartiles, defaulting to automatic
 +/
-template weightedInterquartileRange(F, QuantileAlgo algorithm = QuantileAlgo.type1)
-    if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm) &&
+template weightedInterquartileRange(F, QuantileAlgo algorithm = QuantileAlgo.type1,
+    RelativeQuantileMethod method = RelativeQuantileMethod.automatic)
+    if (!is(F : RelativeQuantileMethod) && validRelativeQuantileMethod!(algorithm, method) &&
         (isFloatingPoint!F || (selectsObservation!algorithm && isIntegral!F)))
 {
     /++
@@ -574,7 +580,7 @@ template weightedInterquartileRange(F, QuantileAlgo algorithm = QuantileAlgo.typ
         scope auto ref Data data, scope auto ref Weights weights)
     {
         QuantileContext context;
-        return allocatedWeightedSpread!(F, WeightInterpretation.relative, algorithm, QuantileAllocation.gc)(context, data, weights);
+        return allocatedWeightedSpread!(F, WeightInterpretation.relative, algorithm, QuantileAllocation.gc, false, method)(context, data, weights);
     }
 
     /++ Query an ordered observation/weight pair.
@@ -587,20 +593,21 @@ template weightedInterquartileRange(F, QuantileAlgo algorithm = QuantileAlgo.typ
     F weightedInterquartileRange(Rows)(scope auto ref Rows rows)
         if (isSortedWeightedObservations!Rows)
     {
-        return .weightedInterquartileRangeAssumeSorted!(F, algorithm)(rows);
+        return .weightedInterquartileRangeAssumeSorted!(F, algorithm, method)(rows);
     }
 }
 
 /// ditto
-template weightedInterquartileRange(QuantileAlgo algorithm = QuantileAlgo.type1)
-    if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm))
+template weightedInterquartileRange(QuantileAlgo algorithm = QuantileAlgo.type1,
+    RelativeQuantileMethod method = RelativeQuantileMethod.automatic)
+    if (validRelativeQuantileMethod!(algorithm, method))
 {
     /// ditto
     auto weightedInterquartileRange(Data, Weights)(
         scope auto ref Data data, scope auto ref Weights weights)
     {
         alias F = WeightedQuantileResult!(Data, algorithm);
-        return .weightedInterquartileRange!(F, algorithm)(data, weights);
+        return .weightedInterquartileRange!(F, algorithm, method)(data, weights);
     }
 
     /// ditto
@@ -608,7 +615,7 @@ template weightedInterquartileRange(QuantileAlgo algorithm = QuantileAlgo.type1)
         if (isSortedWeightedObservations!Rows)
     {
         alias F = WeightedQuantileResult!(typeof(rows.values), algorithm);
-        return .weightedInterquartileRange!(F, algorithm)(rows);
+        return .weightedInterquartileRange!(F, algorithm, method)(rows);
     }
 }
 
@@ -656,6 +663,7 @@ template frequencyInterquartileRangeAssumeSorted(QuantileAlgo algorithm)
 Params:
     F = optional result type, inferred as for $(LREF weightedInterquartileRange) when omitted
     algorithm = estimator, defaulting to type1.
+    method = relative estimation method for both quartiles, defaulting to automatic
     data = one-dimensional observations in ascending order among positive-weight rows.
         Arrays, Mir slices, and containers convertible to a Mir slice of the same
         element type are accepted, including when wrapped in a default ascending
@@ -667,14 +675,15 @@ Returns:
     The weighted 75th percentile minus the weighted 25th percentile, with the result
     type and integer range checks of $(LREF weightedInterquartileRange).
 +/
-template weightedInterquartileRangeAssumeSorted(F, QuantileAlgo algorithm = QuantileAlgo.type1)
-    if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm) &&
+template weightedInterquartileRangeAssumeSorted(F, QuantileAlgo algorithm = QuantileAlgo.type1,
+    RelativeQuantileMethod method = RelativeQuantileMethod.automatic)
+    if (!is(F : RelativeQuantileMethod) && validRelativeQuantileMethod!(algorithm, method) &&
         (isFloatingPoint!F || (selectsObservation!algorithm && isIntegral!F)))
 {
     /// ditto
     F weightedInterquartileRangeAssumeSorted(Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
     {
-        return sortedWeightedSpread!(F, WeightInterpretation.relative, algorithm)(data, weights);
+        return sortedWeightedSpread!(F, WeightInterpretation.relative, algorithm, method)(data, weights);
     }
 
     /++ Query an ordered observation/weight pair using the same options as the two-input overload.
@@ -687,25 +696,26 @@ template weightedInterquartileRangeAssumeSorted(F, QuantileAlgo algorithm = Quan
     F weightedInterquartileRangeAssumeSorted(Rows)(scope auto ref Rows rows)
         if (isSortedWeightedObservations!Rows)
     {
-        return .weightedInterquartileRangeAssumeSorted!(F, algorithm)(rows.values, rows.weights);
+        return .weightedInterquartileRangeAssumeSorted!(F, algorithm, method)(rows.values, rows.weights);
     }
 }
 
 /// ditto
-template weightedInterquartileRangeAssumeSorted(QuantileAlgo algorithm = QuantileAlgo.type1)
-    if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm))
+template weightedInterquartileRangeAssumeSorted(QuantileAlgo algorithm = QuantileAlgo.type1,
+    RelativeQuantileMethod method = RelativeQuantileMethod.automatic)
+    if (validRelativeQuantileMethod!(algorithm, method))
 {
     /// ditto
     auto weightedInterquartileRangeAssumeSorted(Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
     {
-        return sortedWeightedSpread!(void, WeightInterpretation.relative, algorithm)(data, weights);
+        return sortedWeightedSpread!(void, WeightInterpretation.relative, algorithm, method)(data, weights);
     }
 
     /// ditto
     auto weightedInterquartileRangeAssumeSorted(Rows)(scope auto ref Rows rows)
         if (isSortedWeightedObservations!Rows)
     {
-        return .weightedInterquartileRangeAssumeSorted!algorithm(rows.values, rows.weights);
+        return .weightedInterquartileRangeAssumeSorted!(algorithm, method)(rows.values, rows.weights);
     }
 }
 
@@ -1041,9 +1051,15 @@ return, or $(LREF makeWeightedMedianAbsoluteDeviation) for a custom allocator.
 Migration: this ordinary name previously used reference-counted scratch.
 Call $(LREF rcWeightedMedianAbsoluteDeviation) to retain that allocation policy and support for
 `@nogc` callers. GC scratch can remain allocated until collection.
+
+Params:
+    F = optional result type
+    algorithm = estimator, defaulting to type2
+    method = relative estimation method for both the center and the median of the deviations, defaulting to automatic
 +/
-template weightedMedianAbsoluteDeviation(F, QuantileAlgo algorithm = QuantileAlgo.type2)
-    if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm))
+template weightedMedianAbsoluteDeviation(F, QuantileAlgo algorithm = QuantileAlgo.type2,
+    RelativeQuantileMethod method = RelativeQuantileMethod.automatic)
+    if (!is(F : RelativeQuantileMethod) && validRelativeQuantileMethod!(algorithm, method))
 {
     /++
     Params:
@@ -1054,20 +1070,21 @@ template weightedMedianAbsoluteDeviation(F, QuantileAlgo algorithm = QuantileAlg
         scope auto ref Data data, scope auto ref Weights weights)
     {
         QuantileContext context;
-        return allocatedWeightedMAD!(F, WeightInterpretation.relative, algorithm, QuantileAllocation.gc)(context, data, weights);
+        return allocatedWeightedMAD!(F, WeightInterpretation.relative, algorithm, QuantileAllocation.gc, method)(context, data, weights);
     }
 }
 
 /// ditto
-template weightedMedianAbsoluteDeviation(QuantileAlgo algorithm = QuantileAlgo.type2)
-    if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm))
+template weightedMedianAbsoluteDeviation(QuantileAlgo algorithm = QuantileAlgo.type2,
+    RelativeQuantileMethod method = RelativeQuantileMethod.automatic)
+    if (validRelativeQuantileMethod!(algorithm, method))
 {
     /// ditto
     auto weightedMedianAbsoluteDeviation(Data, Weights)(
         scope auto ref Data data, scope auto ref Weights weights)
     {
         import mir.primitives: DeepElementType;
-        return .weightedMedianAbsoluteDeviation!(DeepElementType!Data, algorithm)(data, weights);
+        return .weightedMedianAbsoluteDeviation!(DeepElementType!Data, algorithm, method)(data, weights);
     }
 }
 
@@ -15498,10 +15515,10 @@ version(mir_stat_test)
 }
 
 private auto sortedWeightedSpread(F, WeightInterpretation interpretation, QuantileAlgo algorithm,
-    Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
+    RelativeQuantileMethod method = RelativeQuantileMethod.automatic, Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
 {
     static if (isPhobosSortedRange!Data)
-        return sortedWeightedSpread!(F, interpretation, algorithm)(sortedQuantileValues(data).release, weights);
+        return sortedWeightedSpread!(F, interpretation, algorithm, method)(sortedQuantileValues(data).release, weights);
     else
     {
         scope auto values = weightedObservationSlice(data);
@@ -15510,13 +15527,23 @@ private auto sortedWeightedSpread(F, WeightInterpretation interpretation, Quanti
         else
             alias Result = F;
         QuantileContext context;
-        return allocatedWeightedSpread!(Result, interpretation, algorithm, QuantileAllocation.gc, true)(
+        return allocatedWeightedSpread!(Result, interpretation, algorithm, QuantileAllocation.gc, true, method)(
             context, values, weights);
     }
 }
 
+// Subtraction is exact for a same-sign cluster spanning at most a factor
+// of two. Keep the original element type so ordering and weight ties survive.
+private struct RelativeSpreadOffset(T)
+{
+    T origin;
+    this(T origin) { this.origin = origin; }
+    T opCall(T value) const { return value - origin; }
+}
+
 private F allocatedWeightedSpread(F, WeightInterpretation interpretation, QuantileAlgo algorithm,
-    QuantileAllocation allocation, bool assumeSorted = false, Context, Data, Weights)(ref Context context,
+    QuantileAllocation allocation, bool assumeSorted = false,
+    RelativeQuantileMethod method = RelativeQuantileMethod.automatic, Context, Data, Weights)(ref Context context,
     scope auto ref Data data, scope auto ref Weights weights)
 {
     import mir.primitives: DeepElementType;
@@ -15527,13 +15554,13 @@ private F allocatedWeightedSpread(F, WeightInterpretation interpretation, Quanti
     static if (interpretation == WeightInterpretation.frequency)
     {
         alias Parts = QuantileParts!(Element, real);
-        auto quartiles = allocatedWeightedQuantile!(Parts, interpretation, algorithm, allocation, 2, preparation)(
+        auto quartiles = allocatedWeightedQuantile!(Parts, interpretation, algorithm, allocation, 2, preparation, method)(
             context, weights, data, probabilities);
         return quantileSpreadFromParts!(F, real)(quartiles[0], quartiles[1]);
     }
     else static if (selectsObservation!algorithm && isIntegral!Element)
     {
-        auto quartiles = allocatedWeightedQuantile!(Element, interpretation, algorithm, allocation, 2, preparation)(
+        auto quartiles = allocatedWeightedQuantile!(Element, interpretation, algorithm, allocation, 2, preparation, method)(
             context, weights, data, probabilities);
         const ulong distance = cast(ulong) quartiles[1] - cast(ulong) quartiles[0];
         static if (isIntegral!F)
@@ -15544,10 +15571,50 @@ private F allocatedWeightedSpread(F, WeightInterpretation interpretation, Quanti
     {
         static assert(isFloatingPoint!F,
             "weightedInterquartileRange: nonintegral observations require a floating result");
-        auto quartiles = allocatedWeightedQuantile!(real, interpretation, algorithm, allocation, 2, preparation)(
-            context, weights, data, probabilities);
+        import mir.ndslice.topology : vmap;
+        import std.algorithm : min, max;
+        scope auto values = weightedObservationSlice(data);
+        static if (selectsObservation!algorithm)
+            alias observations = values;
+        else
+        {
+            scope auto masses = quantileSlice(weights);
+            assert(values.length == masses.length, "weightedQuantile: values and weights must have equal lengths");
+            Element low = Element.max;
+            static if (isFloatingPoint!Element) Element high = -Element.max;
+            else Element high = Element.min;
+            foreach (i; 0 .. masses.length)
+                if (masses[i] > 0)
+                {
+                    const x = values[i];
+                    low = min(low, x);
+                    high = max(high, x);
+                }
+            // Compare the gap in the observation type. For same-sign integers
+            // the subtraction fits, including when low is the signed minimum.
+            Element origin = 0;
+            if (low > 0 && high >= low && high - low <= low ||
+                high < 0 && high >= low && -(high - low) >= high)
+                origin = low;
+            scope auto observations = values.lightScope.vmap(RelativeSpreadOffset!Element(origin));
+        }
+        auto quartiles = allocatedWeightedQuantile!(real, interpretation, algorithm, allocation, 2, preparation, method)(
+            context, weights, observations, probabilities);
         return cast(F)(quartiles[1] - quartiles[0]);
     }
+}
+
+version(mir_stat_test) @safe pure nothrow unittest
+{
+    import std.math : abs;
+    long[4] shifted = [long.max - 1, long.max - 1, long.max, long.max];
+    long[4] small = [0, 0, 1, 1];
+    int[4] unit = 1;
+    static foreach (a; [QuantileAlgo.type5, QuantileAlgo.harrellDavis, QuantileAlgo.trimmedHarrellDavis])
+        assert(abs(weightedInterquartileRange!a(shifted, unit) - weightedInterquartileRange!a(small, unit)) < 1e-12);
+    int[4] weights = [1, 2, 2, 4];
+    assert(weightedInterquartileRange!(QuantileAlgo.type7, RelativeQuantileMethod.fractionalRank)(shifted, weights) ==
+        weightedInterquartileRange!(QuantileAlgo.type7, RelativeQuantileMethod.fractionalRank)(small, weights));
 }
 
 /++ Compute the interquartile range of the sample represented by counts.
@@ -15634,9 +15701,11 @@ real precision depends on the compiler and platform.
 Params:
     F = result type; inferred as for weightedQuantile when omitted
     algorithm = type1 by default
+    method = relative estimation method for both quartiles, defaulting to automatic
 +/
-template rcWeightedInterquartileRange(F, QuantileAlgo algorithm = QuantileAlgo.type1)
-    if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm) &&
+template rcWeightedInterquartileRange(F, QuantileAlgo algorithm = QuantileAlgo.type1,
+    RelativeQuantileMethod method = RelativeQuantileMethod.automatic)
+    if (!is(F : RelativeQuantileMethod) && validRelativeQuantileMethod!(algorithm, method) &&
         (isFloatingPoint!F || (selectsObservation!algorithm && isIntegral!F)))
 {
     /++
@@ -15648,7 +15717,7 @@ template rcWeightedInterquartileRange(F, QuantileAlgo algorithm = QuantileAlgo.t
         scope auto ref Data data, scope auto ref Weights weights)
     {
         QuantileContext context;
-        return allocatedWeightedSpread!(F, WeightInterpretation.relative, algorithm, QuantileAllocation.rc)(context, data, weights);
+        return allocatedWeightedSpread!(F, WeightInterpretation.relative, algorithm, QuantileAllocation.rc, false, method)(context, data, weights);
     }
 
     /++ Query an ordered observation/weight pair.
@@ -15662,21 +15731,22 @@ template rcWeightedInterquartileRange(F, QuantileAlgo algorithm = QuantileAlgo.t
         if (isSortedWeightedObservations!Rows)
     {
         QuantileContext context;
-        return allocatedWeightedSpread!(F, WeightInterpretation.relative, algorithm, QuantileAllocation.rc, true)(
+        return allocatedWeightedSpread!(F, WeightInterpretation.relative, algorithm, QuantileAllocation.rc, true, method)(
             context, rows.values, rows.weights);
     }
 }
 
 /// ditto
-template rcWeightedInterquartileRange(QuantileAlgo algorithm = QuantileAlgo.type1)
-    if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm))
+template rcWeightedInterquartileRange(QuantileAlgo algorithm = QuantileAlgo.type1,
+    RelativeQuantileMethod method = RelativeQuantileMethod.automatic)
+    if (validRelativeQuantileMethod!(algorithm, method))
 {
     /// ditto
     auto rcWeightedInterquartileRange(Data, Weights)(
         scope auto ref Data data, scope auto ref Weights weights)
     {
         alias F = WeightedQuantileResult!(Data, algorithm);
-        return .rcWeightedInterquartileRange!(F, algorithm)(data, weights);
+        return .rcWeightedInterquartileRange!(F, algorithm, method)(data, weights);
     }
 
     /// ditto
@@ -15684,8 +15754,29 @@ template rcWeightedInterquartileRange(QuantileAlgo algorithm = QuantileAlgo.type
         if (isSortedWeightedObservations!Rows)
     {
         alias F = WeightedQuantileResult!(typeof(rows.values), algorithm);
-        return .rcWeightedInterquartileRange!(F, algorithm)(rows);
+        return .rcWeightedInterquartileRange!(F, algorithm, method)(rows);
     }
+}
+
+version(mir_stat_test) @system unittest
+{
+    import std.experimental.allocator.mallocator : Mallocator;
+    alias A = QuantileAlgo;
+    alias M = RelativeQuantileMethod;
+    const double[4] values = [0, 1, 10, 100];
+    const int[4] weights = [1, 6, 2, 1];
+    auto rows = assumeWeightedSorted(values[], weights[]);
+    auto q = weightedQuantile!(A.type7, M.fractionalRank)(values, weights, [0.25, 0.75]);
+    const spread = q[1] - q[0];
+    assert(spread == 4.5);
+    assert(weightedInterquartileRange!(A.type7, M.fractionalRank)(values, weights) == spread);
+    assert(weightedInterquartileRange!(A.type7, M.fractionalRank)(rows) == spread);
+    assert(weightedInterquartileRangeAssumeSorted!(A.type7, M.fractionalRank)(values, weights) == spread);
+    assert(rcWeightedInterquartileRange!(A.type7, M.fractionalRank)(rows) == spread);
+    assert(makeWeightedInterquartileRange!(float, A.type7, M.fractionalRank)(
+        Mallocator.instance, values, weights) == spread);
+    assert(weightedInterquartileRange!(A.type7, M.akinshin)(rows) == weightedInterquartileRange!(A.type7)(rows));
+    static assert(!__traits(compiles, weightedInterquartileRange!(A.type3, M.akinshin)(rows)));
 }
 
 /// The quantile convention determines the spread of the same weighted data.
@@ -16439,9 +16530,11 @@ storage management; there is no input-modification option.
 Params:
     F = output type, inferred as for weightedInterquartileRange when omitted
     algorithm = type1 by default
+    method = relative estimation method for both quartiles, defaulting to automatic
 +/
-template makeWeightedInterquartileRange(F, QuantileAlgo algorithm = QuantileAlgo.type1)
-    if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm) &&
+template makeWeightedInterquartileRange(F, QuantileAlgo algorithm = QuantileAlgo.type1,
+    RelativeQuantileMethod method = RelativeQuantileMethod.automatic)
+    if (!is(F : RelativeQuantileMethod) && validRelativeQuantileMethod!(algorithm, method) &&
         (isFloatingPoint!F || (selectsObservation!algorithm && isIntegral!F)))
 {
     /++
@@ -16453,7 +16546,7 @@ template makeWeightedInterquartileRange(F, QuantileAlgo algorithm = QuantileAlgo
     F makeWeightedInterquartileRange(Allocator, Data, Weights)(auto ref Allocator allocator,
         scope auto ref Data data, scope auto ref Weights weights)
     {
-        return allocatedWeightedSpread!(F, WeightInterpretation.relative, algorithm, QuantileAllocation.custom)(allocator, data, weights);
+        return allocatedWeightedSpread!(F, WeightInterpretation.relative, algorithm, QuantileAllocation.custom, false, method)(allocator, data, weights);
     }
 
     /++ Query an ordered observation/weight pair.
@@ -16467,21 +16560,22 @@ template makeWeightedInterquartileRange(F, QuantileAlgo algorithm = QuantileAlgo
     F makeWeightedInterquartileRange(Allocator, Rows)(auto ref Allocator allocator, scope auto ref Rows rows)
         if (isSortedWeightedObservations!Rows)
     {
-        return allocatedWeightedSpread!(F, WeightInterpretation.relative, algorithm, QuantileAllocation.custom, true)(
+        return allocatedWeightedSpread!(F, WeightInterpretation.relative, algorithm, QuantileAllocation.custom, true, method)(
             allocator, rows.values, rows.weights);
     }
 }
 
 /// ditto
-template makeWeightedInterquartileRange(QuantileAlgo algorithm = QuantileAlgo.type1)
-    if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm))
+template makeWeightedInterquartileRange(QuantileAlgo algorithm = QuantileAlgo.type1,
+    RelativeQuantileMethod method = RelativeQuantileMethod.automatic)
+    if (validRelativeQuantileMethod!(algorithm, method))
 {
     /// ditto
     auto makeWeightedInterquartileRange(Allocator, Data, Weights)(auto ref Allocator allocator,
         scope auto ref Data data, scope auto ref Weights weights)
     {
         alias F = WeightedQuantileResult!(Data, algorithm);
-        return .makeWeightedInterquartileRange!(F, algorithm)(allocator, data, weights);
+        return .makeWeightedInterquartileRange!(F, algorithm, method)(allocator, data, weights);
     }
 
     /// ditto
@@ -16489,7 +16583,7 @@ template makeWeightedInterquartileRange(QuantileAlgo algorithm = QuantileAlgo.ty
         if (isSortedWeightedObservations!Rows)
     {
         alias F = WeightedQuantileResult!(typeof(rows.values), algorithm);
-        return .makeWeightedInterquartileRange!(F, algorithm)(allocator, rows);
+        return .makeWeightedInterquartileRange!(F, algorithm, method)(allocator, rows);
     }
 }
 
@@ -16843,9 +16937,11 @@ while retaining weighted MAD's integral-offset and overflow safeguards.
 Params:
     F = output type, promoted as for weightedMedianAbsoluteDeviation
     algorithm = type2 by default
+    method = relative estimation method for both the center and the median of the deviations, defaulting to automatic
 +/
-template makeWeightedMedianAbsoluteDeviation(F, QuantileAlgo algorithm = QuantileAlgo.type2)
-    if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm))
+template makeWeightedMedianAbsoluteDeviation(F, QuantileAlgo algorithm = QuantileAlgo.type2,
+    RelativeQuantileMethod method = RelativeQuantileMethod.automatic)
+    if (!is(F : RelativeQuantileMethod) && validRelativeQuantileMethod!(algorithm, method))
 {
     /++
     Params:
@@ -16856,20 +16952,21 @@ template makeWeightedMedianAbsoluteDeviation(F, QuantileAlgo algorithm = Quantil
     meanType!F makeWeightedMedianAbsoluteDeviation(Allocator, Data, Weights)(
         auto ref Allocator allocator, scope auto ref Data data, scope auto ref Weights weights)
     {
-        return allocatedWeightedMAD!(F, WeightInterpretation.relative, algorithm, QuantileAllocation.custom)(allocator, data, weights);
+        return allocatedWeightedMAD!(F, WeightInterpretation.relative, algorithm, QuantileAllocation.custom, method)(allocator, data, weights);
     }
 }
 
 /// ditto
-template makeWeightedMedianAbsoluteDeviation(QuantileAlgo algorithm = QuantileAlgo.type2)
-    if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm))
+template makeWeightedMedianAbsoluteDeviation(QuantileAlgo algorithm = QuantileAlgo.type2,
+    RelativeQuantileMethod method = RelativeQuantileMethod.automatic)
+    if (validRelativeQuantileMethod!(algorithm, method))
 {
     /// ditto
     auto makeWeightedMedianAbsoluteDeviation(Allocator, Data, Weights)(
         auto ref Allocator allocator, scope auto ref Data data, scope auto ref Weights weights)
     {
         import mir.primitives: DeepElementType;
-        return .makeWeightedMedianAbsoluteDeviation!(DeepElementType!Data, algorithm)(allocator, data, weights);
+        return .makeWeightedMedianAbsoluteDeviation!(DeepElementType!Data, algorithm, method)(allocator, data, weights);
     }
 }
 
@@ -17140,7 +17237,7 @@ private struct FloatingMADCenter(Work)
 }
 
 private meanType!F allocatedWeightedMAD(F, WeightInterpretation interpretation, QuantileAlgo algorithm,
-    QuantileAllocation allocation, Context, Data, Weights)(ref Context context,
+    QuantileAllocation allocation, RelativeQuantileMethod method = RelativeQuantileMethod.automatic, Context, Data, Weights)(ref Context context,
     scope auto ref Data data, scope auto ref Weights weights)
 {
     import std.traits: Unqual, isNumeric;
@@ -17150,6 +17247,11 @@ private meanType!F allocatedWeightedMAD(F, WeightInterpretation interpretation, 
         "weightedMedianAbsoluteDeviation: result must be floating point");
     scope auto values = quantileSlice(data);
     scope auto masses = quantileSlice(weights);
+    T median(T, Observations)(scope auto ref Observations observations)
+    {
+        return allocatedWeightedQuantile!(T, interpretation, algorithm, allocation, 0,
+            WeightedQuantilePreparation.automatic, method)(context, masses, observations, 0.5);
+    }
     static assert(typeof(values).N == 1 && typeof(masses).N == 1,
         "weightedMedianAbsoluteDeviation: inputs must be one-dimensional");
     alias Element = Unqual!(typeof(values).DeepElement);
@@ -17160,12 +17262,10 @@ private meanType!F allocatedWeightedMAD(F, WeightInterpretation interpretation, 
     static if (interpretation == WeightInterpretation.frequency && isIntegral!Element)
     {
         import mir.ndslice.topology: vmap;
-        auto middle = allocatedWeightedQuantile!(QuantileParts!(Element, real), interpretation, algorithm, allocation)(
-            context, masses, values, 0.5);
+        auto middle = median!(QuantileParts!(Element, real))(values);
         auto center = IntegralMADCenter!Element(middle);
         scope auto distances = values.lightScope.vmap(center);
-        auto deviations = allocatedWeightedQuantile!(QuantileParts!(ulong, real), interpretation, algorithm, allocation)(
-            context, masses, distances, 0.5);
+        auto deviations = median!(QuantileParts!(ulong, real))(distances);
         return center.finish!Result(deviations);
     }
     else static if (isIntegral!Element)
@@ -17181,33 +17281,32 @@ private meanType!F allocatedWeightedMAD(F, WeightInterpretation interpretation, 
                 offsets[i] = cast(ulong) values[i] - cast(ulong) anchor;
         static if (selectsObservation!algorithm)
         {
-            const center = allocatedWeightedQuantile!(ulong, interpretation, algorithm, allocation)(context, masses, offsets, 0.5);
+            const center = median!ulong(offsets);
             foreach (ref value; offsets)
                 value = value < center ? center - value : value - center;
-            return cast(Result) allocatedWeightedQuantile!(ulong, interpretation, algorithm, allocation)(context, masses, offsets, 0.5);
+            return cast(Result) median!ulong(offsets);
         }
         else
         {
-            const center = allocatedWeightedQuantile!(real, interpretation, algorithm, allocation)(context, masses, offsets, 0.5);
+            const center = median!real(offsets);
             auto deviations = allocateQuantiles!(real, allocation)(context, values.length);
             static if (allocation == QuantileAllocation.custom)
                 scope(exit) releaseQuantiles(context, deviations);
             foreach (i; 0 .. values.length)
                 if (masses[i] > 0) deviations[i] = abs(cast(real) offsets[i] - center);
-            return cast(Result) allocatedWeightedQuantile!(real, interpretation, algorithm, allocation)(context, masses, deviations, 0.5);
+            return cast(Result) median!real(deviations);
         }
     }
     else
     {
         static if (interpretation == WeightInterpretation.frequency)
         {
-            const parts = allocatedWeightedQuantile!(QuantileParts!(Element, real), interpretation, algorithm, allocation)(
-                context, masses, values, 0.5);
+            const parts = median!(QuantileParts!(Element, real))(values);
             const center = FloatingMADCenter!real(parts.low, parts.high);
         }
         else
         {
-            const estimate = allocatedWeightedQuantile!(real, interpretation, algorithm, allocation)(context, masses, values, 0.5);
+            const estimate = median!real(values);
             const center = FloatingMADCenter!real(estimate, estimate);
         }
         auto deviations = allocateQuantiles!(real, allocation)(context, values.length);
@@ -17231,13 +17330,12 @@ private meanType!F allocatedWeightedMAD(F, WeightInterpretation interpretation, 
                 }
         static if (interpretation == WeightInterpretation.frequency)
         {
-            const bounds = allocatedWeightedQuantile!(QuantileParts!(real, real), interpretation, algorithm, allocation)(
-                context, masses, deviations, 0.5);
+            const bounds = median!(QuantileParts!(real, real))(deviations);
             return cast(Result)center.finish(bounds.low, bounds.high, halve);
         }
         else
         {
-            const result = allocatedWeightedQuantile!(real, interpretation, algorithm, allocation)(context, masses, deviations, 0.5);
+            const result = median!real(deviations);
             return cast(Result)(halve ? ldexp(result, 1) : result);
         }
     }
@@ -17497,9 +17595,11 @@ end. The precision and range of real depend on the compiler and platform.
 Params:
     F = result type, promoted to floating point as for medianAbsoluteDeviation
     algorithm = type2 by default
+    method = relative estimation method for both the center and the median of the deviations, defaulting to automatic
 +/
-template rcWeightedMedianAbsoluteDeviation(F, QuantileAlgo algorithm = QuantileAlgo.type2)
-    if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm))
+template rcWeightedMedianAbsoluteDeviation(F, QuantileAlgo algorithm = QuantileAlgo.type2,
+    RelativeQuantileMethod method = RelativeQuantileMethod.automatic)
+    if (!is(F : RelativeQuantileMethod) && validRelativeQuantileMethod!(algorithm, method))
 {
     /++
     Params:
@@ -17510,21 +17610,42 @@ template rcWeightedMedianAbsoluteDeviation(F, QuantileAlgo algorithm = QuantileA
         scope auto ref Data data, scope auto ref Weights weights)
     {
         QuantileContext context;
-        return allocatedWeightedMAD!(F, WeightInterpretation.relative, algorithm, QuantileAllocation.rc)(context, data, weights);
+        return allocatedWeightedMAD!(F, WeightInterpretation.relative, algorithm, QuantileAllocation.rc, method)(context, data, weights);
     }
 }
 
 /// ditto
-template rcWeightedMedianAbsoluteDeviation(QuantileAlgo algorithm = QuantileAlgo.type2)
-    if (validWeightedQuantileOptions!(WeightInterpretation.relative, algorithm))
+template rcWeightedMedianAbsoluteDeviation(QuantileAlgo algorithm = QuantileAlgo.type2,
+    RelativeQuantileMethod method = RelativeQuantileMethod.automatic)
+    if (validRelativeQuantileMethod!(algorithm, method))
 {
     /// ditto
     auto rcWeightedMedianAbsoluteDeviation(Data, Weights)(
         scope auto ref Data data, scope auto ref Weights weights)
     {
         import mir.primitives: DeepElementType;
-        return .rcWeightedMedianAbsoluteDeviation!(DeepElementType!Data, algorithm)(data, weights);
+        return .rcWeightedMedianAbsoluteDeviation!(DeepElementType!Data, algorithm, method)(data, weights);
     }
+}
+
+version(mir_stat_test) @system unittest
+{
+    import std.experimental.allocator.mallocator : Mallocator;
+    import std.math : abs;
+    alias A = QuantileAlgo;
+    alias M = RelativeQuantileMethod;
+    const int[4] values = [0, 1, 10, 100], weights = [1, 6, 2, 1];
+    const center = weightedQuantile!(A.type7, M.fractionalRank)(values, weights, 0.5);
+    double[4] deviations;
+    foreach (i, x; values) deviations[i] = abs(x - center);
+    const expected = weightedQuantile!(A.type7, M.fractionalRank)(deviations, weights, 0.5);
+    import mir.math.common : approxEqual;
+    assert(weightedMedianAbsoluteDeviation!(A.type7, M.fractionalRank)(values, weights).approxEqual(expected));
+    const double[4] floating = [0, 1, 10, 100];
+    assert(rcWeightedMedianAbsoluteDeviation!(A.type7, M.fractionalRank)(floating, weights).approxEqual(expected));
+    assert(makeWeightedMedianAbsoluteDeviation!(double, A.type7, M.fractionalRank)(
+        Mallocator.instance, values, weights).approxEqual(expected));
+    static assert(!__traits(compiles, weightedMedianAbsoluteDeviation!(A.harrellDavis, M.fractionalRank)(values, weights)));
 }
 
 /// Choose the convention that matches the meaning of your observations.
