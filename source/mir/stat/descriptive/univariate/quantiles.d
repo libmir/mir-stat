@@ -2670,9 +2670,6 @@ private enum selectsObservation(QuantileAlgo algorithm) =
 private enum isFrequencyQuantileAlgo(QuantileAlgo algorithm) =
     isHyndmanFanQuantile!algorithm || isHarrellDavis!algorithm;
 
-private enum supportsWeightedTableSpread(WeightInterpretation interpretation, QuantileAlgo algorithm) =
-    interpretation == WeightInterpretation.frequency ? isHyndmanFanQuantile!algorithm : isWeightedInverseCDF!algorithm;
-
 private template FrequencyQuantileResult(F, Data, QuantileAlgo algorithm)
 {
     static if (is(F == void))
@@ -5412,6 +5409,7 @@ version(mir_stat_test)
     auto table = frequencyQuantileTableSortFirst(values, counts);
     auto partitions = frequencyQuantileTableByPartition(values, counts);
     static assert(!__traits(compiles, partitions.quantile!(A.harrellDavis)(0.5)));
+    static assert(!__traits(compiles, partitions.interquartileRange!(A.harrellDavis)()));
     static assert(!__traits(compiles, partitions.quantile!(A.trimmedHarrellDavis)(0.5)));
     // Integrating the symmetric beta density above left/n, over its
     // full support or its central interval of width 1/sqrt(n).
@@ -9766,9 +9764,9 @@ struct FrequencyQuantileTable(Iterator, bool customAllocated = false)
 
     /++ Params:
         F = optional result type; types 1 and 3 preserve the observation type by default
-        algorithm = type1 through type9 (default type7)
+        algorithm = any QuantileAlgo estimator (default type7)
     Returns:
-        The third quartile minus the first quartile.
+        The expanded-sample third quartile minus the first, computed from the stored cumulative counts.
     +/
     auto interquartileRange(F, QuantileAlgo algorithm = QuantileAlgo.type7)() const
         if (__traits(compiles, state.interquartileRange!(F, algorithm)()))
@@ -9854,18 +9852,23 @@ private struct WeightedQuantileTableImpl(Iterator, bool customAllocated = false,
 
     /// Difference between the 75th and 25th percentiles, matching weightedInterquartileRange.
     F interquartileRange(F, QuantileAlgo algorithm = defaultAlgorithm)() const
-        if (supportsWeightedTableSpread!(interpretation, algorithm) &&
+        if (supports!algorithm &&
             (isFloatingPoint!F || (selectsObservation!algorithm && (interpretation == WeightInterpretation.frequency || isIntegral!Element) && isIntegral!F)))
     {
         static if (interpretation == WeightInterpretation.frequency)
         {
             assert(length, "frequencyInterquartileRange: table is empty");
-            alias Parts = QuantileParts!(Element, real);
-            auto at(double p)
+            static if (isHarrellDavis!algorithm)
+                return harrellDavisSpread!(F, algorithm, true)(entries.lightScope, 0.25, 0.75);
+            else
             {
-                return weightedQuantileAt!(Parts, interpretation, algorithm)(entries.lightScope, p, 1);
+                alias Parts = QuantileParts!(Element, real);
+                auto at(double p)
+                {
+                    return weightedQuantileAt!(Parts, interpretation, algorithm)(entries.lightScope, p, 1);
+                }
+                return quantileSpreadFromParts!(F, real)(at(0.25), at(0.75));
             }
-            return quantileSpreadFromParts!(F, real)(at(0.25), at(0.75));
         }
         else static if (algorithm == QuantileAlgo.type1 && isIntegral!Element)
         {
@@ -9882,7 +9885,7 @@ private struct WeightedQuantileTableImpl(Iterator, bool customAllocated = false,
 
     /// ditto
     auto interquartileRange(QuantileAlgo algorithm = defaultAlgorithm)() const
-        if (supportsWeightedTableSpread!(interpretation, algorithm))
+        if (supports!algorithm)
     {
         alias F = WeightedQuantileResult!(Element[], algorithm);
         return interquartileRange!(F, algorithm)();
@@ -10140,7 +10143,9 @@ version(mir_stat_test)
     counts[] = 0;
     assert(table.quantile(0.0) == 0 && table.quantile(1.0) == 10);
     assert(table.quantile!(A.harrellDavis)(0.5).approxEqual(rcquantile!(A.harrellDavis)(expanded, 0.5)));
-    static assert(!__traits(compiles, table.interquartileRange!(A.harrellDavis)));
+    static foreach (a; [A.harrellDavis, A.trimmedHarrellDavis])
+        assert(table.interquartileRange!a.approxEqual(interquartileRangeAssumeSorted!a(expanded)));
+    static assert(!__traits(compiles, table.interquartileRange!(int, A.harrellDavis)()));
     static assert(!__traits(compiles, table.quantile!int(0.5)));
     static assert(!__traits(compiles, table.interquartileRange!int));
     static assert(!__traits(compiles, table.quantile(1)));
@@ -10153,6 +10158,14 @@ version(mir_stat_test)
     static foreach (algorithm; [A.type7, A.type8])
         foreach (p; [0.0L, 0.25L, 0.5L, 0.75L, 1.0L])
             assert(large.quantile!(real, algorithm)(p) == rcFrequencyQuantile!(real, algorithm)(close, huge, p));
+
+    // Both absolute quartiles round to the same double at this offset.
+    // The centered spread rounds to one for these large, equal counts.
+    static foreach (a; [A.harrellDavis, A.trimmedHarrellDavis])
+    {
+        assert(large.interquartileRange!a() == 1);
+        assert(large.interquartileRange!(real, a)() == rcFrequencyInterquartileRange!(real, a)(close, huge));
+    }
 
     const int[2] endpoints = [0, 10], equal = [1, 1];
     const pair = rcFrequencyQuantileTable(endpoints, equal);
@@ -10899,7 +10912,7 @@ private struct PartitionedWeightedQuantileTableImpl(Iterator, StateIterator, boo
         The difference between the third and first quartiles as F.
     +/
     F interquartileRange(F, A algorithm = defaultAlgorithm)()
-        if (supportsWeightedTableSpread!(interpretation, algorithm) &&
+        if (supports!algorithm &&
             (isFloatingPoint!F || (selectsObservation!algorithm && (interpretation == WeightInterpretation.frequency || isIntegral!Element) && isIntegral!F)))
     {
         static if (interpretation == WeightInterpretation.frequency)
@@ -10928,7 +10941,7 @@ private struct PartitionedWeightedQuantileTableImpl(Iterator, StateIterator, boo
 
     /// ditto
     auto interquartileRange(A algorithm = defaultAlgorithm)()
-        if (supportsWeightedTableSpread!(interpretation, algorithm))
+        if (supports!algorithm)
     {
         return interquartileRange!(WeightedQuantileResult!(Element[], algorithm), algorithm)();
     }
