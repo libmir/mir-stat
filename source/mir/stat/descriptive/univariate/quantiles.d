@@ -2250,7 +2250,15 @@ private enum isQuantileParts(F) = is(F == QuantileParts!(T, G), T, G);
 private F interpolateQuantile(F, T, G)(T a, T b, G fraction)
 {
     import std.traits: isIntegral, CommonType;
-    static if (isIntegral!T)
+    static if (is(F == QuantileLocation!Element, Element))
+    {
+        const origin = a <= b ? QuantileOrigin!Element(a, b) : QuantileOrigin!Element(b, a);
+        // Keep the original interpolation direction, including a tiny
+        // complement supplied by the fractional-rank estimator.
+        if (origin.origin == 0) return F(origin, interpolateQuantile!real(a, b, fraction));
+        return F(origin, interpolateQuantile!real(origin(a), origin(b), fraction));
+    }
+    else static if (isIntegral!T)
     {
         enum long radix = 1L << 32;
         const real t = fraction;
@@ -2854,7 +2862,7 @@ private real weightedBetaBoundary(real mass, real complement, real a, real b)
 // For a tight cluster, measure distances from its minimum before averaging.
 // Subtract integral values before conversion and keep widely separated or
 // infinite floating-point observations in their original coordinates.
-private struct HarrellDavisOrigin(T)
+private struct QuantileOrigin(T)
 {
     T origin = 0;
 
@@ -2878,10 +2886,22 @@ private struct HarrellDavisOrigin(T)
 
 // Retain the origin in the observation type until the two estimates (or
 // an observation and the MAD center) have been subtracted.
-private struct TrimmedHDLocation(T)
+private struct QuantileLocation(T)
 {
-    HarrellDavisOrigin!T base;
+    QuantileOrigin!T base;
     real offset;
+
+    this(T value)
+    {
+        base = QuantileOrigin!T(value, value);
+        offset = base(value);
+    }
+
+    this(QuantileOrigin!T base, real offset)
+    {
+        this.base = base;
+        this.offset = offset;
+    }
 
     real distance(T x) const { return base(x) - offset; }
 
@@ -2890,7 +2910,7 @@ private struct TrimmedHDLocation(T)
         return (cast(real)x / 2 - cast(real)base.origin / 2) - offset / 2;
     }
 
-    real difference(TrimmedHDLocation lower) const
+    real difference(QuantileLocation lower) const
     {
         import std.math : isFinite;
         const gap = lower.base(base.origin);
@@ -2903,34 +2923,36 @@ private struct TrimmedHDLocation(T)
 private F harrellDavisSpread(F, QuantileAlgo algorithm, bool frequency, Workspace, P, Q)(
     scope Workspace rows, P lo, Q hi)
 {
+    const real n = rows[$ - 1].cumulative;
+    return harrellDavisSpread!(F, algorithm, frequency)(rows, lo, hi, n, n);
+}
+
+private F harrellDavisSpread(F, QuantileAlgo algorithm, bool frequency, Workspace, P, Q)(
+    scope Workspace rows, P lo, Q hi, real sampleSize, real squares)
+{
     import std.traits : Unqual;
     assert(lo >= 0 && lo <= 1 && hi >= 0 && hi <= 1, "IQR probabilities must be in [0, 1]");
     alias T = Unqual!(typeof(rows[0].value));
-    const real n = rows[$ - 1].cumulative;
     static if (algorithm == QuantileAlgo.trimmedHarrellDavis)
     {
-        alias Location = TrimmedHDLocation!T;
+        alias Location = QuantileLocation!T;
         Location at(real p)
         {
             if (p == 0 || p == 1)
-            {
-                const value = rows[p == 0 ? 0 : rows.length - 1].value;
-                const base = HarrellDavisOrigin!T(value, value);
-                return Location(base, base(value));
-            }
-            return weightedHarrellDavisAt!(Location, true, frequency)(rows, p, n, n);
+                return Location(rows[p == 0 ? 0 : rows.length - 1].value);
+            return weightedHarrellDavisAt!(Location, true, frequency)(rows, p, sampleSize, squares);
         }
         const lower = at(lo);
         return cast(F)at(hi).difference(lower);
     }
     else
     {
-        const origin = HarrellDavisOrigin!T(rows[0].value, rows[$ - 1].value);
+        const origin = QuantileOrigin!T(rows[0].value, rows[$ - 1].value);
         real at(real p)
         {
             if (p == 0) return origin(rows[0].value);
             if (p == 1) return origin(rows[$ - 1].value);
-            return weightedHarrellDavisAt!(real, false, frequency)(rows, p, n, n, origin);
+            return weightedHarrellDavisAt!(real, false, frequency)(rows, p, sampleSize, squares, origin);
         }
         const lower = at(lo);
         return cast(F)(at(hi) - lower);
@@ -2944,7 +2966,7 @@ private auto weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, Wor
     real probability, real effectiveSize, real squares, Origin origin = Origin.init)
 {
     import std.math: fabs;
-    enum centered = is(F == TrimmedHDLocation!T, T);
+    enum centered = is(F == QuantileLocation!T, T);
     static if (centered)
     {
         static assert(trimmed);
@@ -3228,6 +3250,67 @@ private T uniformRankEnd(QuantileAlgo algorithm, T)(T extent, T step, T p, bool 
     else static assert(0, "Expected a continuous Hyndman-Fan estimator");
 }
 
+// The first overlap scan establishes a safe scale. For spreads it also
+// identifies the contributing observations, which can form a tight cluster
+// even when the whole sample spans the full observation range.
+private struct UniformWindowValues(F, T)
+{
+    import std.algorithm : min, max;
+    import std.math : fabs;
+
+    enum centered = is(F == QuantileLocation!Element, Element);
+    real scale = 0;
+    static if (centered)
+    {
+        T low = T.max;
+        static if (isFloatingPoint!T) T high = -T.max;
+        else T high = T.min;
+        F location;
+    }
+
+    void include(T x)
+    {
+        static if (centered)
+        {
+            low = min(low, x);
+            high = max(high, x);
+        }
+        else scale = max(scale, fabs(cast(real)x));
+    }
+
+    void prepare()
+    {
+        static if (centered)
+        {
+            assert(low <= high);
+            location.base = QuantileOrigin!T(low, high);
+            scale = max(fabs(value(low)), fabs(value(high)));
+        }
+    }
+
+    real value(T x) const
+    {
+        static if (centered) return location.base(x);
+        else return cast(real)x;
+    }
+
+    F finish(real normalized, T first, T last)
+    {
+        static if (centered)
+        {
+            if (scale != 0)
+                normalized = min(value(high) / scale, max(value(low) / scale, normalized));
+            location.offset = normalized * scale;
+            return location;
+        }
+        else
+        {
+            if (scale == 0) return 0;
+            return cast(F)(min(value(last) / scale, max(value(first) / scale, normalized)) * scale);
+        }
+    }
+}
+
 // Uniform-window counterpart of the beta-weighted estimators. Use suffixes
 // for upper windows so small upper masses survive rounded cumulative prefixes.
 private auto weightedUniformQuantileAt(F, QuantileAlgo algorithm, Workspace,
@@ -3236,8 +3319,6 @@ private auto weightedUniformQuantileAt(F, QuantileAlgo algorithm, Workspace,
 {
     import std.algorithm: min, max;
     import std.math: fabs;
-    const lowValue = cast(real) workspace[0].value;
-    const highValue = cast(real) workspace[$ - 1].value;
     if (workspace[0].value == workspace[$ - 1].value)
         return cast(F) workspace[0].value;
     // Reflect upper probabilities before computing h, avoiding 1 - roundedCDF.
@@ -3314,7 +3395,8 @@ private auto weightedUniformQuantileAt(F, QuantileAlgo algorithm, Workspace,
             first = begin;
         }
     }
-    real scale = 0;
+    import std.traits : Unqual;
+    UniformWindowValues!(F, Unqual!(typeof(workspace[0].value))) values;
     foreach (i; first .. last)
     {
         static if (shifted)
@@ -3323,9 +3405,10 @@ private auto weightedUniformQuantileAt(F, QuantileAlgo algorithm, Workspace,
         else
             const overlap = weightedUniformOverlap(workspace, i, lower, upper, total, reflected);
         if (overlap > 0)
-            scale = max(scale, fabs(cast(real) workspace[i].value));
+            values.include(workspace[i].value);
     }
-    if (scale == 0) return cast(F) 0;
+    values.prepare();
+    if (values.scale == 0) return values.finish(0, workspace[0].value, workspace[$ - 1].value);
     Summator!(real, Summation.kahan) coefficients, estimate;
     foreach (i; first .. last)
     {
@@ -3337,12 +3420,10 @@ private auto weightedUniformQuantileAt(F, QuantileAlgo algorithm, Workspace,
         if (overlap <= 0) continue;
         // The common width cancels when normalizing the retained overlaps.
         coefficients.put(overlap);
-        estimate.put(overlap * (cast(real) workspace[i].value / scale));
+        estimate.put(overlap * (values.value(workspace[i].value) / values.scale));
     }
     assert(coefficients.sum > 0, "weightedQuantile: invalid uniform coefficients");
-    const normalized = min(highValue / scale, max(lowValue / scale,
-        estimate.sum / coefficients.sum));
-    return cast(F) (normalized * scale);
+    return values.finish(estimate.sum / coefficients.sum, workspace[0].value, workspace[$ - 1].value);
 }
 
 // Two-term arithmetic for sensitive uniform-window queries. Inputs
@@ -3456,7 +3537,8 @@ private F compensatedWeightedUniformAt(F, QuantileAlgo algorithm, bool indexed =
             else last = mid;
         }
     }
-    real scale = 0;
+    import std.traits : Unqual;
+    UniformWindowValues!(F, Unqual!(typeof(workspace[0].value))) values;
     Summator!(real, Summation.kbn) coefficients, estimate;
     static foreach (accumulate; [false, true])
     {{
@@ -3482,19 +3564,21 @@ private F compensatedWeightedUniformAt(F, QuantileAlgo algorithm, bool indexed =
                 static if (accumulate)
                 {
                     coefficients.put(overlap);
-                    estimate.put(overlap * (cast(real) workspace[i].value / scale));
+                    estimate.put(overlap * (values.value(workspace[i].value) / values.scale));
                 }
-                else scale = max(scale, fabs(cast(real) workspace[i].value));
+                else values.include(workspace[i].value);
             }
             static if (indexed) if (current >= upper) break;
             previous = current;
         }
-        static if (!accumulate) if (scale == 0) return cast(F) 0;
+        static if (!accumulate)
+        {
+            values.prepare();
+            if (values.scale == 0) return values.finish(0, workspace[0].value, workspace[$ - 1].value);
+        }
     }}
     assert(coefficients.sum > 0, "weightedQuantile: invalid compensated uniform coefficients");
-    const normalized = min(cast(real) workspace[$ - 1].value / scale,
-        max(cast(real) workspace[0].value / scale, estimate.sum / coefficients.sum));
-    return cast(F) (normalized * scale);
+    return values.finish(estimate.sum / coefficients.sum, workspace[0].value, workspace[$ - 1].value);
 }
 
 private WeightedQuantileState!(interpretation, algorithm) prepareCompensatedWeightedUniform(
@@ -5162,8 +5246,8 @@ private auto allocatedWeightedQuantile(F, WeightInterpretation interpretation, Q
     alias Element = Unqual!(DeepElementType!(typeof(values)));
     alias Weight = Unqual!(DeepElementType!(typeof(masses)));
     static assert(isNumeric!Element && isNumeric!Weight && (isNumeric!F ||
-        (interpretation == WeightInterpretation.frequency && (is(F == QuantileParts!(Element, real)) ||
-            is(F == TrimmedHDLocation!Element)))),
+        (interpretation == WeightInterpretation.frequency && is(F == QuantileParts!(Element, real))) ||
+        (algorithm == QuantileAlgo.trimmedHarrellDavis && is(F == QuantileLocation!Element))),
         "Weighted quantiles require numeric values, weights, and output");
     // Check the ordering contract before acquiring caller-managed scratch.
     version (assert)
@@ -5231,38 +5315,17 @@ private auto allocatedWeightedQuantile(F, WeightInterpretation interpretation, Q
             static assert(isHarrellDavis!algorithm);
             return harrellDavisSpread!(F, algorithm, true)(workspace, levels[0], levels[1]);
         }
+        else static if (isHarrellDavis!algorithm)
+            return harrellDavisSpread!(F, algorithm, false)(workspace, levels[0], levels[1],
+                state.effectiveSize, state.squaredMass);
         else
         {
-            import mir.ndslice.topology : vmap;
-            F spread(Rows)(scope Rows rows)
-            {
-                const lower = preparedWeightedQuantileAt!(real, interpretation, algorithm)(rows, levels[0], state);
-                const upper = preparedWeightedQuantileAt!(real, interpretation, algorithm)(rows, levels[1], state);
-                return cast(F)(upper - lower);
-            }
-
-            // Preparation has ordered the positive-weight rows. Only shift
-            // the observation field; the prepared mass coordinates stay intact.
-            const origin = relativeSpreadOrigin(workspace[0].value, workspace[$ - 1].value);
-            if (origin == 0) return spread(workspace);
-            struct ShiftRow
-            {
-                Element origin;
-                Entry opCall(Entry row) const
-                {
-                    row.value -= origin;
-                    return row;
-                }
-            }
-            return spread(workspace.vmap(ShiftRow(origin)));
+            // Preserve each quartile's local origin until subtraction.
+            alias Location = QuantileLocation!Element;
+            const lower = preparedWeightedQuantileAt!(Location, interpretation, algorithm)(workspace, levels[0], state);
+            const upper = preparedWeightedQuantileAt!(Location, interpretation, algorithm)(workspace, levels[1], state);
+            return cast(F)upper.difference(lower);
         }
-    }
-    else static if (is(F == TrimmedHDLocation!Element))
-    {
-        static assert(scalar && interpretation == WeightInterpretation.frequency &&
-            algorithm == QuantileAlgo.trimmedHarrellDavis);
-        const real n = workspace[$ - 1].cumulative;
-        return weightedHarrellDavisAt!(F, true, true)(workspace, probabilities, n, n);
     }
     else static if (scalar)
     {
@@ -13999,10 +14062,18 @@ version(mir_stat_test)
                 assert(allocator.allocations == 1 && allocator.releases == 1);
                 auto expected = selectedRcWeightedQuantile!(real, algorithm)(values, weights, probabilities);
                 assert(pair[0] == expected[0] && pair[1] == expected[1]);
-                assert(selectedRcWeightedInterquartileRange!(real, algorithm)(values, weights) == pair[1] - pair[0]);
+                const rcSpread = selectedRcWeightedInterquartileRange!(real, algorithm)(values, weights);
+                static if (interpretation == WeightInterpretation.relative &&
+                    (isWeightedUniformQuantile!algorithm || algorithm == QuantileAlgo.trimmedHarrellDavis))
+                {
+                    import std.math : abs;
+                    // Separately rounding two absolute quartiles can change the final bit.
+                    assert(abs(rcSpread - (pair[1] - pair[0])) <= 2 * real.epsilon * pair[1]);
+                }
+                else assert(rcSpread == pair[1] - pair[0]);
                 auto rows = assumeWeightedSorted(values[], weights[]);
                 auto spread = selectedMakeWeightedInterquartileRange!(real, algorithm)(allocator, rows);
-                assert(spread == pair[1] - pair[0]);
+                assert(spread == rcSpread);
                 assert(allocator.allocations == 2 && allocator.releases == 2);
             }
         }}
@@ -15834,6 +15905,19 @@ version(mir_stat_test) @safe pure nothrow unittest
     static foreach (a; [QuantileAlgo.type7, QuantileAlgo.trimmedHarrellDavis])
         assert(abs(rcWeightedInterquartileRange!a(unordered, masses) -
             weightedInterquartileRangeAssumeSorted!a(translated, orderedMasses)) < 1e-12);
+
+    // A positive-weight outlier lies outside both quartiles' support.
+    long[5] wide = [0, long.max - 3, long.max - 2, long.max - 1, long.max];
+    long[5] centered = [-long.max, -3, -2, -1, 0];
+    int[5] ones = 1;
+    double[5] unequal = [1, 4, 3, 2, 3];
+    static foreach (method; [RelativeQuantileMethod.akinshin, RelativeQuantileMethod.fractionalRank])
+    {{
+        alias iqr = weightedInterquartileRange!(QuantileAlgo.type7, method);
+        assert(iqr(wide, ones) == 2);
+        auto expected = weightedQuantile!(QuantileAlgo.type7, method)(centered, unequal, [0.25, 0.75]);
+        assert(abs(iqr(wide, unequal) - (expected[1] - expected[0])) < 1e-12);
+    }}
 }
 
 /++ Compute the interquartile range of the sample represented by counts.
@@ -16893,6 +16977,8 @@ version(mir_stat_test) @safe unittest
         assert(abs(frequencyInterquartileRange!a(data, counts) - spread) < 1e-12);
         const table = rcFrequencyQuantileTableSortFirst(data, counts);
         assert(abs(table.interquartileRange!a() - spread) < 1e-12);
+        assert(abs(weightedInterquartileRange!a(data, counts) - spread) < 1e-12);
+        assert(abs(weightedMedianAbsoluteDeviation!a(data, counts) - mad) < 1e-12);
         assert(abs(frequencyMedianAbsoluteDeviation!a(data, counts) - mad) < 1e-12);
     }
 }
@@ -17337,7 +17423,7 @@ version(mir_stat_test)
             const result = selectedMakeWeightedMedianAbsoluteDeviation!algorithm(allocator, values, weights);
             assert(result == selectedRcWeightedMedianAbsoluteDeviation!algorithm(values, weights));
             enum expected = !isIntegral!T ? 3 : interpretation == WeightInterpretation.frequency ? 2 :
-                algorithm == A.type1 ? 3 : 4;
+                (algorithm == A.type1 || algorithm == A.trimmedHarrellDavis) ? 3 : 4;
             assert(allocator.allocations == expected && allocator.releases == expected);
         }}
         assert(values == [0, 2, 6, 10] && weights == [1, 2, 1, 2]);
@@ -17578,8 +17664,7 @@ private meanType!F allocatedWeightedMAD(F, WeightInterpretation interpretation, 
         auto deviations = median!(QuantileParts!(ulong, real))(distances);
         return center.finish!Result(deviations);
     }
-    else static if (isIntegral!Element && !(interpretation == WeightInterpretation.frequency &&
-        algorithm == QuantileAlgo.trimmedHarrellDavis))
+    else static if (isIntegral!Element && algorithm != QuantileAlgo.trimmedHarrellDavis)
     {
         Element anchor = Element.max;
         foreach (i; 0 .. values.length)
@@ -17621,7 +17706,7 @@ private meanType!F allocatedWeightedMAD(F, WeightInterpretation interpretation, 
                     low = min(low, values[i]);
                     high = max(high, values[i]);
                 }
-            scope auto observations = values.lightScope.vmap(HarrellDavisOrigin!Element(low, high));
+            scope auto observations = values.lightScope.vmap(QuantileOrigin!Element(low, high));
         }
         else
             alias observations = values;
@@ -17630,8 +17715,8 @@ private meanType!F allocatedWeightedMAD(F, WeightInterpretation interpretation, 
             const parts = median!(QuantileParts!(Element, real))(values);
             const center = FloatingMADCenter!real(parts.low, parts.high);
         }
-        else static if (interpretation == WeightInterpretation.frequency && algorithm == QuantileAlgo.trimmedHarrellDavis)
-            const center = median!(TrimmedHDLocation!Element)(values);
+        else static if (algorithm == QuantileAlgo.trimmedHarrellDavis)
+            const center = median!(QuantileLocation!Element)(values);
         else
         {
             const estimate = median!real(observations);
