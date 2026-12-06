@@ -192,7 +192,10 @@ sorts the entire workspace or changes the quantile definition.
 share `allocatedQuantileSpread`. After preparing the observation workspace,
 this helper uses a four-entry stack buffer when N >= 1024, the workspace has
 pointer-backed numeric storage, and the probabilities form a symmetric pair
-within [0.25, 0.75]. The same internal spread helper is used by `robustScale`.
+within [0.25, 0.75]. Integral `robustScale` uses the same spread helper.
+For floating-point Harrell-Davis scaling, `robustScale` sorts its workspace once
+and computes both the median and the quantile spread from the sorted data.
+Floating-point scaling keeps the rounding error of an even-sample midpoint in scaled units, so the lazy view can center observations on a median between representable values.
 
 Eligibility compares the larger probability with `1 - smaller` in the common
 argument precision. It uses no tolerance and does not change either probability.
