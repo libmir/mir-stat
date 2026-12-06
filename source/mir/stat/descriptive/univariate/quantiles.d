@@ -2856,7 +2856,7 @@ private real weightedBetaBoundary(real mass, real complement, real a, real b)
 // infinite floating-point observations in their original coordinates.
 private struct HarrellDavisOrigin(T)
 {
-    T origin;
+    T origin = 0;
 
     this(T low, T high)
     {
@@ -2869,8 +2869,34 @@ private struct HarrellDavisOrigin(T)
     real opCall(T value) const
     {
         static if (isIntegral!T)
-            if (origin != 0) return cast(real)(cast(ulong)value - cast(ulong)origin);
+            if (origin != 0)
+                return value >= origin ? cast(real)(cast(ulong)value - cast(ulong)origin)
+                                       : -cast(real)(cast(ulong)origin - cast(ulong)value);
         return cast(real)value - origin;
+    }
+}
+
+// Retain the origin in the observation type until the two estimates (or
+// an observation and the MAD center) have been subtracted.
+private struct TrimmedHDLocation(T)
+{
+    HarrellDavisOrigin!T base;
+    real offset;
+
+    real distance(T x) const { return base(x) - offset; }
+
+    real halfDistance(T x) const
+    {
+        return (cast(real)x / 2 - cast(real)base.origin / 2) - offset / 2;
+    }
+
+    real difference(TrimmedHDLocation lower) const
+    {
+        import std.math : isFinite;
+        const gap = lower.base(base.origin);
+        if (isFinite(gap))
+            return gap + (offset - lower.offset);
+        return 2 * (lower.halfDistance(base.origin) + offset / 2);
     }
 }
 
@@ -2880,17 +2906,35 @@ private F harrellDavisSpread(F, QuantileAlgo algorithm, bool frequency, Workspac
     import std.traits : Unqual;
     assert(lo >= 0 && lo <= 1 && hi >= 0 && hi <= 1, "IQR probabilities must be in [0, 1]");
     alias T = Unqual!(typeof(rows[0].value));
-    const origin = HarrellDavisOrigin!T(rows[0].value, rows[$ - 1].value);
     const real n = rows[$ - 1].cumulative;
-    real at(real p)
+    static if (algorithm == QuantileAlgo.trimmedHarrellDavis)
     {
-        if (p == 0) return origin(rows[0].value);
-        if (p == 1) return origin(rows[$ - 1].value);
-        return weightedHarrellDavisAt!(real, algorithm == QuantileAlgo.trimmedHarrellDavis,
-            frequency)(rows, p, n, n, origin);
+        alias Location = TrimmedHDLocation!T;
+        Location at(real p)
+        {
+            if (p == 0 || p == 1)
+            {
+                const value = rows[p == 0 ? 0 : rows.length - 1].value;
+                const base = HarrellDavisOrigin!T(value, value);
+                return Location(base, base(value));
+            }
+            return weightedHarrellDavisAt!(Location, true, frequency)(rows, p, n, n);
+        }
+        const lower = at(lo);
+        return cast(F)at(hi).difference(lower);
     }
-    const lower = at(lo);
-    return cast(F)(at(hi) - lower);
+    else
+    {
+        const origin = HarrellDavisOrigin!T(rows[0].value, rows[$ - 1].value);
+        real at(real p)
+        {
+            if (p == 0) return origin(rows[0].value);
+            if (p == 1) return origin(rows[$ - 1].value);
+            return weightedHarrellDavisAt!(real, false, frequency)(rows, p, n, n, origin);
+        }
+        const lower = at(lo);
+        return cast(F)(at(hi) - lower);
+    }
 }
 
 // Choose both the mass coordinate and the probability tail carefully. The
@@ -2900,15 +2944,38 @@ private auto weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, Wor
     real probability, real effectiveSize, real squares, Origin origin = Origin.init)
 {
     import std.math: fabs;
+    enum centered = is(F == TrimmedHDLocation!T, T);
+    static if (centered)
+    {
+        static assert(trimmed);
+        F location;
+    }
+    auto finish(real value)
+    {
+        static if (centered)
+        {
+            location.offset = value;
+            return location;
+        }
+        else return cast(F)value;
+    }
     auto valueAt(size_t i)
     {
-        static if (is(Origin == typeof(null))) return workspace[i].value;
+        static if (centered) return location.base(workspace[i].value);
+        else static if (is(Origin == typeof(null))) return workspace[i].value;
         else return origin(workspace[i].value);
     }
-    const real lowValue = valueAt(0);
-    const real highValue = valueAt(workspace.length - 1);
+    size_t lowIndex = 0, highIndex = workspace.length - 1;
     if (workspace[0].value == workspace[$ - 1].value)
-        return cast(F)valueAt(0);
+    {
+        static if (centered)
+        {
+            const value = workspace[0].value;
+            location.base = typeof(location.base)(value, value);
+            return finish(valueAt(0));
+        }
+        else return cast(F)valueAt(0);
+    }
     enum ordinary = is(Workspace == OrdinaryHarrellDavisRows!V, V);
     real scale = 0;
     const a = (effectiveSize + 1) * probability;
@@ -2972,6 +3039,7 @@ private auto weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, Wor
         // could otherwise make every retained value underflow on division.
         static if (ordinary)
             real infiniteContribution = 0;
+        static if (centered) lowIndex = end;
         foreach (i; first .. end)
         {
             const left = i == 0 ? 0.0L : workspace[i - 1].cumulative / total;
@@ -2982,21 +3050,33 @@ private auto weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, Wor
             const overlap = edge.radius == 0 ? -1.0L : edgeOverlap(i, right);
             if (overlap >= 0 ? overlap == 0 :
                 min(right, upper) <= max(left, lower) && rightTail >= leftTail) continue;
-            const real value = valueAt(i);
+            static if (centered)
+            {
+                lowIndex = min(lowIndex, i);
+                highIndex = i;
+            }
+            const real value = workspace[i].value;
             static if (ordinary)
                 if (fabs(value) == real.infinity)
                     infiniteContribution += value;
-            scale = max(scale, fabs(value));
+            static if (!centered) scale = max(scale, fabs(value));
         }
         static if (ordinary)
-            if (infiniteContribution != 0) return cast(F) infiniteContribution;
-        if (scale == 0) return cast(F) 0;
+            if (infiniteContribution != 0) return finish(infiniteContribution);
+        static if (centered)
+        {
+            assert(lowIndex <= highIndex && lowIndex < end);
+            location.base = typeof(location.base)(workspace[lowIndex].value, workspace[highIndex].value);
+            scale = max(fabs(valueAt(lowIndex)), fabs(valueAt(highIndex)));
+        }
+        if (scale == 0) return finish(0);
     }
     else
     {
+        const real lowValue = valueAt(lowIndex), highValue = valueAt(highIndex);
         scale = fabs(lowValue) > fabs(highValue) ? fabs(lowValue) : fabs(highValue);
         static if (ordinary)
-            if (scale == real.infinity) return cast(F)(lowValue + highValue);
+            if (scale == real.infinity) return finish(lowValue + highValue);
     }
     real lowerCDF = 0;
     real previousTail = 0;
@@ -3088,10 +3168,10 @@ private auto weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, Wor
     }
     assert(coefficients.sum > 0, "weightedQuantile: invalid Harrell-Davis coefficients");
     auto normalized = estimate.sum / coefficients.sum;
-    const low = lowValue / scale, high = highValue / scale;
+    const low = valueAt(lowIndex) / scale, high = valueAt(highIndex) / scale;
     if (normalized < low) normalized = low;
     if (normalized > high) normalized = high;
-    return cast(F) (normalized * scale);
+    return finish(normalized * scale);
 }
 
 private real weightedUniformOverlap(Workspace)(scope Workspace workspace,
@@ -5082,7 +5162,8 @@ private auto allocatedWeightedQuantile(F, WeightInterpretation interpretation, Q
     alias Element = Unqual!(DeepElementType!(typeof(values)));
     alias Weight = Unqual!(DeepElementType!(typeof(masses)));
     static assert(isNumeric!Element && isNumeric!Weight && (isNumeric!F ||
-        (interpretation == WeightInterpretation.frequency && is(F == QuantileParts!(Element, real)))),
+        (interpretation == WeightInterpretation.frequency && (is(F == QuantileParts!(Element, real)) ||
+            is(F == TrimmedHDLocation!Element)))),
         "Weighted quantiles require numeric values, weights, and output");
     // Check the ordering contract before acquiring caller-managed scratch.
     version (assert)
@@ -5146,6 +5227,13 @@ private auto allocatedWeightedQuantile(F, WeightInterpretation interpretation, Q
     {
         static assert(interpretation == WeightInterpretation.frequency && isHarrellDavis!algorithm);
         return harrellDavisSpread!(F, algorithm, true)(workspace, levels[0], levels[1]);
+    }
+    else static if (is(F == TrimmedHDLocation!Element))
+    {
+        static assert(scalar && interpretation == WeightInterpretation.frequency &&
+            algorithm == QuantileAlgo.trimmedHarrellDavis);
+        const real n = workspace[$ - 1].cumulative;
+        return weightedHarrellDavisAt!(F, true, true)(workspace, probabilities, n, n);
     }
     else static if (scalar)
     {
@@ -16729,6 +16817,41 @@ version(mir_stat_test) @system unittest
     }}
 }
 
+// A trimmed-out observation must not determine the precision of the retained
+// cluster. Reflecting the data also exercises signed distances from the center.
+version(mir_stat_test) @safe unittest
+{
+    import std.math : abs;
+    alias a = QuantileAlgo.trimmedHarrellDavis;
+    int[36] counts = 1;
+    foreach (reflect; [false, true])
+    {
+        long[36] data;
+        double[36] reference;
+        foreach (i; 0 .. data.length)
+        {
+            const index = reflect ? data.length - 1 - i : i;
+            const x = i ? long.max - 35 + cast(long)i : long.min;
+            data[index] = reflect ? ~x : x;
+            // In translated coordinates all contributing differences are
+            // exact; only the remote, excluded row rounds on conversion.
+            const y = i ? cast(double)i - 35 : -0x1p64;
+            reference[index] = reflect ? -y : y;
+        }
+        const q = quantileAssumeSorted!a(reference, [0.25, 0.5, 0.75]);
+        const spread = q[2] - q[0];
+        double[36] deviations;
+        foreach (i, x; reference) deviations[i] = abs(x - q[1]);
+        const mad = quantile!a(deviations[], 0.5);
+        assert(abs(interquartileRangeAssumeSorted!a(data) - spread) < 1e-12);
+        assert(abs(interquartileRangeAssumeSorted!a(data, 0.75, 0.25) + spread) < 1e-12);
+        assert(abs(frequencyInterquartileRange!a(data, counts) - spread) < 1e-12);
+        const table = rcFrequencyQuantileTableSortFirst(data, counts);
+        assert(abs(table.interquartileRange!a() - spread) < 1e-12);
+        assert(abs(frequencyMedianAbsoluteDeviation!a(data, counts) - mad) < 1e-12);
+    }
+}
+
 // Compact counts must reproduce the spread of the expanded observations,
 // including when rounding each quartile to double would erase their distance.
 version(mir_stat_test) @safe unittest
@@ -17410,7 +17533,8 @@ private meanType!F allocatedWeightedMAD(F, WeightInterpretation interpretation, 
         auto deviations = median!(QuantileParts!(ulong, real))(distances);
         return center.finish!Result(deviations);
     }
-    else static if (isIntegral!Element)
+    else static if (isIntegral!Element && !(interpretation == WeightInterpretation.frequency &&
+        algorithm == QuantileAlgo.trimmedHarrellDavis))
     {
         Element anchor = Element.max;
         foreach (i; 0 .. values.length)
@@ -17441,7 +17565,7 @@ private meanType!F allocatedWeightedMAD(F, WeightInterpretation interpretation, 
     }
     else
     {
-        static if (interpretation == WeightInterpretation.frequency && isHarrellDavis!algorithm)
+        static if (interpretation == WeightInterpretation.frequency && algorithm == QuantileAlgo.harrellDavis)
         {
             import mir.ndslice.topology : vmap;
             import std.algorithm : min, max;
@@ -17461,6 +17585,8 @@ private meanType!F allocatedWeightedMAD(F, WeightInterpretation interpretation, 
             const parts = median!(QuantileParts!(Element, real))(values);
             const center = FloatingMADCenter!real(parts.low, parts.high);
         }
+        else static if (interpretation == WeightInterpretation.frequency && algorithm == QuantileAlgo.trimmedHarrellDavis)
+            const center = median!(TrimmedHDLocation!Element)(values);
         else
         {
             const estimate = median!real(observations);
