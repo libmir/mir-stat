@@ -511,14 +511,14 @@ Params:
     F = optional result type. Types 1 and 3 preserve the observation type by default and accept integral output.
         For integral output, the distance must fit. Selected floating observations must also fit after truncation.
         Other estimators promote integral observations to double.
-    algorithm = type1 through type9 (default type7)
+    algorithm = frequency quantile estimator (default type7)
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
 Returns:
     The expanded-sample 75th percentile minus the 25th percentile as a scalar.
 +/
 template frequencyInterquartileRange(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
-    if (isHyndmanFanQuantile!algorithm && (is(F == void) || isFloatingPoint!F ||
+    if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isFloatingPoint!F ||
         (selectsObservation!algorithm && isIntegral!F)))
 {
     /// ditto
@@ -544,7 +544,7 @@ template frequencyInterquartileRange(F = void, QuantileAlgo algorithm = Quantile
 
 /// ditto
 template frequencyInterquartileRange(QuantileAlgo algorithm)
-    if (isHyndmanFanQuantile!algorithm)
+    if (isFrequencyQuantileAlgo!algorithm)
 {
     alias frequencyInterquartileRange = .frequencyInterquartileRange!(void, algorithm);
 }
@@ -624,14 +624,14 @@ Params:
     F = optional result type. Types 1 and 3 preserve the observation type by default and accept integral output.
         For integral output, the distance must fit. Selected floating observations must also fit after truncation.
         Other estimators promote integral observations to double.
-    algorithm = type1 through type9 (default type7)
+    algorithm = frequency quantile estimator (default type7)
     data = one-dimensional observations; positive-count rows must be ordered by value, then count within ties
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
 Returns:
     The expanded-sample 75th percentile minus the 25th percentile as a scalar.
 +/
 template frequencyInterquartileRangeAssumeSorted(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
-    if (isHyndmanFanQuantile!algorithm && (is(F == void) || isFloatingPoint!F ||
+    if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isFloatingPoint!F ||
         (selectsObservation!algorithm && isIntegral!F)))
 {
     /// ditto
@@ -654,7 +654,7 @@ template frequencyInterquartileRangeAssumeSorted(F = void, QuantileAlgo algorith
 
 /// ditto
 template frequencyInterquartileRangeAssumeSorted(QuantileAlgo algorithm)
-    if (isHyndmanFanQuantile!algorithm)
+    if (isFrequencyQuantileAlgo!algorithm)
 {
     alias frequencyInterquartileRangeAssumeSorted = .frequencyInterquartileRangeAssumeSorted!(void, algorithm);
 }
@@ -774,19 +774,28 @@ template interquartileRangeInPlace(F = void, QuantileAlgo algorithm = QuantileAl
             else
                 alias Result = quantileType!(F, algorithm);
 
-            static if ((isIntegral!Element || isFloatingPoint!Element) &&
-                       isPointer!(IteratorOf!(typeof(workspace))) &&
-                       (isIntegral!(P[0]) || isFloatingPoint!(P[0])) &&
-                       (isIntegral!(P[1]) || isFloatingPoint!(P[1])))
+            static if (isHarrellDavis!algorithm)
             {
-                if (workspace.length >= 1024 && centralSymmetricQuantilePair(probabilities))
-                {
-                    ulong[4] ranks;
-                    return preparedQuantileSpread!(Result, algorithm, false, true)(
-                        workspace, probabilities, ranks[]);
-                }
+                import mir.ndslice.sorting : sort;
+                sort(workspace);
+                return interquartileRangeAssumeSorted!(Result, algorithm)(workspace, probabilities);
             }
-            return preparedQuantileSpread!(Result, algorithm, false)(workspace, probabilities, null);
+            else
+            {
+                static if ((isIntegral!Element || isFloatingPoint!Element) &&
+                           isPointer!(IteratorOf!(typeof(workspace))) &&
+                           (isIntegral!(P[0]) || isFloatingPoint!(P[0])) &&
+                           (isIntegral!(P[1]) || isFloatingPoint!(P[1])))
+                {
+                    if (workspace.length >= 1024 && centralSymmetricQuantilePair(probabilities))
+                    {
+                        ulong[4] ranks;
+                        return preparedQuantileSpread!(Result, algorithm, false, true)(
+                            workspace, probabilities, ranks[]);
+                    }
+                }
+                return preparedQuantileSpread!(Result, algorithm, false)(workspace, probabilities, null);
+            }
         }
     }
 }
@@ -1014,14 +1023,14 @@ template interquartileRange(string quantileAlgo, bool allowModifySlice = false)
 /++ Compute the median absolute deviation of the sample represented by counts.
 Params:
     F = optional numeric type, inferred from the observations when omitted. Integral types promote to double.
-    algorithm = type1 through type9 (default type7), applied to both the center and the absolute deviations
+    algorithm = frequency quantile estimator (default type7), applied to both the center and the absolute deviations
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
 Returns:
     The expanded-sample median absolute deviation as a scalar.
 +/
 template frequencyMedianAbsoluteDeviation(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
-    if (isHyndmanFanQuantile!algorithm && (is(F == void) || isIntegral!F || isFloatingPoint!F))
+    if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isIntegral!F || isFloatingPoint!F))
 {
     /// ditto
     auto frequencyMedianAbsoluteDeviation(Data, Counts)(scope auto ref Data data, scope auto ref Counts counts)
@@ -1035,7 +1044,7 @@ template frequencyMedianAbsoluteDeviation(F = void, QuantileAlgo algorithm = Qua
 
 /// ditto
 template frequencyMedianAbsoluteDeviation(QuantileAlgo algorithm)
-    if (isHyndmanFanQuantile!algorithm)
+    if (isFrequencyQuantileAlgo!algorithm)
 {
     alias frequencyMedianAbsoluteDeviation = .frequencyMedianAbsoluteDeviation!(void, algorithm);
 }
@@ -2845,17 +2854,64 @@ private real weightedBetaBoundary(real mass, real complement, real a, real b)
     return mass > 0.5L ? betaCCDF(complement, b, a) : betaCDF(mass, a, b);
 }
 
+// For a tight cluster, measure distances from its minimum before averaging.
+// Subtract integral values before conversion and keep widely separated or
+// infinite floating-point observations in their original coordinates.
+private struct HarrellDavisOrigin(T)
+{
+    T origin;
+
+    this(T low, T high)
+    {
+        import std.math : isFinite;
+        const real x = low, y = high;
+        origin = isFinite(x) && isFinite(y) && (x > 0 && y / 2 <= x || y < 0 && x / 2 >= y)
+            ? low : 0;
+    }
+
+    real opCall(T value) const
+    {
+        static if (isIntegral!T)
+            if (origin != 0) return cast(real)(cast(ulong)value - cast(ulong)origin);
+        return cast(real)value - origin;
+    }
+}
+
+private F harrellDavisSpread(F, QuantileAlgo algorithm, bool frequency, Workspace, P, Q)(
+    scope Workspace rows, P lo, Q hi)
+{
+    import std.traits : Unqual;
+    assert(lo >= 0 && lo <= 1 && hi >= 0 && hi <= 1, "IQR probabilities must be in [0, 1]");
+    alias T = Unqual!(typeof(rows[0].value));
+    const origin = HarrellDavisOrigin!T(rows[0].value, rows[$ - 1].value);
+    const real n = rows[$ - 1].cumulative;
+    real at(real p)
+    {
+        if (p == 0) return origin(rows[0].value);
+        if (p == 1) return origin(rows[$ - 1].value);
+        return weightedHarrellDavisAt!(real, algorithm == QuantileAlgo.trimmedHarrellDavis,
+            frequency)(rows, p, n, n, origin);
+    }
+    const lower = at(lo);
+    return cast(F)(at(hi) - lower);
+}
+
 // Choose both the mass coordinate and the probability tail carefully. The
 // smaller coordinate avoids endpoint rounding; subtracting lower or upper
 // beta probabilities avoids cancellation when forming interval coefficients.
-private auto weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, Workspace)(scope Workspace workspace,
-    real probability, real effectiveSize, real squares)
+private auto weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, Workspace, Origin = typeof(null))(scope Workspace workspace,
+    real probability, real effectiveSize, real squares, Origin origin = Origin.init)
 {
     import std.math: fabs;
-    const lowValue = cast(real) workspace[0].value;
-    const highValue = cast(real) workspace[$ - 1].value;
+    auto valueAt(size_t i)
+    {
+        static if (is(Origin == typeof(null))) return workspace[i].value;
+        else return origin(workspace[i].value);
+    }
+    const real lowValue = valueAt(0);
+    const real highValue = valueAt(workspace.length - 1);
     if (workspace[0].value == workspace[$ - 1].value)
-        return cast(F) workspace[0].value;
+        return cast(F)valueAt(0);
     enum ordinary = is(Workspace == OrdinaryHarrellDavisRows!V, V);
     real scale = 0;
     const a = (effectiveSize + 1) * probability;
@@ -2929,7 +2985,7 @@ private auto weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, Wor
             const overlap = edge.radius == 0 ? -1.0L : edgeOverlap(i, right);
             if (overlap >= 0 ? overlap == 0 :
                 min(right, upper) <= max(left, lower) && rightTail >= leftTail) continue;
-            const value = cast(real) workspace[i].value;
+            const real value = valueAt(i);
             static if (ordinary)
                 if (fabs(value) == real.infinity)
                     infiniteContribution += value;
@@ -2969,7 +3025,7 @@ private auto weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, Wor
                         const coefficient = overlap * (below ? betaPDF(midpoint, a, b)
                                                             : betaPDF(midpoint, b, a));
                         coefficients.put(coefficient);
-                        estimate.put(coefficient * (cast(real) workspace[i].value / scale));
+                        estimate.put(coefficient * (valueAt(i) / scale));
                     }
                     hasPreviousTail = false;
                     continue;
@@ -3030,7 +3086,7 @@ private auto weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, Wor
         if (coefficient < 0)
             coefficient = 0;
         coefficients.put(coefficient);
-        estimate.put(coefficient * (cast(real) workspace[i].value / scale));
+        estimate.put(coefficient * (valueAt(i) / scale));
         lowerCDF = upperCDF;
     }
     assert(coefficients.sum > 0, "weightedQuantile: invalid Harrell-Davis coefficients");
@@ -5012,7 +5068,8 @@ private enum WeightedQuantilePreparation { automatic, sortFirst, assumeSorted }
 
 private auto allocatedWeightedQuantile(F, WeightInterpretation interpretation, QuantileAlgo algorithm,
     QuantileAllocation allocation, size_t fixedResultLength = 0,
-    WeightedQuantilePreparation preparation = WeightedQuantilePreparation.automatic, RelativeQuantileMethod method = RelativeQuantileMethod.automatic, Context, Weights, Data, P)(
+    WeightedQuantilePreparation preparation = WeightedQuantilePreparation.automatic, RelativeQuantileMethod method = RelativeQuantileMethod.automatic,
+    bool harrellDavisIQR = false, Context, Weights, Data, P)(
     ref Context context, scope auto ref Weights weights,
     scope auto ref Data data, scope auto ref P probabilities)
 {
@@ -5088,7 +5145,12 @@ private auto allocatedWeightedQuantile(F, WeightInterpretation interpretation, Q
             workspace, values.lightScope, masses.lightScope, input.maximum);
     // Keep custom workspace/result cleanup in the same owning frame, including
     // when a probability assertion fails in a debug build.
-    static if (scalar)
+    static if (harrellDavisIQR)
+    {
+        static assert(interpretation == WeightInterpretation.frequency && isHarrellDavis!algorithm);
+        return harrellDavisSpread!(F, algorithm, true)(workspace, levels[0], levels[1]);
+    }
+    else static if (scalar)
     {
         static if (selectBatch)
             if (batch.ready)
@@ -9224,7 +9286,7 @@ struct QuantileTable(Iterator, BitmapIterator, bool customAllocated = false)
 
     /// Difference between the 75th and 25th percentiles, matching interquartileRange.
     auto interquartileRange(F, QuantileAlgo algorithm = QuantileAlgo.type7)()
-        if (isNumeric!F)
+        if (isHyndmanFanQuantile!algorithm && isNumeric!F)
     {
         alias Result = quantileType!(F, algorithm);
         assert(length > 0, "QuantileTable: table must not be empty");
@@ -9235,6 +9297,7 @@ struct QuantileTable(Iterator, BitmapIterator, bool customAllocated = false)
 
     /// ditto
     auto interquartileRange(QuantileAlgo algorithm = QuantileAlgo.type7)()
+        if (isHyndmanFanQuantile!algorithm)
     {
         return interquartileRange!(quantileType!(Element, algorithm), algorithm)();
     }
@@ -15204,7 +15267,14 @@ auto interquartileRangeAssumeSorted(F, QuantileAlgo algorithm = QuantileAlgo.typ
     else enum lo = 0.25;
     static if (P.length == 2) auto hi = probabilities[1];
     else auto hi = 1 - lo;
-    return preparedQuantileSpread!(Result, algorithm, false, false, true)(values, lo, hi, null);
+    static if (isHarrellDavis!algorithm)
+    {
+        assert(values.length >= 2, "interquartileRange requires at least two observations");
+        auto rows = OrdinaryHarrellDavisRows!(typeof(values))(values);
+        return harrellDavisSpread!(Result, algorithm, false)(rows, lo, hi);
+    }
+    else
+        return preparedQuantileSpread!(Result, algorithm, false, false, true)(values, lo, hi, null);
 }
 
 /// ditto
@@ -15551,7 +15621,10 @@ private F allocatedWeightedSpread(F, WeightInterpretation interpretation, Quanti
     alias Element = Unqual!(DeepElementType!Data);
     double[2] probabilities = [0.25, 0.75];
     enum preparation = assumeSorted ? WeightedQuantilePreparation.assumeSorted : WeightedQuantilePreparation.automatic;
-    static if (interpretation == WeightInterpretation.frequency)
+    static if (interpretation == WeightInterpretation.frequency && isHarrellDavis!algorithm)
+        return allocatedWeightedQuantile!(F, interpretation, algorithm, allocation, 2, preparation, method, true)(
+            context, weights, data, probabilities);
+    else static if (interpretation == WeightInterpretation.frequency)
     {
         alias Parts = QuantileParts!(Element, real);
         auto quartiles = allocatedWeightedQuantile!(Parts, interpretation, algorithm, allocation, 2, preparation, method)(
@@ -15622,14 +15695,14 @@ Params:
     F = optional result type. Types 1 and 3 preserve the observation type by default and accept integral output.
         For integral output, the distance must fit. Selected floating observations must also fit after truncation.
         Other estimators promote integral observations to double.
-    algorithm = type1 through type9 (default type7)
+    algorithm = frequency quantile estimator (default type7)
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
 Returns:
     The expanded-sample 75th percentile minus the 25th percentile as a scalar.
 +/
 template rcFrequencyInterquartileRange(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
-    if (isHyndmanFanQuantile!algorithm && (is(F == void) || isFloatingPoint!F ||
+    if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isFloatingPoint!F ||
         (selectsObservation!algorithm && isIntegral!F)))
 {
     /// ditto
@@ -15658,7 +15731,7 @@ template rcFrequencyInterquartileRange(F = void, QuantileAlgo algorithm = Quanti
 
 /// ditto
 template rcFrequencyInterquartileRange(QuantileAlgo algorithm)
-    if (isHyndmanFanQuantile!algorithm)
+    if (isFrequencyQuantileAlgo!algorithm)
 {
     alias rcFrequencyInterquartileRange = .rcFrequencyInterquartileRange!(void, algorithm);
 }
@@ -16474,7 +16547,7 @@ Params:
     F = optional result type. Types 1 and 3 preserve the observation type by default and accept integral output.
         For integral output, the distance must fit. Selected floating observations must also fit after truncation.
         Other estimators promote integral observations to double.
-    algorithm = type1 through type9 (default type7)
+    algorithm = frequency quantile estimator (default type7)
     allocator = allocator for scratch and any batch result
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
@@ -16482,7 +16555,7 @@ Returns:
     The expanded-sample 75th percentile minus the 25th percentile as a scalar.
 +/
 template makeFrequencyInterquartileRange(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
-    if (isHyndmanFanQuantile!algorithm && (is(F == void) || isFloatingPoint!F ||
+    if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isFloatingPoint!F ||
         (selectsObservation!algorithm && isIntegral!F)))
 {
     /// ditto
@@ -16510,7 +16583,7 @@ template makeFrequencyInterquartileRange(F = void, QuantileAlgo algorithm = Quan
 
 /// ditto
 template makeFrequencyInterquartileRange(QuantileAlgo algorithm)
-    if (isHyndmanFanQuantile!algorithm)
+    if (isFrequencyQuantileAlgo!algorithm)
 {
     alias makeFrequencyInterquartileRange = .makeFrequencyInterquartileRange!(void, algorithm);
 }
@@ -16587,6 +16660,62 @@ template makeWeightedInterquartileRange(QuantileAlgo algorithm = QuantileAlgo.ty
     }
 }
 
+version(mir_stat_test) @system unittest
+{
+    import mir.math.common : approxEqual;
+    import std.experimental.allocator.mallocator : Mallocator;
+    import std.math : abs;
+    import std.range : assumeSorted;
+    alias A = QuantileAlgo;
+    const int[5] values = [30, 2, 500, 7, 0], counts = [1, 2, 0, 1, 2];
+    const int[6] expanded = [0, 0, 2, 2, 7, 30];
+    static foreach (a; [A.harrellDavis, A.trimmedHarrellDavis])
+    {{
+        auto q = quantileAssumeSorted!a(expanded, [0.25, 0.5, 0.75]);
+        const spread = q[2] - q[0];
+        int[6] input = [2, 0, 7, 30, 2, 0];
+        auto original = input;
+        assert(interquartileRange!a(input[]).approxEqual(spread));
+        assert(makeInterquartileRange!a(Mallocator.instance, input[]).approxEqual(spread));
+        assert(input == original);
+        assert(interquartileRangeInPlace!a(input[], 0.75, 0.25).approxEqual(-spread));
+        assert(input == expanded);
+        assert(rcInterquartileRange!a(assumeSorted(input[]), 0) == 30);
+        assert(interquartileRangeAssumeSorted!a(input, 0.5, 0.5) == 0);
+        assert(frequencyInterquartileRange!a(values, counts).approxEqual(spread));
+        const int[4] sorted = [0, 2, 7, 30], mass = [2, 2, 1, 1];
+        auto rows = assumeWeightedSorted(sorted[], mass[]);
+        assert(rcFrequencyInterquartileRange!a(rows).approxEqual(spread));
+        assert(makeFrequencyInterquartileRange!a(Mallocator.instance, rows).approxEqual(spread));
+        assert(frequencyInterquartileRangeAssumeSorted!a(sorted, mass).approxEqual(spread));
+
+        double[6] deviations;
+        foreach (i, x; expanded) deviations[i] = abs(x - q[1]);
+        const mad = quantile!a(deviations[], 0.5);
+        assert(frequencyMedianAbsoluteDeviation!a(values, counts).approxEqual(mad));
+        const double[5] floating = [30, 2, double.nan, 7, 0];
+        assert(makeFrequencyMedianAbsoluteDeviation!a(Mallocator.instance, floating, counts).approxEqual(mad));
+        assert(frequencyInterquartileRange!a([42], [7]) == 0);
+        assert(frequencyMedianAbsoluteDeviation!a([42], [7]) == 0);
+
+        // Translating a tight cluster must preserve its spread even when
+        // the absolute quartiles or center round to the same large value.
+        long[6] wide;
+        foreach (i, x; expanded) wide[i] = long.max - 30 + x;
+        assert(interquartileRangeAssumeSorted!a(wide).approxEqual(spread));
+        long[4] compact;
+        double[4] shifted;
+        foreach (i, x; sorted)
+        {
+            compact[i] = long.max - 30 + x;
+            shifted[i] = 0x1p52 + x;
+        }
+        assert(frequencyInterquartileRange!a(compact, mass).approxEqual(spread));
+        assert(rcFrequencyMedianAbsoluteDeviation!a(compact, mass).approxEqual(mad));
+        assert(frequencyMedianAbsoluteDeviation!a(shifted, mass).approxEqual(mad));
+    }}
+}
+
 // Compact counts must reproduce the spread of the expanded observations,
 // including when rounding each quartile to double would erase their distance.
 version(mir_stat_test) @safe unittest
@@ -16660,10 +16789,10 @@ version(mir_stat_test) @system unittest
     assert(frequencyInterquartileRangeAssumeSorted!(float, A.type7)(rows) ==
         frequencyInterquartileRange!(float, A.type7)(rows));
     static assert(is(typeof(weightedInterquartileRangeAssumeSorted!float(rows)) == float));
-    static assert(!__traits(compiles, frequencyInterquartileRangeAssumeSorted!(A.harrellDavis)(rows)));
+    static assert(__traits(compiles, frequencyInterquartileRangeAssumeSorted!(A.harrellDavis)(rows)));
     assert(rcFrequencyInterquartileRange(rows) == spread);
     assert(makeFrequencyInterquartileRange(allocator, rows) == spread);
-    static assert(!__traits(compiles, frequencyInterquartileRangeAssumeSorted!(A.harrellDavis)(values, weights)));
+    static assert(__traits(compiles, frequencyInterquartileRangeAssumeSorted!(A.harrellDavis)(values, weights)));
 
     const int[4] unorderedWeights = [2, 1, 1, 2];
     auto invalid = assumeWeightedSorted(values, unorderedWeights[]);
@@ -16890,7 +17019,7 @@ template makeMedianAbsoluteDeviation(F)
 /++ Compute the median absolute deviation of the sample represented by counts.
 Params:
     F = optional numeric type, inferred from the observations when omitted. Integral types promote to double.
-    algorithm = type1 through type9 (default type7), applied to both the center and the absolute deviations
+    algorithm = frequency quantile estimator (default type7), applied to both the center and the absolute deviations
     allocator = allocator for scratch and any batch result
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
@@ -16898,7 +17027,7 @@ Returns:
     The expanded-sample median absolute deviation as a scalar.
 +/
 template makeFrequencyMedianAbsoluteDeviation(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
-    if (isHyndmanFanQuantile!algorithm && (is(F == void) || isIntegral!F || isFloatingPoint!F))
+    if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isIntegral!F || isFloatingPoint!F))
 {
     /// ditto
     auto makeFrequencyMedianAbsoluteDeviation(Allocator, Data, Counts)(auto ref Allocator allocator, scope auto ref Data data, scope auto ref Counts counts)
@@ -16911,7 +17040,7 @@ template makeFrequencyMedianAbsoluteDeviation(F = void, QuantileAlgo algorithm =
 
 /// ditto
 template makeFrequencyMedianAbsoluteDeviation(QuantileAlgo algorithm)
-    if (isHyndmanFanQuantile!algorithm)
+    if (isFrequencyQuantileAlgo!algorithm)
 {
     alias makeFrequencyMedianAbsoluteDeviation = .makeFrequencyMedianAbsoluteDeviation!(void, algorithm);
 }
@@ -17259,7 +17388,7 @@ private meanType!F allocatedWeightedMAD(F, WeightInterpretation interpretation, 
         "weightedMedianAbsoluteDeviation: observations must be numeric");
     assert(values.length == masses.length,
         "weightedMedianAbsoluteDeviation: lengths must match");
-    static if (interpretation == WeightInterpretation.frequency && isIntegral!Element)
+    static if (interpretation == WeightInterpretation.frequency && isHyndmanFanQuantile!algorithm && isIntegral!Element)
     {
         import mir.ndslice.topology: vmap;
         auto middle = median!(QuantileParts!(Element, real))(values);
@@ -17299,14 +17428,29 @@ private meanType!F allocatedWeightedMAD(F, WeightInterpretation interpretation, 
     }
     else
     {
-        static if (interpretation == WeightInterpretation.frequency)
+        static if (interpretation == WeightInterpretation.frequency && isHarrellDavis!algorithm)
+        {
+            import mir.ndslice.topology : vmap;
+            import std.algorithm : min, max;
+            Element low = Element.infinity, high = -Element.infinity;
+            foreach (i; 0 .. values.length)
+                if (masses[i] > 0)
+                {
+                    low = min(low, values[i]);
+                    high = max(high, values[i]);
+                }
+            scope auto observations = values.lightScope.vmap(HarrellDavisOrigin!Element(low, high));
+        }
+        else
+            alias observations = values;
+        static if (interpretation == WeightInterpretation.frequency && isHyndmanFanQuantile!algorithm)
         {
             const parts = median!(QuantileParts!(Element, real))(values);
             const center = FloatingMADCenter!real(parts.low, parts.high);
         }
         else
         {
-            const estimate = median!real(values);
+            const estimate = median!real(observations);
             const center = FloatingMADCenter!real(estimate, estimate);
         }
         auto deviations = allocateQuantiles!(real, allocation)(context, values.length);
@@ -17316,7 +17460,7 @@ private meanType!F allocatedWeightedMAD(F, WeightInterpretation interpretation, 
         foreach (i; 0 .. values.length)
             if (masses[i] > 0)
             {
-                deviations[i] = abs(center.distance(values[i]));
+                deviations[i] = abs(center.distance(observations[i]));
                 halve |= !isFinite(deviations[i]);
             }
         if (halve)
@@ -17326,9 +17470,9 @@ private meanType!F allocatedWeightedMAD(F, WeightInterpretation interpretation, 
                     // Split the subtraction only for overflowing distances.
                     const gap = deviations[i];
                     deviations[i] = isFinite(gap) ? gap / 2 :
-                        center.halfDistance(values[i]);
+                        center.halfDistance(observations[i]);
                 }
-        static if (interpretation == WeightInterpretation.frequency)
+        static if (interpretation == WeightInterpretation.frequency && isHyndmanFanQuantile!algorithm)
         {
             const bounds = median!(QuantileParts!(real, real))(deviations);
             return cast(Result)center.finish(bounds.low, bounds.high, halve);
@@ -17344,14 +17488,14 @@ private meanType!F allocatedWeightedMAD(F, WeightInterpretation interpretation, 
 /++ Compute the median absolute deviation of the sample represented by counts.
 Params:
     F = optional numeric type, inferred from the observations when omitted. Integral types promote to double.
-    algorithm = type1 through type9 (default type7), applied to both the center and the absolute deviations
+    algorithm = frequency quantile estimator (default type7), applied to both the center and the absolute deviations
     data = one-dimensional observations, finite wherever the count is positive
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
 Returns:
     The expanded-sample median absolute deviation as a scalar.
 +/
 template rcFrequencyMedianAbsoluteDeviation(F = void, QuantileAlgo algorithm = QuantileAlgo.type7)
-    if (isHyndmanFanQuantile!algorithm && (is(F == void) || isIntegral!F || isFloatingPoint!F))
+    if (isFrequencyQuantileAlgo!algorithm && (is(F == void) || isIntegral!F || isFloatingPoint!F))
 {
     /// ditto
     auto rcFrequencyMedianAbsoluteDeviation(Data, Counts)(scope auto ref Data data, scope auto ref Counts counts)
@@ -17365,7 +17509,7 @@ template rcFrequencyMedianAbsoluteDeviation(F = void, QuantileAlgo algorithm = Q
 
 /// ditto
 template rcFrequencyMedianAbsoluteDeviation(QuantileAlgo algorithm)
-    if (isHyndmanFanQuantile!algorithm)
+    if (isFrequencyQuantileAlgo!algorithm)
 {
     alias rcFrequencyMedianAbsoluteDeviation = .rcFrequencyMedianAbsoluteDeviation!(void, algorithm);
 }
