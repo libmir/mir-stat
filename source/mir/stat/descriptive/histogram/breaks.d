@@ -442,9 +442,10 @@ as R's `nclass.FD` function, which steadily widens the range used in the
 interquartile range to a maximum width of [1/512, 511/512] (with an adjustment
 to the multiplier as well).
 
-For larger inputs requiring several widened ranges, selected quantile ranks
-are reused with temporary reference-counted scratch storage. The usual IQR
-and first widened range do not need this extra storage.
+For Hyndman-Fan estimators on larger inputs requiring several widened ranges,
+selected quantile ranks are reused with temporary reference-counted scratch storage. The usual IQR
+and first widened range do not need this extra storage. Harrell-Davis estimators
+sort the workspace once and reuse the sorted observations for widened ranges.
 
 It is less sensitive to the standard deviation of outliers than Scott's rule.
 
@@ -481,13 +482,11 @@ template freedmanDiaconis(CountType,
         import mir.math.common: pow;
         import mir.ndslice.topology: flattened;
         import mir.primitives: elementCount;
-        import mir.stat.descriptive.univariate: interquartileRange, quantileType;
+        import mir.stat.descriptive.univariate: quantileType;
+        import mir.stat.descriptive.univariate.quantiles: isHyndmanFanQuantile;
 
         // Widths and probabilities are floating point even for selection quantiles.
         alias F = quantileType!(Slice!(Iterator), QuantileAlgo.type7);
-        // This allows the interquartileRange to be calculated over the slice
-        // multiple times using allowModifySlice=true. This helps reduce some
-        // work
         static if (!allowModifySlice) {
             import mir.ndslice.allocation: rcslice;
             import mir.ndslice.topology: as;
@@ -498,32 +497,61 @@ template freedmanDiaconis(CountType,
         } else {
             auto temp = slice.flattened;
         }
-        auto iqr = temp.interquartileRange!(F, quantileAlgo, true);
-        typeof(iqr) h;
+        static if (isHyndmanFanQuantile!quantileAlgo)
+        {
+            import mir.stat.descriptive.univariate: interquartileRangeInPlace;
+            alias spread = interquartileRangeInPlace;
+        }
+        else
+        {
+            import mir.ndslice.sorting: sort;
+            import mir.stat.descriptive.univariate: interquartileRangeAssumeSorted;
+            sort(temp);
+            alias spread = interquartileRangeAssumeSorted;
+        }
+        auto iqr = spread!(F, quantileAlgo)(temp);
+        F q = 0.25;
+        F widthFactor = 0.5;
         if (iqr == 0) {
             ushort divisor = 8;
-            F q;
             while (iqr == 0 && divisor <= 512)
             {
                 // Amortize bitmap allocation only across larger deep fallbacks.
                 // The cutoff is an internal tuning choice.
-                if (divisor == 16 && temp.length >= 1024)
-                {
-                    iqr = freedmanDiaconisCachedSpread!(F, quantileAlgo)(temp, q);
-                    break;
-                }
+                static if (isHyndmanFanQuantile!quantileAlgo)
+                    if (divisor == 16 && temp.length >= 1024)
+                    {
+                        iqr = freedmanDiaconisCachedSpread!(F, quantileAlgo)(temp, q);
+                        break;
+                    }
                 q = 1.0 / divisor;
-                iqr = temp.interquartileRange!(F, quantileAlgo, true)(q, 1 - q);
+                iqr = spread!(F, quantileAlgo)(temp, q, 1 - q);
                 divisor = cast(ushort) (divisor << 1);
             }
             assert(iqr > 0, "freedmanDiaconis: interquartile range must be larger than zero");
             // R makes this adjustment to the multiplier, instead of times 2 for
             // this case
-            h = iqr / (1 - 2 * q);
-        } else {
-            h = 2 * iqr;
+            widthFactor = 1 - 2 * q;
         }
-        h /= pow(temp.elementCount, 1.0 / 3);
+        const root = pow(temp.elementCount, 1.0 / 3);
+        auto h = iqr / widthFactor;
+        h = h == F.infinity ? (iqr / root) / widthFactor : h / root;
+        static if (isFloatingPoint!(Unqual!(slice.DeepElement)))
+            if (h == F.infinity)
+            {
+                // Even the spread or final width can exceed F.max. Compute
+                // the dimensionless bin count in quarter-scale coordinates.
+                import mir.ndslice.topology: map;
+                import mir.stat.descriptive.univariate: interquartileRangeAssumeSorted;
+                static if (isHyndmanFanQuantile!quantileAlgo)
+                {
+                    import mir.ndslice.sorting: sort;
+                    sort(temp);
+                }
+                auto scaled = temp.map!(x => cast(real)x / 4);
+                const scaledIQR = interquartileRangeAssumeSorted!(real, quantileAlgo)(scaled, q, 1 - q);
+                return binsFromWidth!CountType(scaled, (scaledIQR / widthFactor) / root);
+            }
         return binsFromWidth!CountType(temp.move, h);
     }
 
@@ -571,7 +599,9 @@ private F freedmanDiaconisCachedSpread(F, QuantileAlgo algorithm, S)(S values, r
 template freedmanDiaconis(QuantileAlgo quantileAlgo = QuantileAlgo.type7,
                           bool allowModifySlice = false)
 {
+    import mir.internal.utility: isFloatingPoint;
     import mir.ndslice.slice: Slice, SliceKind, hasAsSlice;
+    import std.traits: Unqual;
 
     /++
     Params:
@@ -638,6 +668,47 @@ unittest
 
     auto k = x.freedmanDiaconis!size_t;
     assert(k == ceil(((1.0 - 0.0) / ((x.rcquantile(1.0 - 1.0 / 512) / (1.0 - 2.0 / 512)) / pow(500.0, 1.0 / 3)))));
+}
+
+version(mir_stat_test) @safe pure nothrow @nogc unittest
+{
+    import mir.math.common: pow;
+    import mir.ndslice.slice: sliced;
+    import mir.stat.descriptive.univariate: interquartileRangeAssumeSorted;
+
+    static foreach (a; [QuantileAlgo.harrellDavis, QuantileAlgo.trimmedHarrellDavis])
+    {{
+        double[8] data = [7, 6, 5, 4, 3, 2, 1, 0];
+        double[8] sorted = [0, 1, 2, 3, 4, 5, 6, 7];
+        // For eight observations the bin width equals the IQR.
+        const width = interquartileRangeAssumeSorted!a(sorted);
+        const expected = binsFromWidth!size_t(sorted[].sliced, width);
+        const original = data;
+        assert(freedmanDiaconis!a(data[]) == expected && data == original);
+        assert(freedmanDiaconis!(a, true)(data[]) == expected);
+    }}
+
+    double[8] large = [0, 0, 0, 0, double.max, double.max, double.max, double.max];
+    double[8] unit = [0, 0, 0, 0, 1, 1, 1, 1];
+    static foreach (a; [QuantileAlgo.type7, QuantileAlgo.harrellDavis, QuantileAlgo.trimmedHarrellDavis])
+        assert(freedmanDiaconis!a(large[]) == freedmanDiaconis!a(unit[]));
+
+    large[0 .. 4] = -double.max;
+    unit[0 .. 4] = -1;
+    static foreach (a; [QuantileAlgo.type7, QuantileAlgo.harrellDavis, QuantileAlgo.trimmedHarrellDavis])
+        assert(freedmanDiaconis!a(large[]) == freedmanDiaconis!a(unit[]));
+
+    // The central and first widened trimmed windows contain only zeroes.
+    // At 1/16 the upper window first reaches the positive tail.
+    alias trimmed = QuantileAlgo.trimmedHarrellDavis;
+    double[1024] tail = 0;
+    tail[$ - 64 .. $] = 1;
+    enum q = 1.0 / 16;
+    assert(interquartileRangeAssumeSorted!trimmed(tail, 1.0 / 8) == 0);
+    const spread = interquartileRangeAssumeSorted!trimmed(tail, q);
+    assert(spread > 0);
+    const width = spread / (1 - 2 * q) / pow(tail.length, 1.0 / 3);
+    assert(freedmanDiaconis!trimmed(tail[]) == binsFromWidth!size_t(tail[].sliced, width));
 }
 
 // Widened ranges retain the uncached result across the scratch cutoff, all

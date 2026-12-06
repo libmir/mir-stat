@@ -211,7 +211,8 @@ restricts each subsequent rank selection to its nearest established boundaries.
 Each quantile needs at most two ranks, so four entries suffice. Unlike the bitmap,
 this buffer records only requested ranks, not intermediate pivots. Selection uses rank-guided pivots.
 
-The buffer lives on the stack. Quantile tables and repeated histogram queries use persistent bitmaps.
+The buffer lives on the stack. Quantile tables and repeated Hyndman-Fan histogram queries can reuse pivot bitmaps.
+Freedman-Diaconis bin counts using either Harrell-Davis estimator sort the observation workspace once and reuse it when a zero spread requires wider probability bounds. If the width multiplier overflows, the rule divides by the cube root of the sample size first. If the spread or final width still overflows, it computes the bin count from the sorted observations and bin width at one quarter of their original scale.
 
 ## Type differences and fallbacks
 
