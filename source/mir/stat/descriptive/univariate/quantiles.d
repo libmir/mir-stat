@@ -2766,6 +2766,58 @@ private TrimmedHDWindow trimmedHDWindow(real a, real b, real effectiveSize)
     return TrimmedHDWindow(lower, upper, 1 - lower, 1 - upper);
 }
 
+// Close to the median, a rounded window endpoint and a rounded row
+// boundary can coincide even when a sliver of that row is retained.
+// Measure each sliver from the symmetric edge in unnormalized mass units.
+private struct TrimmedHDMedianEdge
+{
+    private alias E = WeightedQuantileExpansion;
+    real shift, lower, radius = 0, total;
+    E edgeMass;
+
+    static TrimmedHDMedianEdge prepare(real p, real n, real total, real squares)
+        @safe pure nothrow @nogc
+    {
+        import std.math : fabs, log1p, sqrt;
+        TrimmedHDMedianEdge edge;
+        const dp = p - 0.5L;
+        if (fabs(dp) > sqrt(real.epsilon) || n <= 1)
+            return edge;
+        const root = sqrt(n), width = 1 / root;
+        const lower = (n - 1) / (2 * (n + root));
+        // Differentiate the equal-log-density equation at p=1/2. By
+        // reflection the displacement is odd, so the next term is cubic.
+        const shift = dp == 0 ? 0.0L : dp * ((1 + 1 / n) / 2) * (log1p(width / lower) / width);
+        // Limit the Taylor approximation relative to the nearest endpoint,
+        // and limit midpoint integration relative to the window width.
+        if (fabs(shift) > sqrt(real.epsilon) * lower ||
+            fabs(shift) > 32 * real.epsilon + sqrt(cast(real) double.epsilon) * width)
+            return edge;
+        // In mass units the window width is sqrt(sum of squared weights).
+        // For ordinary and expanded frequency samples this is sqrt(n).
+        const massWidth = sqrt(squares);
+        const accurateWidth = E(massWidth) +
+            E((E(squares) - E(massWidth) * E(massWidth)).value / (2 * massWidth));
+        edge.shift = shift;
+        edge.edgeMass = (E(total) - accurateWidth) * E(0.5L);
+        edge.lower = edge.edgeMass.value / total;
+        edge.radius = 32 * real.epsilon + 2 * fabs(shift);
+        edge.total = total;
+        return edge;
+    }
+
+    // The row ends at 'through' in the lower-tail or reflected upper-tail
+    // coordinate. Clamp its retained interval to the row's mass.
+    real overlap(real before, real through, bool reflected) const
+        @safe pure nothrow @nogc
+    {
+        import std.algorithm : min, max;
+        const offset = ((E(through) - edgeMass).value / total)
+                     + (reflected ? shift : -shift);
+        return max(0.0L, min(offset, (through - before) / total));
+    }
+}
+
 // Use the smaller independently accumulated mass as the beta argument. Even
 // an independently summed prefix or suffix can round to one: evaluating at
 // that rounded endpoint would discard the opposite, still-representable mass.
@@ -2780,7 +2832,7 @@ private real weightedBetaBoundary(real mass, real complement, real a, real b)
 // smaller coordinate avoids endpoint rounding; subtracting lower or upper
 // beta probabilities avoids cancellation when forming interval coefficients.
 private auto weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, Workspace)(scope Workspace workspace,
-    real probability, real effectiveSize)
+    real probability, real effectiveSize, real squares)
 {
     import std.math: fabs;
     const lowValue = cast(real) workspace[0].value;
@@ -2793,32 +2845,73 @@ private auto weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, Wor
     const b = (effectiveSize + 1) * (1 - probability);
     const mass = workspace[$ - 1].cumulative;
     const real total = mass;
-    real upperCoordinate(size_t i)
+    real upperMass(size_t i)
     {
         static if (frequency)
             // Subtract exact counts before converting the remaining mass.
-            return i == 0 ? 1.0L : (mass - workspace[i - 1].cumulative) / total;
+            return i == 0 ? total : mass - workspace[i - 1].cumulative;
         else
-            return workspace[i].upper / total;
+            return workspace[i].upper;
     }
+    real upperCoordinate(size_t i) { return upperMass(i) / total; }
     Summator!(real, Summation.kahan) coefficients, estimate;
+    size_t first = 0, end = workspace.length;
     static if (trimmed)
     {
         import std.algorithm: min, max;
-        const window = trimmedHDWindow(a, b, effectiveSize);
+        const edge = TrimmedHDMedianEdge.prepare(probability, effectiveSize, total, squares);
+        const window = edge.radius == 0 ? trimmedHDWindow(a, b, effectiveSize) :
+            TrimmedHDWindow(edge.lower + edge.shift, (1 - edge.lower) + edge.shift,
+                (1 - edge.lower) - edge.shift, edge.lower - edge.shift);
         const lower = window.lower, upper = window.upper;
+        // The near-median edge check is needed only within the window or
+        // its rounding margin. Search each tail in its own mass coordinate.
+        if (edge.radius != 0)
+        {
+            const cutoff = (edge.lower - edge.radius) * total;
+            size_t bound(bool upper)(size_t lo)
+            {
+                size_t hi = workspace.length;
+                while (lo < hi)
+                {
+                    const mid = lo + (hi - lo) / 2;
+                    static if (upper)
+                        const advance = upperMass(mid) >= cutoff;
+                    else
+                        const advance = workspace[mid].cumulative < cutoff;
+                    if (advance) lo = mid + 1;
+                    else hi = mid;
+                }
+                return lo;
+            }
+            first = bound!false(0);
+            end = bound!true(first);
+        }
+        // Only exterior rows very close to either edge risk losing their
+        // entire contribution. Both passes must agree on their support.
+        real edgeOverlap(size_t i, real right)
+        {
+            if (fabs(right - edge.lower) <= edge.radius)
+                return edge.overlap(i ? workspace[i - 1].cumulative : 0, workspace[i].cumulative, false);
+            const suffix = upperMass(i);
+            if (fabs(suffix / total - edge.lower) <= edge.radius)
+                return edge.overlap(i + 1 == workspace.length ? 0 : upperMass(i + 1), suffix, true);
+            return -1;
+        }
         // Excluded observations must not set the scale: a huge excluded value
         // could otherwise make every retained value underflow on division.
         static if (ordinary)
             real infiniteContribution = 0;
-        foreach (i; 0 .. workspace.length)
+        foreach (i; first .. end)
         {
             const left = i == 0 ? 0.0L : workspace[i - 1].cumulative / total;
             const right = i + 1 == workspace.length ? 1.0L : workspace[i].cumulative / total;
             const leftTail = left >= lower ? upperCoordinate(i) : window.lowerTail;
             const rightTail = right <= upper ?
                 (i + 1 == workspace.length ? 0.0L : upperCoordinate(i + 1)) : window.upperTail;
-            if (min(right, upper) <= max(left, lower) && rightTail >= leftTail) continue;
+            const overlap = edge.radius == 0 ? -1.0L : edgeOverlap(i, right);
+            if (overlap >= 0 ? overlap == 0 :
+                min(right, upper) <= max(left, lower) && rightTail >= leftTail) continue;
             const value = cast(real) workspace[i].value;
             static if (ordinary)
                 if (fabs(value) == real.infinity)
@@ -2838,12 +2931,33 @@ private auto weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, Wor
     real lowerCDF = 0;
     real previousTail = 0;
     bool hasPreviousTail = false;
-    foreach (i; 0 .. workspace.length)
+    foreach (i; first .. end)
     {
         static if (trimmed)
         {
             const left = i == 0 ? 0.0L : workspace[i - 1].cumulative / total;
             const right = i + 1 == workspace.length ? 1.0L : workspace[i].cumulative / total;
+            if (edge.radius != 0)
+            {
+                const overlap = edgeOverlap(i, right);
+                if (overlap >= 0)
+                {
+                    if (overlap > 0)
+                    {
+                        import mir.stat.distribution.beta : betaPDF;
+                        // Integrate the sliver directly. Its two CDF values
+                        // can round to the same number.
+                        const below = right <= 0.5L;
+                        const midpoint = (below ? right : upperCoordinate(i)) - overlap / 2;
+                        const coefficient = overlap * (below ? betaPDF(midpoint, a, b)
+                                                            : betaPDF(midpoint, b, a));
+                        coefficients.put(coefficient);
+                        estimate.put(coefficient * (cast(real) workspace[i].value / scale));
+                    }
+                    hasPreviousTail = false;
+                    continue;
+                }
+            }
             const clippedLeft = max(left, lower), clippedRight = min(right, upper);
             // Preserve independently accumulated suffixes for unclipped edges.
             const leftTail = left >= lower ? upperCoordinate(i) : window.lowerTail;
@@ -3618,7 +3732,7 @@ private F finishSortedCdfQuery(F, QuantileAlgo algorithm, Workspace, P)(
 }
 
 private auto weightedQuantileAt(F, WeightInterpretation interpretation, QuantileAlgo algorithm, Workspace, P)(
-    scope Workspace workspace, P probability, real effectiveSize)
+    scope Workspace workspace, P probability, real effectiveSize, real squares = 0)
 {
     import std.math: isFinite;
     static assert(isFloatingPoint!P, "Probabilities must be floating-point values");
@@ -3636,7 +3750,7 @@ private auto weightedQuantileAt(F, WeightInterpretation interpretation, Quantile
         else
             alias sampleSize = effectiveSize;
         return weightedHarrellDavisAt!(F, algorithm == QuantileAlgo.trimmedHarrellDavis, frequency)(
-            workspace, probability, sampleSize);
+            workspace, probability, sampleSize, frequency ? sampleSize : squares);
     }
     else static if (interpretation == WeightInterpretation.frequency)
     {
@@ -3925,6 +4039,10 @@ private struct WeightedQuantileState(WeightInterpretation interpretation, Quanti
         real effectiveSize = 1;
     else
         enum real effectiveSize = 1;
+    static if (interpretation == WeightInterpretation.relative && algorithm == QuantileAlgo.trimmedHarrellDavis)
+        real squaredMass;
+    else
+        enum real squaredMass = 0;
     static if (interpretation == WeightInterpretation.relative &&
         isWeightedUniformQuantile!algorithm)
     {
@@ -4434,13 +4552,38 @@ private auto accumulateCumulativeQuantileMasses(WeightInterpretation interpretat
 {
     enum uniform = isWeightedUniformQuantile!algorithm;
     WeightedQuantileState!(interpretation, algorithm) state;
+    static if (interpretation == WeightInterpretation.relative)
+    {
+        static if (isWeightedInverseCDF!algorithm || algorithm == QuantileAlgo.trimmedHarrellDavis)
+        {
+            import std.math: frexp;
+            int exponent;
+            // If maximum = fraction * 2^exponent, this gives 2^(exponent-1)
+            // exactly, including for a subnormal maximum. The largest scaled
+            // weight lies in [1, 2), and exact CDF and trimming edges survive
+            // normalization without a per-row exponent adjustment.
+            const divisor = maximum / (2 * frexp(maximum, exponent));
+        }
+        else
+            const divisor = maximum;
+        struct ScaleMass
+        {
+            real divisor;
+            this(real divisor) @safe pure nothrow @nogc { this.divisor = divisor; }
+            real opCall(real mass) const @safe pure nothrow @nogc
+            {
+                return mass / divisor;
+            }
+        }
+        auto scaleMass = ScaleMass(divisor);
+    }
     static if (weightedQuantileUsesEffectiveSize!(interpretation, algorithm))
     {
         static if (uniform) bool equalMass = true;
         Summator!(real, Summation.kahan) suffix, squares;
         foreach_reverse (i; 0 .. cumulativeWeights.length)
         {
-            const mass = cumulativeWeights[i] / maximum;
+            const mass = scaleMass(cumulativeWeights[i]);
             static if (uniform)
             {
                 import std.math: sqrt;
@@ -4480,47 +4623,13 @@ private auto accumulateCumulativeQuantileMasses(WeightInterpretation interpretat
     else
     {
         Summator!(real, Summation.kahan) cumulative;
-        static if (isWeightedInverseCDF!algorithm)
-        {
-            import std.math: frexp, ldexp;
-            int exponent;
-            frexp(maximum, exponent);
-            // A power-of-two scale avoids rounding each weight through an
-            // arbitrary divisor, which can move an exact CDF boundary.
-            // Keep the largest scaled weight in [1, 2), retaining at least
-            // as much subnormal range as division by the largest weight.
-            struct ScaleMass
-            {
-                int shift;
-                // Older frontends resolve constructor-less calls through opCall.
-                this(int shift) @safe pure nothrow @nogc { this.shift = shift; }
-                real opCall(real mass) const @safe pure nothrow @nogc
-                {
-                    return ldexp(mass, shift);
-                }
-            }
-            scope auto normalized = cumulativeWeights.vmap(ScaleMass(1 - exponent));
-            cumulativeSumInto(normalized, cumulativeWeights, cumulative);
-        }
-        else
-        {
-            // Effective-size algorithms use the same scale in their
-            // prefix, suffix, and squared-weight sums.
-            struct ScaleMass
-            {
-                real maximum;
-                this(real maximum) @safe pure nothrow @nogc { this.maximum = maximum; }
-                real opCall(real mass) const @safe pure nothrow @nogc
-                {
-                    return mass / maximum;
-                }
-            }
-            scope auto normalized = cumulativeWeights.vmap(ScaleMass(maximum));
-            cumulativeSumInto(normalized, cumulativeWeights, cumulative);
-        }
+        scope auto normalized = cumulativeWeights.vmap(scaleMass);
+        cumulativeSumInto(normalized, cumulativeWeights, cumulative);
     }
     static if (weightedQuantileUsesEffectiveSize!(interpretation, algorithm))
     {
+        static if (algorithm == QuantileAlgo.trimmedHarrellDavis)
+            state.squaredMass = squares.sum;
         state.effectiveSize = cumulative.sum * cumulative.sum / squares.sum;
         if (state.effectiveSize < 1) state.effectiveSize = 1;
         if (state.effectiveSize > cumulativeWeights.length) state.effectiveSize = cumulativeWeights.length;
@@ -4867,7 +4976,7 @@ private F preparedWeightedQuantileAt(F, WeightInterpretation interpretation, Qua
         }
     }
     static if (!is(State == FractionalRankState))
-        return weightedQuantileAt!(F, interpretation, algorithm)(workspace, probability, state.effectiveSize);
+        return weightedQuantileAt!(F, interpretation, algorithm)(workspace, probability, state.effectiveSize, state.squaredMass);
 }
 
 // Preserve the observation type used for result inference and integral spread arithmetic.
@@ -5167,6 +5276,20 @@ version(mir_stat_test) @safe pure nothrow @nogc unittest
     assert(table.quantile!(QuantileAlgo.type2)(1.5 / total) == 4);
 }
 
+// A two-observation trimmed window just off the median must shift toward
+// the heavier beta tail, with reflected probabilities giving opposite shifts.
+version(mir_stat_test) @safe pure nothrow @nogc unittest
+{
+    import std.math : fabs, sqrt;
+    const int[2] values = [-1, 1], counts = [1, 1];
+    const table = rcFrequencyQuantileTableSortFirst(values, counts);
+    const shift = sqrt(real.epsilon) / 2;
+    const low = table.quantile!(real, QuantileAlgo.trimmedHarrellDavis)(0.5L - shift);
+    const high = table.quantile!(real, QuantileAlgo.trimmedHarrellDavis)(0.5L + shift);
+    assert(low < 0 && high > 0);
+    assert(fabs(low + high) < 32 * real.epsilon);
+}
+
 version(mir_stat_test)
 @safe unittest
 {
@@ -5281,7 +5404,7 @@ other than types 1 and 3 require a floating-point F.
 With relative interpretation, the mathematical result is invariant to positive
 rescaling of all weights. Frequency interpretation uses exact cumulative integer counts and the total frequency as sample size.
 For probability-weight algorithms, cumulative masses use compensated summation
-in $(TT real). Types 1 and 2 scale weights by a common power
+in $(TT real). Types 1, 2, and trimmed Harrell-Davis scale relative weights by a common power
 of two to avoid raw-sum overflow without introducing division roundoff into
 otherwise exactly representable weights. The compensated uniform-window path also uses a power-of-two scale.
 Other effective-size calculations divide by the largest weight. For type1 and type2, compare the query with the cumulative mass of each
@@ -12507,7 +12630,7 @@ private F sortedQuantileAt(F, QuantileAlgo algorithm, V, P)(scope V values, P pr
         if (probability == 1) return cast(F) values[values.length - 1];
         auto rows = OrdinaryHarrellDavisRows!V(values);
         return weightedHarrellDavisAt!(F, algorithm == QuantileAlgo.trimmedHarrellDavis)(
-            rows, probability, values.length);
+            rows, probability, values.length, values.length);
     }
     else
         return quantileRanks!algorithm(values.length, probability).evaluate!(F, algorithm)(values);
@@ -12570,6 +12693,69 @@ version(mir_stat_test)
     tailValues[] = 1;
     tailValues[9 .. $] = double.infinity;
     assert(quantileAssumeSorted!trimmed(tailValues, 0.005) == 1);
+}
+
+version(mir_stat_test)
+@safe unittest
+{
+    import std.math : fabs, nextDown, nextUp;
+    alias trimmed = QuantileAlgo.trimmedHarrellDavis;
+    const levels = [nextDown(0.5), 0.5, nextUp(0.5)];
+    const int[9] weights = 1;
+    const int[3] counts = 3;
+    // Independently integrate x^(10p-1) (1-x)^(9-10p) over the
+    // retained part of the outer third and divide by its window integral.
+    foreach (lowerTail; [false, true])
+    {
+        double[9] values = 0;
+        if (lowerTail) values[0 .. 3] = -double.max;
+        else values[6 .. 9] = double.max;
+        const compact = [values[0], 0.0, values[8]];
+        auto ordinary = quantileAssumeSorted!trimmed(values, levels);
+        auto relative = weightedQuantile!trimmed(values, weights, levels);
+        auto frequency = frequencyQuantile!trimmed(compact, counts, levels);
+        foreach (result; [ordinary, relative, frequency])
+        {
+            assert(result[1] == 0 && result[lowerTail ? 2 : 0] == 0);
+            const expected = lowerTail ? -1.387068777244395e-16 : 2.7741375544887903e-16;
+            assert(fabs(result[lowerTail ? 0 : 2] / double.max / expected - 1) < 1e-13);
+        }
+    }
+    // With [1, 2, 2] the symmetric window starts at (5 - sqrt(9))/2
+    // in weight units, exactly at the end of the first observation.
+    // Reference coefficients integrate the beta density at 85-digit precision.
+    foreach (reflected; [false, true])
+    {
+        const values = reflected ? [0., 0., 1.] : [-1., 0., 0.];
+        const masses = reflected ? [2, 2, 1] : [1, 2, 2];
+        const result = weightedQuantile!trimmed(values, masses, levels);
+        assert(result[1] == 0 && result[reflected ? 0 : 2] == 0);
+        const expected = reflected ? 2.1921334044883896e-16 : -1.0960667022441947e-16;
+        assert(fabs(result[reflected ? 2 : 0] / expected - 1) < 1e-13);
+
+        // These weights have the same effective size (100/36 = 25/9)
+        // and the same outer mass fraction (2/10 = 1/5). Dividing each
+        // weight by five would move the boundary before accumulation.
+        const extremes = reflected ? [0., 0., double.max, double.max]
+                                   : [-double.max, -double.max, 0., 0.];
+        const otherMasses = reflected ? [5, 3, 1, 1] : [1, 1, 3, 5];
+        const other = weightedQuantile!trimmed(extremes, otherMasses, levels);
+        assert(other[1] == 0 && other[reflected ? 0 : 2] == 0);
+        assert(fabs(other[reflected ? 2 : 0] / double.max / expected - 1) < 1e-13);
+
+        // Three rows represent an expanded sample of 90000001 squared.
+        enum ulong root = 90_000_001, side = (root * root - root) / 2;
+        const large = frequencyQuantile!trimmed(values, [side, root, side], levels);
+        assert(large[1] == 0 && large[reflected ? 0 : 2] == 0);
+        const largeExpected = reflected ? 7.0830833217351315e-9 : -3.5415416431740107e-9;
+        // A rounded beta coordinate has error of order epsilon in a window
+        // only 1/root wide; allow for that scale on binary64 real targets.
+        assert(fabs(large[reflected ? 2 : 0] / largeExpected - 1) <
+            4 * root * real.epsilon + 1e-11);
+    }
+    const double inf = double.infinity;
+    const double[9] extremes = [-inf, -inf, -inf, 1, 1, 1, inf, inf, inf];
+    assert(quantileAssumeSorted!trimmed(extremes, levels) == [-inf, 1, inf]);
 }
 
 version(mir_stat_test)
