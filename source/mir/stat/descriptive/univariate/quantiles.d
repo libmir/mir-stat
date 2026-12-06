@@ -5146,7 +5146,7 @@ private enum WeightedQuantilePreparation { automatic, sortFirst, assumeSorted }
 private auto allocatedWeightedQuantile(F, WeightInterpretation interpretation, QuantileAlgo algorithm,
     QuantileAllocation allocation, size_t fixedResultLength = 0,
     WeightedQuantilePreparation preparation = WeightedQuantilePreparation.automatic, RelativeQuantileMethod method = RelativeQuantileMethod.automatic,
-    bool harrellDavisIQR = false, Context, Weights, Data, P)(
+    bool computeSpread = false, Context, Weights, Data, P)(
     ref Context context, scope auto ref Weights weights,
     scope auto ref Data data, scope auto ref P probabilities)
 {
@@ -5223,10 +5223,39 @@ private auto allocatedWeightedQuantile(F, WeightInterpretation interpretation, Q
             workspace, values.lightScope, masses.lightScope, input.maximum);
     // Keep custom workspace/result cleanup in the same owning frame, including
     // when a probability assertion fails in a debug build.
-    static if (harrellDavisIQR)
+    static if (computeSpread)
     {
-        static assert(interpretation == WeightInterpretation.frequency && isHarrellDavis!algorithm);
-        return harrellDavisSpread!(F, algorithm, true)(workspace, levels[0], levels[1]);
+        static assert(!selectBatch && fixedResultLength == 2);
+        static if (interpretation == WeightInterpretation.frequency)
+        {
+            static assert(isHarrellDavis!algorithm);
+            return harrellDavisSpread!(F, algorithm, true)(workspace, levels[0], levels[1]);
+        }
+        else
+        {
+            import mir.ndslice.topology : vmap;
+            F spread(Rows)(scope Rows rows)
+            {
+                const lower = preparedWeightedQuantileAt!(real, interpretation, algorithm)(rows, levels[0], state);
+                const upper = preparedWeightedQuantileAt!(real, interpretation, algorithm)(rows, levels[1], state);
+                return cast(F)(upper - lower);
+            }
+
+            // Preparation has ordered the positive-weight rows. Only shift
+            // the observation field; the prepared mass coordinates stay intact.
+            const origin = relativeSpreadOrigin(workspace[0].value, workspace[$ - 1].value);
+            if (origin == 0) return spread(workspace);
+            struct ShiftRow
+            {
+                Element origin;
+                Entry opCall(Entry row) const
+                {
+                    row.value -= origin;
+                    return row;
+                }
+            }
+            return spread(workspace.vmap(ShiftRow(origin)));
+        }
     }
     else static if (is(F == TrimmedHDLocation!Element))
     {
@@ -15705,6 +15734,14 @@ private auto sortedWeightedSpread(F, WeightInterpretation interpretation, Quanti
 
 // Subtraction is exact for a same-sign cluster spanning at most a factor
 // of two. Keep the original element type so ordering and weight ties survive.
+private T relativeSpreadOrigin(T)(T low, T high)
+{
+    if (low > 0 && high >= low && high - low <= low ||
+        high < 0 && high >= low && -(high - low) >= high)
+        return low;
+    return 0;
+}
+
 private struct RelativeSpreadOffset(T)
 {
     T origin;
@@ -15732,6 +15769,9 @@ private F allocatedWeightedSpread(F, WeightInterpretation interpretation, Quanti
             context, weights, data, probabilities);
         return quantileSpreadFromParts!(F, real)(quartiles[0], quartiles[1]);
     }
+    else static if (isWeightedUniformQuantile!algorithm || isHarrellDavis!algorithm)
+        return allocatedWeightedQuantile!(F, interpretation, algorithm, allocation, 2, preparation, method, true)(
+            context, weights, data, probabilities);
     else static if (selectsObservation!algorithm && isIntegral!Element)
     {
         auto quartiles = allocatedWeightedQuantile!(Element, interpretation, algorithm, allocation, 2, preparation, method)(
@@ -15764,12 +15804,7 @@ private F allocatedWeightedSpread(F, WeightInterpretation interpretation, Quanti
                     low = min(low, x);
                     high = max(high, x);
                 }
-            // Compare the gap in the observation type. For same-sign integers
-            // the subtraction fits, including when low is the signed minimum.
-            Element origin = 0;
-            if (low > 0 && high >= low && high - low <= low ||
-                high < 0 && high >= low && -(high - low) >= high)
-                origin = low;
+            const origin = relativeSpreadOrigin(low, high);
             scope auto observations = values.lightScope.vmap(RelativeSpreadOffset!Element(origin));
         }
         auto quartiles = allocatedWeightedQuantile!(real, interpretation, algorithm, allocation, 2, preparation, method)(
@@ -15789,6 +15824,16 @@ version(mir_stat_test) @safe pure nothrow unittest
     int[4] weights = [1, 2, 2, 4];
     assert(weightedInterquartileRange!(QuantileAlgo.type7, RelativeQuantileMethod.fractionalRank)(shifted, weights) ==
         weightedInterquartileRange!(QuantileAlgo.type7, RelativeQuantileMethod.fractionalRank)(small, weights));
+
+    // The zero-weight outlier must disappear before choosing the origin.
+    // Neither end of the input is the minimum positive-weight observation.
+    long[5] unordered = [long.min + 2, long.max, long.min, long.min + 3, long.min + 1];
+    int[5] masses = [2, 0, 1, 4, 3];
+    long[4] translated = [0, 1, 2, 3];
+    int[4] orderedMasses = [1, 3, 2, 4];
+    static foreach (a; [QuantileAlgo.type7, QuantileAlgo.trimmedHarrellDavis])
+        assert(abs(rcWeightedInterquartileRange!a(unordered, masses) -
+            weightedInterquartileRangeAssumeSorted!a(translated, orderedMasses)) < 1e-12);
 }
 
 /++ Compute the interquartile range of the sample represented by counts.
