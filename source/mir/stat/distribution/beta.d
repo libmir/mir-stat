@@ -229,6 +229,23 @@ version(mir_stat_test)
     assert(betaPDF(half, T(2), T(false, 1000, UInt!64(1))) == T(0));
 }
 
+// Older Phobos releases lose accuracy for Beta(1, 2^53 - 1).
+// Phobos 2.113.0 includes the fix (https://github.com/dlang/phobos/pull/10909).
+// With one unit shape, one tail is a power and the other is its complement.
+// Work in real so narrowing occurs only after the requested tail is formed.
+private real unitShapeBetaTail(bool upper)(real x, real a, real b)
+    @safe pure nothrow @nogc
+{
+    import std.math : exp, expm1, log, log1p;
+
+    if (x == 0) return upper ? 1 : 0;
+    if (x == 1) return upper ? 0 : 1;
+    if (a == 1 && b == 1) return upper ? 1 - x : x;
+    const logPower = a == 1 ? b * (x <= 0.5L ? log1p(-x) : log(1 - x))
+                            : a * (x <= 0.5L ? log(x) : log1p(x - 1));
+    return upper == (a == 1) ? exp(logPower) : -expm1(logPower);
+}
+
 /++
 Computes the beta cumulative distribution function (CDF).
 
@@ -239,6 +256,8 @@ from the mean. When only one shape reaches 65,536, an adaptive continued
 fraction handles smaller shapes down to 16 (128 for binary128 results).
 Between nearby dyadic inputs, linear interpolation limits the effect of
 continued-fraction rounding on differences between adjacent probabilities.
+For finite shapes with one equal to one, the two tails follow directly
+from a power of $(D x) or $(D 1 - x).
 Other inputs and unconverged fractions use Phobos, whose accuracy can
 deteriorate for very unequal shapes.
 
@@ -268,6 +287,8 @@ T betaCDF(T)(const T x, const T alpha, const T beta)
 {
     import std.mathspecial: betaIncomplete;
 
+    if ((alpha == 1 || beta == 1) && alpha < T.infinity && beta < T.infinity)
+        return cast(T) unitShapeBetaTail!false(x, alpha, beta);
     if (useLargeShapeBetaTail(alpha, beta))
     {
         const tail = betaLargeShapeTail!(false, T)(x, alpha, beta);
@@ -343,7 +364,9 @@ subtracting the CDF from one is also inaccurate when the remaining upper tail
 is tiny. For $(D x < 1.0 / 16), $(D alpha <= 1), and $(D beta <= 128), a
 fallback can instead add the probability between $(D x) and an interior
 point to the upper tail starting at that point. In the large-shape regimes
-described in $(LREF betaCDF), the native calculation evaluates the upper tail by reflection for inputs above the mean. Other regimes use
+described in $(LREF betaCDF), the native calculation evaluates the upper tail
+by reflection for inputs above the mean. For finite shapes with one equal
+to one, it evaluates the closed-form power or its complement. Other regimes use
 Phobos's complementary incomplete-beta function, whose accuracy depends on
 the installed Phobos version. Versions without that function use the reflected
 calculation with the subtraction performed in $(D real).
@@ -377,6 +400,8 @@ T betaCCDF(T)(const T x, const T alpha, const T beta)
 {
     static import std.mathspecial;
 
+    if ((alpha == 1 || beta == 1) && alpha < T.infinity && beta < T.infinity)
+        return cast(T) unitShapeBetaTail!true(x, alpha, beta);
     if (useLargeShapeBetaTail(alpha, beta))
     {
         const tail = betaLargeShapeTail!(true, T)(x, alpha, beta);
@@ -654,6 +679,24 @@ unittest
         < 32 * real.epsilon);
 }
 
+// At x=2^-53 the large-shape power and its complement both have
+// substantial mass. Reflection is exact for these dyadic inputs.
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.math : fabs;
+    enum real x = 0x1p-53L, n = (1UL << 53) - 1;
+    assert(betaCDF(-0.0L, 1.0L, n) is 0.0L && betaCCDF(0.0L, n, 1.0L) == 1);
+    assert(betaCDF(1.0L, n, 1.0L) == 1 && betaCCDF(1.0L, 1.0L, n) == 0);
+    assert(betaCDF(x, 1.0L, 1.0L) == x && betaCCDF(x, 1.0L, 1.0L) == 1 - x);
+    // (1-x)^n, rounded from a high-precision evaluation.
+    enum real power = 0.36787944117144234201693506390001396295190600L;
+    assert(fabs(betaCDF(x, 1.0L, n) - (1 - power)) < 8 * real.epsilon);
+    assert(fabs(betaCCDF(x, 1.0L, n) - power) < 8 * real.epsilon);
+    assert(fabs(betaCDF(1 - x, n, 1.0L) - power) < 8 * real.epsilon);
+    assert(fabs(betaCCDF(1 - x, n, 1.0L) - (1 - power)) < 8 * real.epsilon);
+}
+
 // Recover small-input upper tails without rounding away tiny probabilities.
 version(mir_stat_test)
 @safe pure nothrow @nogc
@@ -693,8 +736,8 @@ unittest
         assert(approxEqual(betaCCDF(T(0.001), T(0.1), T(128)),
             T(0.1540456317238734585412937362254863490L),
             1024 * T.epsilon, T(0)));
-        // For alpha=1, Q(x)=(1-x)^beta. Check the anchor and shape-bound
-        // transitions, including the unchanged path outside the fallback.
+        // For alpha=1, Q(x)=(1-x)^beta on both sides of the general
+        // small-input fallback threshold.
         foreach (b; [nextDown(T(128)), T(128), nextUp(T(128))])
         foreach (x; [nextDown(T(0.0078125)), T(0.0078125), nextUp(T(0.0078125))])
             // Evaluate the identity in real: older Phobos float/double
@@ -849,7 +892,9 @@ unittest
     // Exercise that early return at the initial midpoint of the search, using
     // real throughout so conversion of p does not change the target value.
     const real midpoint = 0.95L + (1 - 0.95L) / 2;
-    const real midpointP = betaCDF(midpoint, 1000.0L, 1.0L);
+    // Match the forward function used for equality inside betaInverseLowerTail.
+    import std.mathspecial : betaIncomplete;
+    const real midpointP = betaIncomplete(1000.0L, 1.0L, midpoint);
     assert(midpointP > 0 && midpointP < 0.5L);
     assert(betaInvCDF(midpointP, 1000.0L, 1.0L) == midpoint);
     // Independently check the shape-one identity, rather than relying only
