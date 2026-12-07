@@ -1168,6 +1168,53 @@ private struct IntegralRobustScale(T, F)
     }
 }
 
+// Keep the rounding error of the median in scaled units. In particular,
+// an even sample can have a midpoint halfway between adjacent observations.
+private struct FloatingRobustScale(F, R)
+{
+    FloatingScale!(F, R) scale;
+    R correction;
+
+    this(F low, F high, R divisor, bool halfWidth)
+    {
+        import mir.stat.descriptive.univariate.means : midpoint;
+        import std.math : fabs, isFinite;
+        assert(divisor > 0, "scale: cannot divide by zero");
+        const center = midpoint!F(low, high);
+        if (halfWidth)
+        {
+            scale.factor = 0.5;
+            scale.center = center / 2;
+            scale.divisor = divisor;
+        }
+        else scale.prepare(center, divisor);
+        correction = 0;
+        if (low == high || !isFinite(low) || !isFinite(high)) return;
+
+        // FastTwoSum recovers the part of the larger plus smaller endpoint
+        // lost to rounding. Halve first only when the full sum overflows.
+        F larger = fabs(low) > fabs(high) ? low : high;
+        F smaller = fabs(low) > fabs(high) ? high : low;
+        F sum = larger + smaller;
+        const overflow = !isFinite(sum);
+        if (overflow)
+        {
+            larger /= 2;
+            smaller /= 2;
+            sum = larger + smaller;
+        }
+        F residual = smaller - (sum - larger);
+        if (!overflow) residual += (sum - center) - center;
+        if (residual != 0)
+        {
+            const factor = (overflow ? 1.0 : 0.5) * (halfWidth ? 0.5 : 1.0);
+            correction = cast(R)((residual / divisor) * factor);
+        }
+    }
+
+    R opCall(E)(E value) const { return scale(value) - correction; }
+}
+
 // Integral translations must not change robust scaling, even when floating
 // conversion would make all observations equal. Compare every quantile rule
 // with the same small, exactly representable floating-point observations.
@@ -1250,7 +1297,9 @@ the transformed elements.
 For floating-point observations, the distance between two finite quantiles can
 exceed the range of their type. In that case, the view uses half the quantile
 distance and half the centered observation, preserving their ratio without
-forming the overflowing distance.
+forming the overflowing distance. Harrell–Davis estimators sort the workspace once
+and compute the spread directly to preserve differences smaller than the spacing
+between representable quartiles.
 
 Params:
     F = controls type of output
@@ -1325,20 +1374,62 @@ template robustScale(F,
             static if (allowModifySlice) return temp.vmap(operation);
             else return slice.vmap(operation);
         }
+        else static if (isFloatingPoint!(slice.DeepElement) &&
+            (quantileAlgo == QuantileAlgo.harrellDavis || quantileAlgo == QuantileAlgo.trimmedHarrellDavis))
+        {
+            import mir.ndslice.sorting: sort;
+            import mir.ndslice.topology: map, vmap;
+            import mir.stat.descriptive.univariate: interquartileRangeAssumeSorted;
+            import std.math: isInfinity;
+
+            sort(temp);
+            const lowMiddle = temp[(temp.length - 1) / 2], highMiddle = temp[temp.length / 2];
+            alias Difference = typeof(slice.DeepElement.init - (meanType!F).init);
+            alias Result = typeof(Difference.init / (meanType!F).init);
+            alias Operation = FloatingRobustScale!(Difference, Result);
+            const high = 1 - low_quartile;
+            const spread = interquartileRangeAssumeSorted!(F, quantileAlgo)(temp, low_quartile, high);
+            static if (allowModifySlice) alias output = temp;
+            else alias output = slice;
+
+            if (isInfinity(spread))
+            {
+                // Reuse the sorted workspace when finite observations span
+                // more than the summary type can represent.
+                auto halves = temp.map!(x => cast(real)x / 2);
+                const halfSpread = interquartileRangeAssumeSorted!(Result, quantileAlgo)(
+                    halves, low_quartile, high);
+                if (halfSpread > 0 && halfSpread < Result.infinity)
+                {
+                    return output.vmap(Operation(lowMiddle, highMiddle, halfSpread, true));
+                }
+            }
+            return output.vmap(Operation(lowMiddle, highMiddle, spread, false));
+        }
         else
         {
             // temp is either our private copy or caller storage that may be
             // rearranged. Reuse it for all three selections.
             quantileType!(F, quantileAlgo) low_quartile_value = temp.rcquantileInPlace!(F, quantileAlgo)(low_quartile);
-            meanType!F median_value = temp.medianInPlace!F;
+            enum floating = isFloatingPoint!(slice.DeepElement) &&
+                isFloatingPoint!(typeof(low_quartile_value)) && isFloatingPoint!(meanType!F);
+            static if (floating)
+            {
+                import mir.stat.descriptive.univariate: selectQuantile;
+                const middle = selectQuantile!(QuantileAlgo.type7)(temp, 0.5);
+            }
+            else meanType!F median_value = temp.medianInPlace!F;
             quantileType!(F, quantileAlgo) high_quartile_value = temp.rcquantileInPlace!(F, quantileAlgo)(cast(F) 1 - low_quartile);
 
-            static if (isFloatingPoint!(slice.DeepElement) &&
-                       isFloatingPoint!(typeof(low_quartile_value)) &&
-                       isFloatingPoint!(typeof(median_value)))
+            static if (floating)
             {
                 import std.math: isFinite;
                 import mir.ndslice.topology: vmap;
+                alias Difference = typeof(slice.DeepElement.init - (meanType!F).init);
+                alias Result = typeof(Difference.init / (meanType!F).init);
+                alias Operation = FloatingRobustScale!(Difference, Result);
+                static if (allowModifySlice) alias output = temp;
+                else alias output = slice;
                 const spread = high_quartile_value - low_quartile_value;
                 if (!isFinite(spread) && isFinite(low_quartile_value) &&
                     isFinite(high_quartile_value))
@@ -1347,18 +1438,12 @@ template robustScale(F,
                     // large. Store half the distance and halve the numerator
                     // too, so the ratio never needs the overflowing spread.
                     // This decision only affects construction of the view.
-                    alias Difference = typeof(slice.DeepElement.init - median_value);
-                    alias Result = typeof(Difference.init / (meanType!F).init);
-                    FloatingScale!(Difference, Result) operation;
-                    operation.factor = 0.5;
-                    operation.center = cast(Difference) median_value * cast(Difference) 0.5;
-                    operation.divisor = high_quartile_value / 2 - low_quartile_value / 2;
-                    static if (allowModifySlice) return temp.vmap(operation);
-                    else return slice.vmap(operation);
+                    return output.vmap(Operation(middle.low, middle.high,
+                        high_quartile_value / 2 - low_quartile_value / 2, true));
                 }
+                return output.vmap(Operation(middle.low, middle.high, spread, false));
             }
-
-            static if (allowModifySlice) {
+            else static if (allowModifySlice) {
                 return scale(temp, median_value, cast(meanType!F) (high_quartile_value - low_quartile_value));
             } else {
                 return scale(slice, median_value, cast(meanType!F) (high_quartile_value - low_quartile_value));
@@ -1425,6 +1510,54 @@ template robustScale(string quantileAlgo, bool allowModifySlice = false)
 template robustScale(bool allowModifySlice)
 {
     mixin("alias robustScale = .robustScale!(QuantileAlgo.type7, allowModifySlice);");
+}
+
+// Compare the scaled observations before and after an exactly representable shift.
+version(mir_stat_test) @safe pure nothrow @nogc unittest
+{
+    import mir.math.common: approxEqual;
+    static foreach (algorithm; [QuantileAlgo.harrellDavis, QuantileAlgo.trimmedHarrellDavis])
+    {{
+        // The lower probability keeps the distinct observation inside the
+        // upper trimmed window as well.
+        double[6] small = [1, 0, 0, 0, 0, 0];
+        double[6] shifted;
+        foreach (i, x; small) shifted[i] = 0x1p52 + x;
+        enum p = algorithm == QuantileAlgo.harrellDavis ? 0.25 : 0.1;
+        auto reference = small[].robustScale!algorithm(p);
+        auto view = shifted[].robustScale!algorithm(p);
+        assert(approxEqual(view[0], reference[0]));
+        assert(view[1] == 0 && shifted[0] == 0x1p52 + 1);
+        auto reordered = shifted[].robustScale!(algorithm, true)(p);
+        assert(approxEqual(reordered[5], reference[0]));
+        double[4] extremes = [-double.max, -double.max, double.max, double.max];
+        auto wide = extremes[].robustScale!algorithm;
+        double[4] unit = [-1, -1, 1, 1];
+        assert(approxEqual(wide[3], unit[].robustScale!algorithm[3]));
+    }}
+}
+
+version(mir_stat_test) @safe pure nothrow @nogc unittest
+{
+    import mir.math.common: approxEqual;
+    double[4] small = [0, 0, 1, 1];
+    double[4] shifted = [0x1p52, 0x1p52, 0x1p52 + 1, 0x1p52 + 1];
+    static foreach (a; [QuantileAlgo.type7, QuantileAlgo.harrellDavis, QuantileAlgo.trimmedHarrellDavis])
+    {{
+        auto expected = small[].robustScale!a;
+        auto actual = shifted[].robustScale!a;
+        assert(approxEqual(actual[0], expected[0]) && approxEqual(actual[3], expected[3]));
+    }}
+}
+
+// The two central values sum beyond real.max, but their IQR is one ulp.
+version(mir_stat_test) @safe pure nothrow @nogc unittest
+{
+    import std.math : nextDown;
+    const high = real.max, low = nextDown(high);
+    real[4] values = [low, low, high, high];
+    auto scaled = values[].robustScale;
+    assert(scaled[0] == -0.5L && scaled[3] == 0.5L);
 }
 
 // Normalize finite quantile endpoints before their difference overflows.

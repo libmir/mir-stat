@@ -30,7 +30,8 @@ try {
             @'
 
 sourcePaths "source/mir/stat/descriptive"
-sourceFiles "source/mir/stat/internal/borrow.d" "source/mir/stat/distribution/internal/beta_large_shape.d"
+// robustScale exercises compiled quantile helpers in the descriptive group.
+sourceFiles "source/mir/stat/transform.d" "source/mir/stat/internal/borrow.d" "source/mir/stat/distribution/internal/beta_large_shape.d"
 importPaths "source"
 '@
         } else {
@@ -38,7 +39,7 @@ importPaths "source"
             Move-Item -LiteralPath (Join-Path $project $sharedReport) -Destination $directory
             @'
 
-excludedSourceFiles "source/mir/stat/descriptive/*" "source/mir/stat/internal/borrow.d"
+excludedSourceFiles "source/mir/stat/descriptive/*" "source/mir/stat/transform.d" "source/mir/stat/internal/borrow.d"
 '@
         }
         Add-Content -LiteralPath (Join-Path $directory 'dub.sdl') -Value $groupRecipe

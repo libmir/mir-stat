@@ -38,7 +38,7 @@ version(mir_stat_test) private import std.typecons: tuple;
 // Automatic weighted-percentogram resolution policy.
 public import mir.stat.descriptive.histogram.api.factory: WeightedBinCountBasis;
 
-private import mir.stat.descriptive.univariate: WeightedQuantileAlgo, QuantileAlgo;
+private import mir.stat.descriptive.univariate: QuantileAlgo;
 private import mir.stat.descriptive.histogram.axis: isQuantileAxis;
 
 // Joint numeric batches preserve pairing, numeric types, and axis lifetimes.
@@ -1770,10 +1770,10 @@ The result owns its storage independently of the inputs and supports @nogc use.
 Params:
     Counts = numeric counter type, double by default
     interpretation = relative weights (default) or occurrence counts
-    algorithm = inverseCDF for relative weights by default, type7 for frequency counts
+    algorithm = type1 for relative weights by default, type7 for frequency counts
 +/
 template rcWeightedPercentogram(Counts, WeightInterpretation interpretation,
-    WeightedQuantileAlgo algorithm)
+    QuantileAlgo algorithm)
 {
     /++
     Params:
@@ -1808,13 +1808,13 @@ template rcWeightedPercentogram(Counts, WeightInterpretation interpretation,
 template rcWeightedPercentogram(Counts = double, WeightInterpretation interpretation = WeightInterpretation.relative)
 {
     static if (interpretation == WeightInterpretation.frequency)
-        alias rcWeightedPercentogram = .rcWeightedPercentogram!(Counts, interpretation, WeightedQuantileAlgo.type7);
+        alias rcWeightedPercentogram = .rcWeightedPercentogram!(Counts, interpretation, QuantileAlgo.type7);
     else
-        alias rcWeightedPercentogram = .rcWeightedPercentogram!(Counts, interpretation, WeightedQuantileAlgo.inverseCDF);
+        alias rcWeightedPercentogram = .rcWeightedPercentogram!(Counts, interpretation, QuantileAlgo.type1);
 }
 
 /// ditto
-template rcWeightedPercentogram(Counts, WeightedQuantileAlgo algorithm,
+template rcWeightedPercentogram(Counts, QuantileAlgo algorithm,
     WeightInterpretation interpretation = WeightInterpretation.relative)
 {
     alias rcWeightedPercentogram = .rcWeightedPercentogram!(Counts, interpretation, algorithm);
@@ -1822,7 +1822,7 @@ template rcWeightedPercentogram(Counts, WeightedQuantileAlgo algorithm,
 
 /// ditto
 template rcWeightedPercentogram(WeightInterpretation interpretation,
-    WeightedQuantileAlgo algorithm)
+    QuantileAlgo algorithm)
 {
     alias rcWeightedPercentogram = .rcWeightedPercentogram!(double, interpretation, algorithm);
 }
@@ -1834,7 +1834,7 @@ template rcWeightedPercentogram(WeightInterpretation interpretation)
 }
 
 /// ditto
-template rcWeightedPercentogram(WeightedQuantileAlgo algorithm,
+template rcWeightedPercentogram(QuantileAlgo algorithm,
     WeightInterpretation interpretation = WeightInterpretation.relative)
 {
     alias rcWeightedPercentogram = .rcWeightedPercentogram!(double, interpretation, algorithm);
@@ -1863,12 +1863,12 @@ version(mir_stat_test)
 @safe pure nothrow @nogc
 unittest
 {
-    import mir.stat.descriptive.univariate: WeightedQuantileAlgo;
+    import mir.stat.descriptive.univariate: QuantileAlgo;
     import mir.stat.descriptive.weighting: WeightInterpretation;
     const int[2] values = [0, 10], weights = [2, 2];
     const double[3] levels = [0, 0.25, 1];
-    auto probability = rcWeightedPercentogram!(double, WeightedQuantileAlgo.type7)(values, weights, levels);
-    auto frequency = rcWeightedPercentogram!(uint, WeightInterpretation.frequency, WeightedQuantileAlgo.type7)(values, weights, levels);
+    auto probability = rcWeightedPercentogram!(double, QuantileAlgo.type7)(values, weights, levels);
+    auto frequency = rcWeightedPercentogram!(uint, WeightInterpretation.frequency, QuantileAlgo.type7)(values, weights, levels);
     assert(probability.bins()[0].bin.high == 2.5);
     assert(probability.axis.N_bin == 2);
     // The repeated sample [0,0,10,10] has first quartile 0; duplicate edges collapse.
@@ -1885,14 +1885,14 @@ unittest
     const int[4] weights = [1, 2, 3, 4];
     const double[3] levels = [0, 0.5, 1];
     static foreach (quantileOptions; [
-        tuple(WeightInterpretation.relative, WeightedQuantileAlgo.inverseCDF),
-        tuple(WeightInterpretation.relative, WeightedQuantileAlgo.harrellDavis),
-        tuple(WeightInterpretation.relative, WeightedQuantileAlgo.trimmedHarrellDavis),
-        tuple(WeightInterpretation.relative, WeightedQuantileAlgo.type7),
-        tuple(WeightInterpretation.relative, WeightedQuantileAlgo.type8),
-        tuple(WeightInterpretation.relative, WeightedQuantileAlgo.averagedInverseCDF),
-        tuple(WeightInterpretation.frequency, WeightedQuantileAlgo.type7),
-        tuple(WeightInterpretation.frequency, WeightedQuantileAlgo.type8)])
+        tuple(WeightInterpretation.relative, QuantileAlgo.type1),
+        tuple(WeightInterpretation.relative, QuantileAlgo.harrellDavis),
+        tuple(WeightInterpretation.relative, QuantileAlgo.trimmedHarrellDavis),
+        tuple(WeightInterpretation.relative, QuantileAlgo.type7),
+        tuple(WeightInterpretation.relative, QuantileAlgo.type8),
+        tuple(WeightInterpretation.relative, QuantileAlgo.type2),
+        tuple(WeightInterpretation.frequency, QuantileAlgo.type7),
+        tuple(WeightInterpretation.frequency, QuantileAlgo.type8)])
     {{
         enum interpretation = quantileOptions[0];
         enum choice = quantileOptions[1];
@@ -2054,15 +2054,15 @@ auto rcpercentogram(Counts = size_t, Data, Axis)(
 
 /++
 Choose fixed quantile boundaries from a weighted reference sample. Observations
-come before weights. Algorithm semantics are those of WeightedQuantileAlgo;
-relative weights default to inverseCDF and frequency counts to type7.
-WeightInterpretation and WeightedQuantileAlgo may be supplied in either order.
+come before weights. Algorithm semantics are those of QuantileAlgo;
+relative weights default to type1 and frequency counts to type7.
+WeightInterpretation and QuantileAlgo may be supplied in either order.
 Supply probability levels or a positive bin count.
 Zero-weight observations are ignored. Inputs are unchanged.
 The axis can subsequently count a different sample with different weights.
 +/
 template rcWeightedQuantileAxis(WeightInterpretation interpretation,
-    WeightedQuantileAlgo algorithm)
+    QuantileAlgo algorithm)
 {
     /// ditto
     auto rcWeightedQuantileAxis(Data, Weights, P)(scope auto ref Data data, scope auto ref Weights weights, scope auto ref P probabilities)
@@ -2080,13 +2080,13 @@ template rcWeightedQuantileAxis(WeightInterpretation interpretation,
 template rcWeightedQuantileAxis(WeightInterpretation interpretation = WeightInterpretation.relative)
 {
     static if (interpretation == WeightInterpretation.frequency)
-        alias rcWeightedQuantileAxis = .rcWeightedQuantileAxis!(interpretation, WeightedQuantileAlgo.type7);
+        alias rcWeightedQuantileAxis = .rcWeightedQuantileAxis!(interpretation, QuantileAlgo.type7);
     else
-        alias rcWeightedQuantileAxis = .rcWeightedQuantileAxis!(interpretation, WeightedQuantileAlgo.inverseCDF);
+        alias rcWeightedQuantileAxis = .rcWeightedQuantileAxis!(interpretation, QuantileAlgo.type1);
 }
 
 /// ditto
-template rcWeightedQuantileAxis(WeightedQuantileAlgo algorithm,
+template rcWeightedQuantileAxis(QuantileAlgo algorithm,
     WeightInterpretation interpretation = WeightInterpretation.relative)
 {
     alias rcWeightedQuantileAxis = .rcWeightedQuantileAxis!(interpretation, algorithm);
@@ -2106,7 +2106,7 @@ unittest
     assert(p.relativeFrequency(0) == 0.75);
 }
 
-private template computeWeightedAxisQuantiles(WeightInterpretation interpretation, WeightedQuantileAlgo algorithm)
+private template computeWeightedAxisQuantiles(WeightInterpretation interpretation, QuantileAlgo algorithm)
 {
     auto computeWeightedAxisQuantiles(Weights, Data, P)(
         ref NoAllocationContext context, scope auto ref Weights weights,

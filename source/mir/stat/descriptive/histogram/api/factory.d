@@ -1613,7 +1613,7 @@ enum WeightedBinCountBasis
     /++ Sum whole-number occurrence counts. Use for a compact frequency table
     when resolution should match the expanded sample. For weights [2, 3, 4],
     n is 9 rather than 3. Each weight and the total must fit in size_t.
-    Choose frequency weight interpretation with type7 or type8 as well to match
+    Choose frequency weight interpretation as well to match
     the corresponding expanded-sample quantile boundaries.
     Scaling counts changes the represented sample size and may change resolution. +/
     frequencyTotal,
@@ -2911,10 +2911,10 @@ package void testQuantileAxes(alias create, alias copy, alias make, alias counts
     import mir.ndslice.topology: stride, as;
     import mir.stat.descriptive.histogram.axis: isQuantileAxis;
     import mir.stat.descriptive.histogram.traits: AdaptiveCounts, isAxis;
-    import mir.stat.descriptive.univariate: QuantileAlgo, WeightedQuantileAlgo;
+    import mir.stat.descriptive.univariate: QuantileAlgo;
     import std.math: nextUp;
     alias W = WeightInterpretation;
-    alias Q = WeightedQuantileAlgo;
+    alias Q = QuantileAlgo;
     static assert(__traits(isSame, weightedCreate!(W.frequency, Q.type7), weightedCreate!(Q.type7, W.frequency)));
     static assert(__traits(isSame, weightedCreate!(W.frequency), weightedCreate!(W.frequency, Q.type7)));
     static assert(__traits(isSame, weightedCreate!(Q.type8), weightedCreate!(W.relative, Q.type8)));
@@ -2986,16 +2986,16 @@ package void testQuantileAxes(alias create, alias copy, alias make, alias counts
     assert(alternate.N_bin == 2);
 
     const double[5] weights = [1, 1, 1, 1, 1];
-    // The two frequency algorithms must reproduce their expanded-sample edges
+    // Frequency algorithms must reproduce their expanded-sample edges
     // and masses even when repeated edges collapse into a single boundary.
     const double[3] outcomes = [0, 10, 20];
     const uint[3] occurrences = [2, 3, 4];
     const double[9] expanded = [0, 0, 10, 10, 10, 20, 20, 20, 20];
-    static foreach (q; [Q.type7, Q.type8])
+    import std.traits : EnumMembers;
+    static foreach (q; EnumMembers!Q)
     {{
         import mir.math.common: approxEqual;
-        enum ordinary = q == Q.type7 ? QuantileAlgo.type7 : QuantileAlgo.type8;
-        auto axisFromRows = create!ordinary(expanded, levels);
+        auto axisFromRows = create!q(expanded, levels);
         auto repeated = make(expanded, axisFromRows);
         auto compact = weightedMake!(W.frequency, q)(outcomes, occurrences, levels);
         assert(compact.counts == repeated.counts && compact.total == expanded.length);
@@ -3009,12 +3009,10 @@ package void testQuantileAxes(alias create, alias copy, alias make, alias counts
     auto frequencyDefaults = weightedMake!(W.frequency)(values, weights, levels);
     auto frequencyExplicit = weightedMake!(Q.type7, W.frequency)(values, weights, levels);
     assert(frequencyDefaults.counts == frequencyExplicit.counts);
-    static assert(!__traits(compiles, weightedCreate!(W.frequency, Q.inverseCDF)(values, weights, levels)));
-    static assert(!__traits(compiles, weightedMake!(W.frequency, Q.harrellDavis)(values, weights, levels)));
     static foreach (quantileOptions; [
-        tuple(WeightInterpretation.relative, WeightedQuantileAlgo.inverseCDF),
-        tuple(WeightInterpretation.relative, WeightedQuantileAlgo.type7),
-        tuple(WeightInterpretation.frequency, WeightedQuantileAlgo.type8)])
+        tuple(WeightInterpretation.relative, QuantileAlgo.type1),
+        tuple(WeightInterpretation.relative, QuantileAlgo.type7),
+        tuple(WeightInterpretation.frequency, QuantileAlgo.type8)])
     {{
         enum interpretation = quantileOptions[0];
         enum algo = quantileOptions[1];

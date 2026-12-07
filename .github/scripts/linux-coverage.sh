@@ -25,7 +25,8 @@ for group in descriptive remaining; do
         cat >> dub.sdl <<'SDL'
 
 sourcePaths "source/mir/stat/descriptive"
-sourceFiles "source/mir/stat/internal/borrow.d" "source/mir/stat/distribution/internal/beta_large_shape.d"
+// robustScale exercises compiled quantile helpers in the descriptive group.
+sourceFiles "source/mir/stat/transform.d" "source/mir/stat/internal/borrow.d" "source/mir/stat/distribution/internal/beta_large_shape.d"
 importPaths "source"
 SDL
     else
@@ -33,7 +34,7 @@ SDL
         mv "$project/$shared_report" .
         cat >> dub.sdl <<'SDL'
 
-excludedSourceFiles "source/mir/stat/descriptive/*" "source/mir/stat/internal/borrow.d"
+excludedSourceFiles "source/mir/stat/descriptive/*" "source/mir/stat/transform.d" "source/mir/stat/internal/borrow.d"
 SDL
     fi
 

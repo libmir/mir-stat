@@ -69,9 +69,9 @@ ownership of borrowed axis boundaries.
 
 Weighted percentograms use weights both to choose quantile boundaries and to
 accumulate bin masses. Pass observations before weights. The default treats
-weights as relative masses and uses inverseCDF, so each boundary is an observed
+weights as relative masses and uses type1, so each boundary is an observed
 value. Use WeightInterpretation.frequency for whole-number occurrence counts.
-It defaults to type7 and also supports type8. They use fixed numeric
+It supports all eleven quantile estimators and defaults to type7. They use fixed numeric
 counters and the same GC, RC, or explicit-disposal ownership policies as percentograms.
 
 The default weighted percentogram chooses the number of bins from the number
@@ -95,9 +95,9 @@ you want the boundaries to match the expanded sample. For example, values
 [0, 10] with weights [2, 2] give a first quartile of 0 with frequency type7
 and 2.5 with relative type7.
 
-Migration: replace WeightedQuantileAlgo.frequencyType7 with
+Migration: replace the former frequencyType7 option with
 WeightInterpretation.frequency. For frequencyType8, pass
-WeightInterpretation.frequency and WeightedQuantileAlgo.type8 in either order.
+WeightInterpretation.frequency and QuantileAlgo.type8 in either order.
 An explicit counter type, if supplied, stays first.
 
 In both examples, the policy changes only the requested number of bins. The selected
