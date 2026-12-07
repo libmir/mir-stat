@@ -49,6 +49,7 @@ sources_list = [
     'mir/stat/descriptive/univariate/quantiles/ordinary',
     'mir/stat/descriptive/univariate/quantiles/paired',
     'mir/stat/descriptive/univariate/quantiles/tables',
+    'mir/stat/descriptive/univariate/quantiles/weighted',
     'mir/stat/descriptive/univariate/internal/summation',
     'mir/stat/descriptive/univariate/dispersions',
     'mir/stat/descriptive/univariate/moments',

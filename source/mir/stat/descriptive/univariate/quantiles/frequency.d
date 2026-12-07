@@ -243,10 +243,25 @@ template frequencyQuantile(QuantileAlgo algorithm)
     alias frequencyQuantile = .frequencyQuantile!(void, algorithm);
 }
 
+/// Frequency counts reproduce repeated observations without allocating them.
+/// Unlike probability weights, scaling frequencies can change a quantile.
+version(mir_stat_test)
+@safe pure nothrow
+unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.weighted : weightedQuantile;
+
+    const int[2] values = [0, 10], counts = [2, 2], once = [1, 1];
+    alias frequency = frequencyQuantile!(QuantileAlgo.type7);
+    assert(frequency(values, counts, 0.25) == 0);
+    assert(frequency(values, once, 0.25) == 2.5);
+    assert(weightedQuantile!(QuantileAlgo.type7)(values, counts, 0.25) == 2.5);
+}
+
 /// Counts repeat observations in the sample used for interpolation.
 version (mir_stat_test) @safe pure nothrow unittest
 {
-    import mir.stat.descriptive.univariate.quantiles : weightedQuantile;
+    import mir.stat.descriptive.univariate.quantiles.weighted : weightedQuantile;
 
     const int[2] data = [0, 10], counts = [1, 1];
     assert(frequencyQuantile(data, counts, 0.5) == 5);

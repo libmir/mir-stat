@@ -13,15 +13,15 @@ import mir.stat.descriptive.univariate.means: midpoint;
 /++
 An owning snapshot for repeated weighted quantiles, medians, and IQRs.
 
-Construct with $(REF weightedQuantileTable, mir, stat, descriptive, univariate, quantiles), $(REF rcWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles),
-or $(REF makeWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles). Construction copies positive-weight
+Construct with $(REF weightedQuantileTable, mir, stat, descriptive, univariate, quantiles, weighted), $(REF rcWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, weighted),
+or $(REF makeWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, weighted). Construction copies positive-weight
 observations into O(n) storage. Entries already ordered by value and then by
 weight take O(n) time to prepare, including reverse-ordered entries. Other
 inputs use the usual sort, as do equal-weight ties between opposite signed zeros.
 Later changes to the inputs do not affect the table. Each scalar query takes
 O(log n) time and allocates no memory.
 
-Use $(REF weightedQuantileTable, mir, stat, descriptive, univariate, quantiles) for probabilities or relative emphasis and choose the estimator at each query: scaling all weights by the same positive factor leaves the
+Use $(REF weightedQuantileTable, mir, stat, descriptive, univariate, quantiles, weighted) for probabilities or relative emphasis and choose the estimator at each query: scaling all weights by the same positive factor leaves the
 mathematical definition unchanged. Relative tables support `type1` and
 `type2`. With observations [0, 10] and equal weights, the first
 selects 0 at probability 0.5. The second averages at the exact split and gives
@@ -34,9 +34,9 @@ Frequency tables store exact cumulative counts so that expanded-sample
 queries can locate ranks without expanding that sample. Quantiles and IQR
 default to type 7. The median is the median of the expanded sample.
 
-For one batch of known probabilities, $(REF weightedQuantile, mir, stat, descriptive, univariate, quantiles) already shares
+For one batch of known probabilities, $(REF weightedQuantile, mir, stat, descriptive, univariate, quantiles, weighted) already shares
 preparation; use a table when queries arrive separately or the data are reused.
-The numerical limits of $(REF weightedQuantile, mir, stat, descriptive, univariate, quantiles) also apply here.
+The numerical limits of $(REF weightedQuantile, mir, stat, descriptive, univariate, quantiles, weighted) also apply here.
 
 Queries are read-only and can be called on a const table. Copying a table
 shares its prepared storage without copying or sorting the observations

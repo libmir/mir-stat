@@ -175,18 +175,18 @@ enum QuantileAlgo {
     $(H4 Continuous sample quantile)
 
     Linear interpolation of the empirical cdf. With relative weights use
-    $(TT h = nEff*p) in the effective-size window of $(REF weightedQuantile, mir, stat, descriptive, univariate, quantiles).
+    $(TT h = nEff*p) in the effective-size window of $(REF weightedQuantile, mir, stat, descriptive, univariate, quantiles, weighted).
     +/
     type4,
     /++
     A piece-wise linear function where the knots are the values midway through
     the steps of the empirical cdf. Popular amongst hydrologists. With relative
-    weights use $(TT h = nEff*p + 1/2) in the window of $(REF weightedQuantile, mir, stat, descriptive, univariate, quantiles).
+    weights use $(TT h = nEff*p + 1/2) in the window of $(REF weightedQuantile, mir, stat, descriptive, univariate, quantiles, weighted).
     +/
     type5,
     /++
     Used by Minitab and by SPSS. With relative weights use
-    $(TT h = (nEff + 1)*p) in the window of $(REF weightedQuantile, mir, stat, descriptive, univariate, quantiles).
+    $(TT h = (nEff + 1)*p) in the window of $(REF weightedQuantile, mir, stat, descriptive, univariate, quantiles, weighted).
     +/
     type6,
     /++
@@ -272,7 +272,7 @@ enum QuantileAlgo {
     /++
     For ordinary normal samples the estimates are approximately unbiased for
     the expected order statistics. With relative weights use
-    $(TT h = (nEff + 1/4)*p + 3/8) in the window of $(REF weightedQuantile, mir, stat, descriptive, univariate, quantiles).
+    $(TT h = (nEff + 1/4)*p + 3/8) in the window of $(REF weightedQuantile, mir, stat, descriptive, univariate, quantiles, weighted).
     +/
     type9,
     /++

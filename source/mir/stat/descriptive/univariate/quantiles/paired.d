@@ -2012,7 +2012,7 @@ Mark aligned observations and weights as ordered for weighted quantile, median,
 and interquartile range queries across allocation policies.
 The factory copies the slice descriptors without allocating or sorting rows.
 Pass a static array as an explicit slice, for example $(D values[]). As with
-$(REF weightedQuantileAssumeSorted, mir, stat, descriptive, univariate, quantiles), ordering is checked during the query
+$(REF weightedQuantileAssumeSorted, mir, stat, descriptive, univariate, quantiles, weighted), ordering is checked during the query
 in assertion-enabled builds.
 
 Params:
@@ -2037,15 +2037,14 @@ auto assumeWeightedSorted(Data, Weights)(return scope Data data, return scope We
     return SortedWeightedObservations!(Data, Weights)(data, weights);
 }
 
-/// Within the tied value 2, weights increase. At the next value the weight may decrease.
+///
 version(mir_stat_test) @safe unittest
 {
-    import mir.stat.descriptive.univariate.quantiles : weightedQuantileAssumeSorted;
+    import mir.stat.descriptive.univariate.quantiles.weighted : weightedQuantile;
 
     const int[4] values = [1, 2, 2, 5], weights = [1, 3, 7, 2];
-    assert(weightedQuantileAssumeSorted(values, weights, 0.5) == 2);
     auto rows = assumeWeightedSorted(values[], weights[]);
-    assert(weightedQuantileAssumeSorted(rows, 0.5) == 2);
+    assert(weightedQuantile(rows, 0.5) == 2);
 }
 
 package auto dispatchSortedWeightedQuantile(F, WeightInterpretation interpretation, QuantileAlgo algorithm,

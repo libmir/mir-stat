@@ -577,7 +577,7 @@ for an even number, it is the average of the two middle observations.
 For at least two observations, this agrees mathematically with the type 2
 or type 7 quantile at probability 0.5. The dedicated median implementation
 uses selection and small-input fast paths. For observations
-with unequal weights, see $(REF weightedMedian, mir, stat, descriptive, univariate, quantiles).
+with unequal weights, see $(REF weightedMedian, mir, stat, descriptive, univariate, quantiles, weighted).
 
 By default, if `F` is not floating point type or complex type, then the result
 will have a `double` type if `F` is implicitly convertible to a floating point

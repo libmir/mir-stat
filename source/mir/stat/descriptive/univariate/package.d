@@ -113,7 +113,7 @@ $(SCRIPT inhibitQuickIndex = 1;)
 $(SCRIPT
 // Retain links to declarations and members from the former single-module page.
 (function () {
-    var owners = {"EntropyAccumulator": "entropies", "GMeanAccumulator": "means", "KurtosisAccumulator": "skewness_kurtosis", "KurtosisAlgo": "skewness_kurtosis", "MapSummator": "internal_summation", "MeanAccumulator": "means", "MomentAccumulator": "moments", "MomentAlgo": "moments", "QuantileAlgo": "quantiles_common", "SkewnessAccumulator": "skewness_kurtosis", "SkewnessAlgo": "skewness_kurtosis", "StandardizedMomentAlgo": "moments", "VarianceAccumulator": "dispersions", "VarianceAlgo": "dispersions", "centralMoment": "moments", "coefficientOfVariation": "dispersions", "dispersion": "dispersions", "entropy": "entropies", "entropyType": "entropies", "gmean": "means", "gmeanType": "means", "hmean": "means", "hmeanType": "means", "interquartileRange": "quantiles_ordinary", "kurtosis": "skewness_kurtosis", "makeQuantile": "quantiles_ordinary", "makeWeightedQuantile": "quantiles", "mean": "means", "meanType": "internal_types", "median": "quantiles_ordinary", "medianAbsoluteDeviation": "quantiles_ordinary", "moment": "moments", "quantile": "quantiles_ordinary", "quantileInto": "quantiles_ordinary", "quantileType": "quantiles_common", "rawMoment": "moments", "rcWeightedQuantile": "quantiles", "rcquantile": "quantiles_ordinary", "skewness": "skewness_kurtosis", "standardDeviation": "dispersions", "standardizedMoment": "moments", "statType": "internal_types", "stdevType": "internal_types", "variance": "dispersions", "weightedQuantile": "quantiles"};
+    var owners = {"EntropyAccumulator": "entropies", "GMeanAccumulator": "means", "KurtosisAccumulator": "skewness_kurtosis", "KurtosisAlgo": "skewness_kurtosis", "MapSummator": "internal_summation", "MeanAccumulator": "means", "MomentAccumulator": "moments", "MomentAlgo": "moments", "QuantileAlgo": "quantiles_common", "SkewnessAccumulator": "skewness_kurtosis", "SkewnessAlgo": "skewness_kurtosis", "StandardizedMomentAlgo": "moments", "VarianceAccumulator": "dispersions", "VarianceAlgo": "dispersions", "centralMoment": "moments", "coefficientOfVariation": "dispersions", "dispersion": "dispersions", "entropy": "entropies", "entropyType": "entropies", "gmean": "means", "gmeanType": "means", "hmean": "means", "hmeanType": "means", "interquartileRange": "quantiles_ordinary", "kurtosis": "skewness_kurtosis", "makeQuantile": "quantiles_ordinary", "makeWeightedQuantile": "quantiles_weighted", "mean": "means", "meanType": "internal_types", "median": "quantiles_ordinary", "medianAbsoluteDeviation": "quantiles_ordinary", "moment": "moments", "quantile": "quantiles_ordinary", "quantileInto": "quantiles_ordinary", "quantileType": "quantiles_common", "rawMoment": "moments", "rcWeightedQuantile": "quantiles_weighted", "rcquantile": "quantiles_ordinary", "skewness": "skewness_kurtosis", "standardDeviation": "dispersions", "standardizedMoment": "moments", "statType": "internal_types", "stdevType": "internal_types", "variance": "dispersions", "weightedQuantile": "quantiles_weighted"};
     var anchor = window.location.hash.substring(1);
     var symbolPath = anchor.startsWith('.') ? anchor.slice(1) : anchor;
     var symbol = symbolPath.split('.')[0];
@@ -186,44 +186,44 @@ $(TR $(TH Module) $(TH Public declarations))
             $(REF makeQuantileTable, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
             $(BR)
             $(B Weighted quantiles:)
-            $(REF weightedMedian, mir, stat, descriptive, univariate, quantiles)$(NBSP)
-            $(REF weightedMedianAssumeSorted, mir, stat, descriptive, univariate, quantiles)$(NBSP)
-            $(REF rcWeightedMedian, mir, stat, descriptive, univariate, quantiles)$(NBSP)
-            $(REF makeWeightedMedian, mir, stat, descriptive, univariate, quantiles)$(NBSP)
-            $(LEGACY_ANCHOR weightedQuantile)$(REF weightedQuantile, mir, stat, descriptive, univariate, quantiles)$(NBSP)
-            $(LEGACY_ANCHOR rcWeightedQuantile)$(REF rcWeightedQuantile, mir, stat, descriptive, univariate, quantiles)$(NBSP)
-            $(REF weightedQuantileSortFirst, mir, stat, descriptive, univariate, quantiles)$(NBSP)
-            $(REF rcWeightedQuantileSortFirst, mir, stat, descriptive, univariate, quantiles)$(NBSP)
-            $(REF makeWeightedQuantileSortFirst, mir, stat, descriptive, univariate, quantiles)$(NBSP)
-            $(LEGACY_ANCHOR makeWeightedQuantile)$(REF makeWeightedQuantile, mir, stat, descriptive, univariate, quantiles)$(NBSP)
-            $(REF weightedQuantileSortFirstInto, mir, stat, descriptive, univariate, quantiles)$(NBSP)
-            $(REF weightedQuantileAssumeSortedInto, mir, stat, descriptive, univariate, quantiles)$(NBSP)
-            $(REF weightedQuantileScratchLength, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF weightedMedian, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
+            $(REF weightedMedianAssumeSorted, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
+            $(REF rcWeightedMedian, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
+            $(REF makeWeightedMedian, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
+            $(LEGACY_ANCHOR weightedQuantile)$(REF weightedQuantile, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
+            $(LEGACY_ANCHOR rcWeightedQuantile)$(REF rcWeightedQuantile, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
+            $(REF weightedQuantileSortFirst, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
+            $(REF rcWeightedQuantileSortFirst, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
+            $(REF makeWeightedQuantileSortFirst, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
+            $(LEGACY_ANCHOR makeWeightedQuantile)$(REF makeWeightedQuantile, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
+            $(REF weightedQuantileSortFirstInto, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
+            $(REF weightedQuantileAssumeSortedInto, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
+            $(REF weightedQuantileScratchLength, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
             $(REF PartitionedWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)$(NBSP)
             $(REF WeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)$(NBSP)
-            $(REF weightedQuantileTable, mir, stat, descriptive, univariate, quantiles)$(NBSP)
-            $(REF weightedQuantileTableSortFirst, mir, stat, descriptive, univariate, quantiles)$(NBSP)
-            $(REF tryWeightedQuantileTableByPartition, mir, stat, descriptive, univariate, quantiles)$(NBSP)
-            $(REF rcWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles)$(NBSP)
-            $(REF rcWeightedQuantileTableSortFirst, mir, stat, descriptive, univariate, quantiles)$(NBSP)
-            $(REF tryRcWeightedQuantileTableByPartition, mir, stat, descriptive, univariate, quantiles)$(NBSP)
-            $(REF makeWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles)$(NBSP)
-            $(REF makeWeightedQuantileTableSortFirst, mir, stat, descriptive, univariate, quantiles)$(NBSP)
-            $(REF tryMakeWeightedQuantileTableByPartition, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF weightedQuantileTable, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
+            $(REF weightedQuantileTableSortFirst, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
+            $(REF tryWeightedQuantileTableByPartition, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
+            $(REF rcWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
+            $(REF rcWeightedQuantileTableSortFirst, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
+            $(REF tryRcWeightedQuantileTableByPartition, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
+            $(REF makeWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
+            $(REF makeWeightedQuantileTableSortFirst, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
+            $(REF tryMakeWeightedQuantileTableByPartition, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
             $(BR)
             $(B Spread:)
-            $(REF weightedInterquartileRange, mir, stat, descriptive, univariate, quantiles)$(NBSP)
-            $(REF weightedInterquartileRangeAssumeSorted, mir, stat, descriptive, univariate, quantiles)$(NBSP)
-            $(REF rcWeightedInterquartileRange, mir, stat, descriptive, univariate, quantiles)$(NBSP)
-            $(REF makeWeightedInterquartileRange, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF weightedInterquartileRange, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
+            $(REF weightedInterquartileRangeAssumeSorted, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
+            $(REF rcWeightedInterquartileRange, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
+            $(REF makeWeightedInterquartileRange, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
             $(LEGACY_ANCHOR interquartileRange)$(REF interquartileRange, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
             $(REF interquartileRangeInPlace, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
             $(REF interquartileRangeAssumeSorted, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
             $(REF rcInterquartileRange, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
             $(REF makeInterquartileRange, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-            $(REF weightedMedianAbsoluteDeviation, mir, stat, descriptive, univariate, quantiles)$(NBSP)
-            $(REF rcWeightedMedianAbsoluteDeviation, mir, stat, descriptive, univariate, quantiles)$(NBSP)
-            $(REF makeWeightedMedianAbsoluteDeviation, mir, stat, descriptive, univariate, quantiles)$(NBSP)
+            $(REF weightedMedianAbsoluteDeviation, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
+            $(REF rcWeightedMedianAbsoluteDeviation, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
+            $(REF makeWeightedMedianAbsoluteDeviation, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
             $(LEGACY_ANCHOR medianAbsoluteDeviation)$(REF medianAbsoluteDeviation, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
             $(REF rcMedianAbsoluteDeviation, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
             $(REF makeMedianAbsoluteDeviation, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
@@ -436,8 +436,11 @@ unittest
     static assert(__traits(isSame, mean, means.mean));
     static assert(__traits(isSame, legacy.MeanAccumulator, means.MeanAccumulator));
     import frequency = mir.stat.descriptive.univariate.quantiles.frequency;
+    import relative = mir.stat.descriptive.univariate.quantiles.weighted;
 
     static assert(__traits(isSame, quantiles.quantile, ordinary.quantile));
+    static assert(__traits(isSame, quantiles.weightedQuantile, relative.weightedQuantile));
+    static assert(__traits(isSame, legacy.RelativeQuantileMethod, relative.RelativeQuantileMethod));
     static assert(__traits(isSame, legacy.frequencyQuantile, frequency.frequencyQuantile));
     static assert(__traits(isSame, quantiles.FrequencyQuantileTable, frequency.FrequencyQuantileTable));
     static assert(__traits(isSame, legacy.quantile, ordinary.quantile));
