@@ -1,0 +1,429 @@
+/++ Harrell-Davis coefficients, trimming, and numerical accumulation. +/
+module mir.stat.descriptive.univariate.quantiles.harrell_davis;
+
+import mir.stat.descriptive.univariate.quantiles.common;
+
+import mir.math.sum: Summation, Summator;
+
+// An asymmetric interior highest-density interval has equal endpoint densities.
+private real trimmedHDInteriorLower(real a, real b, real width)
+    @safe pure nothrow @nogc
+{
+    import std.algorithm: min, max;
+    import std.math: log1p;
+    assert(a > 1 && b > 1 && a != b);
+    const mode = (a - 1) / (a + b - 2);
+    real low = max(0.0L, mode - width), high = min(mode, 1 - width);
+    // Stop when the bracket has no representable midpoint. A bound also
+    // handles roots very close to zero without a long subnormal search.
+    foreach (_; 0 .. 256)
+    {
+        const mid = low + (high - low) / 2;
+        if (mid == low || mid == high) break;
+        const difference = (a - 1) * log1p(-width / (mid + width))
+            + (b - 1) * log1p(width / (1 - mid - width));
+        if (difference < 0) low = mid;
+        else high = mid;
+    }
+    return low + (high - low) / 2;
+}
+
+private struct TrimmedHDWindow
+{
+    real lower, upper, lowerTail, upperTail;
+}
+
+private TrimmedHDWindow trimmedHDWindow(real a, real b, real effectiveSize)
+    @safe pure nothrow @nogc
+{
+    import std.algorithm: min;
+    import std.math: sqrt;
+
+    const root = sqrt(effectiveSize), width = 1 / root;
+    if (a <= 1 || b <= 1 || a == b)
+    {
+        // Rationalize 1 - 1/sqrt(n) to avoid cancellation near n=1.
+        // For square n, exact row boundaries then round like the row
+        // coordinates. Reflect the window to obtain its tail coordinates.
+        const remaining = (effectiveSize - 1) / (effectiveSize + root);
+        if (a <= 1) return TrimmedHDWindow(0, width, 1, remaining);
+        if (b <= 1) return TrimmedHDWindow(remaining, 1, width, 0);
+        const lower = remaining / 2, upper = (root + 1) / (2 * root);
+        return TrimmedHDWindow(lower, upper, upper, lower);
+    }
+    const lower = trimmedHDInteriorLower(a, b, width);
+    const upper = min(1.0L, lower + width);
+    return TrimmedHDWindow(lower, upper, 1 - lower, 1 - upper);
+}
+
+// The interval is fixed-width, with boundary modes and symmetric/asymmetric
+// interior modes. These checks exercise the interval solver independently.
+version(mir_stat_test)
+@safe pure nothrow @nogc
+unittest
+{
+    import mir.math.common: approxEqual;
+    import std.math: log;
+    assert(trimmedHDWindow(1, 1, 1).lower == 0);
+    assert(trimmedHDWindow(0.5L, 4.5L, 4).lower == 0);
+    assert(trimmedHDWindow(4.5L, 0.5L, 4).lower == 0.5L);
+    assert(trimmedHDWindow(2.5L, 2.5L, 4).lower == 0.25L);
+    const left = trimmedHDInteriorLower(2, 5, 0.25L);
+    const right = left + 0.25L;
+    assert(left > 0 && right < 1);
+    assert((log(left) + 4 * log(1-left)).approxEqual(
+        log(right) + 4 * log(1-right), 1e-13L, 1e-13L));
+    assert(trimmedHDInteriorLower(5, 2, 0.25L).approxEqual(1-right, 1e-13L, 1e-13L));
+}
+
+// Close to the median, a rounded window endpoint and a rounded row
+// boundary can coincide even when a sliver of that row is retained.
+// Measure each sliver from the symmetric edge in unnormalized mass units.
+private struct TrimmedHDMedianEdge
+{
+    private alias E = WeightedQuantileExpansion;
+    real shift, lower, radius = 0, total;
+    E edgeMass;
+
+    static TrimmedHDMedianEdge prepare(real p, real n, real total, real squares)
+        @safe pure nothrow @nogc
+    {
+        import std.math : fabs, log1p, sqrt;
+        TrimmedHDMedianEdge edge;
+        const dp = p - 0.5L;
+        if (fabs(dp) > sqrt(real.epsilon) || n <= 1)
+            return edge;
+        const root = sqrt(n), width = 1 / root;
+        const lower = (n - 1) / (2 * (n + root));
+        // Differentiate the equal-log-density equation at p=1/2. By
+        // reflection the displacement is odd, so the next term is cubic.
+        const shift = dp == 0 ? 0.0L : dp * ((1 + 1 / n) / 2) * (log1p(width / lower) / width);
+        // Limit the Taylor approximation relative to the nearest endpoint,
+        // and limit midpoint integration relative to the window width.
+        if (fabs(shift) > sqrt(real.epsilon) * lower ||
+            fabs(shift) > 32 * real.epsilon + sqrt(cast(real) double.epsilon) * width)
+            return edge;
+        // In mass units the window width is sqrt(sum of squared weights).
+        // For ordinary and expanded frequency samples this is sqrt(n).
+        const massWidth = sqrt(squares);
+        const accurateWidth = E(massWidth) +
+            E((E(squares) - E(massWidth) * E(massWidth)).value / (2 * massWidth));
+        edge.shift = shift;
+        edge.edgeMass = (E(total) - accurateWidth) * E(0.5L);
+        edge.lower = edge.edgeMass.value / total;
+        edge.radius = 32 * real.epsilon + 2 * fabs(shift);
+        edge.total = total;
+        return edge;
+    }
+
+    // The row ends at 'through' in the lower-tail or reflected upper-tail
+    // coordinate. Clamp its retained interval to the row's mass.
+    real overlap(real before, real through, bool reflected) const
+        @safe pure nothrow @nogc
+    {
+        import std.algorithm : min, max;
+        const offset = ((E(through) - edgeMass).value / total)
+                     + (reflected ? shift : -shift);
+        return max(0.0L, min(offset, (through - before) / total));
+    }
+}
+
+// Use the smaller independently accumulated mass as the beta argument. Even
+// an independently summed prefix or suffix can round to one: evaluating at
+// that rounded endpoint would discard the opposite, still-representable mass.
+private real weightedBetaBoundary(real mass, real complement, real a, real b)
+    @safe pure nothrow @nogc
+{
+    import mir.stat.distribution.beta: betaCDF, betaCCDF;
+    return mass > 0.5L ? betaCCDF(complement, b, a) : betaCDF(mass, a, b);
+}
+
+package F harrellDavisSpread(F, QuantileAlgo algorithm, bool frequency, Workspace, P, Q)(
+    scope Workspace rows, P lo, Q hi)
+{
+    const real n = rows[$ - 1].cumulative;
+    return harrellDavisSpread!(F, algorithm, frequency)(rows, lo, hi, n, n);
+}
+
+package F harrellDavisSpread(F, QuantileAlgo algorithm, bool frequency, Workspace, P, Q)(
+    scope Workspace rows, P lo, Q hi, real sampleSize, real squares)
+{
+    import std.traits : Unqual;
+    assert(lo >= 0 && lo <= 1 && hi >= 0 && hi <= 1, "IQR probabilities must be in [0, 1]");
+    alias T = Unqual!(typeof(rows[0].value));
+    static if (algorithm == QuantileAlgo.trimmedHarrellDavis)
+    {
+        alias Location = QuantileLocation!T;
+        Location at(real p)
+        {
+            if (p == 0 || p == 1)
+                return Location(rows[p == 0 ? 0 : rows.length - 1].value);
+            return weightedHarrellDavisAt!(Location, true, frequency)(rows, p, sampleSize, squares);
+        }
+        const lower = at(lo);
+        return cast(F)at(hi).difference(lower);
+    }
+    else
+    {
+        const origin = QuantileOrigin!T(rows[0].value, rows[$ - 1].value);
+        real at(real p)
+        {
+            if (p == 0) return origin(rows[0].value);
+            if (p == 1) return origin(rows[$ - 1].value);
+            return weightedHarrellDavisAt!(real, false, frequency)(rows, p, sampleSize, squares, origin);
+        }
+        const lower = at(lo);
+        return cast(F)(at(hi) - lower);
+    }
+}
+
+// Choose both the mass coordinate and the probability tail carefully. The
+// smaller coordinate avoids endpoint rounding; subtracting lower or upper
+// beta probabilities avoids cancellation when forming interval coefficients.
+package auto weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, Workspace, Origin = typeof(null))(scope Workspace workspace,
+    real probability, real effectiveSize, real squares, Origin origin = Origin.init)
+{
+    import std.math: fabs;
+    enum centered = is(F == QuantileLocation!T, T);
+    static if (centered)
+    {
+        static assert(trimmed);
+        F location;
+    }
+    auto finish(real value)
+    {
+        static if (centered)
+        {
+            location.offset = value;
+            return location;
+        }
+        else return cast(F)value;
+    }
+    auto valueAt(size_t i)
+    {
+        static if (centered) return location.base(workspace[i].value);
+        else static if (is(Origin == typeof(null))) return workspace[i].value;
+        else return origin(workspace[i].value);
+    }
+    size_t lowIndex = 0, highIndex = workspace.length - 1;
+    if (workspace[0].value == workspace[$ - 1].value)
+    {
+        static if (centered)
+        {
+            const value = workspace[0].value;
+            location.base = typeof(location.base)(value, value);
+            return finish(valueAt(0));
+        }
+        else return cast(F)valueAt(0);
+    }
+    enum ordinary = is(Workspace == OrdinaryHarrellDavisRows!V, V);
+    real scale = 0;
+    const a = (effectiveSize + 1) * probability;
+    const b = (effectiveSize + 1) * (1 - probability);
+    const mass = workspace[$ - 1].cumulative;
+    const real total = mass;
+    real upperMass(size_t i)
+    {
+        static if (frequency)
+            // Subtract exact counts before converting the remaining mass.
+            return i == 0 ? total : mass - workspace[i - 1].cumulative;
+        else
+            return workspace[i].upper;
+    }
+    real upperCoordinate(size_t i) { return upperMass(i) / total; }
+    Summator!(real, Summation.kahan) coefficients, estimate;
+    size_t first = 0, end = workspace.length;
+    static if (trimmed)
+    {
+        import std.algorithm: min, max;
+        const edge = TrimmedHDMedianEdge.prepare(probability, effectiveSize, total, squares);
+        const window = edge.radius == 0 ? trimmedHDWindow(a, b, effectiveSize) :
+            TrimmedHDWindow(edge.lower + edge.shift, (1 - edge.lower) + edge.shift,
+                (1 - edge.lower) - edge.shift, edge.lower - edge.shift);
+        const lower = window.lower, upper = window.upper;
+        // The near-median edge check is needed only within the window or
+        // its rounding margin. Search each tail in its own mass coordinate.
+        if (edge.radius != 0)
+        {
+            const cutoff = (edge.lower - edge.radius) * total;
+            size_t bound(bool upper)(size_t lo)
+            {
+                size_t hi = workspace.length;
+                while (lo < hi)
+                {
+                    const mid = lo + (hi - lo) / 2;
+                    static if (upper)
+                        const advance = upperMass(mid) >= cutoff;
+                    else
+                        const advance = workspace[mid].cumulative < cutoff;
+                    if (advance) lo = mid + 1;
+                    else hi = mid;
+                }
+                return lo;
+            }
+            first = bound!false(0);
+            end = bound!true(first);
+        }
+        // Only exterior rows very close to either edge risk losing their
+        // entire contribution. Both passes must agree on their support.
+        real edgeOverlap(size_t i, real right)
+        {
+            if (fabs(right - edge.lower) <= edge.radius)
+                return edge.overlap(i ? workspace[i - 1].cumulative : 0, workspace[i].cumulative, false);
+            const suffix = upperMass(i);
+            if (fabs(suffix / total - edge.lower) <= edge.radius)
+                return edge.overlap(i + 1 == workspace.length ? 0 : upperMass(i + 1), suffix, true);
+            return -1;
+        }
+        // Excluded observations must not set the scale: a huge excluded value
+        // could otherwise make every retained value underflow on division.
+        static if (ordinary)
+            real infiniteContribution = 0;
+        static if (centered) lowIndex = end;
+        foreach (i; first .. end)
+        {
+            const left = i == 0 ? 0.0L : workspace[i - 1].cumulative / total;
+            const right = i + 1 == workspace.length ? 1.0L : workspace[i].cumulative / total;
+            const leftTail = left >= lower ? upperCoordinate(i) : window.lowerTail;
+            const rightTail = right <= upper ?
+                (i + 1 == workspace.length ? 0.0L : upperCoordinate(i + 1)) : window.upperTail;
+            const overlap = edge.radius == 0 ? -1.0L : edgeOverlap(i, right);
+            if (overlap >= 0 ? overlap == 0 :
+                min(right, upper) <= max(left, lower) && rightTail >= leftTail) continue;
+            static if (centered)
+            {
+                lowIndex = min(lowIndex, i);
+                highIndex = i;
+            }
+            const real value = workspace[i].value;
+            static if (ordinary)
+                if (fabs(value) == real.infinity)
+                    infiniteContribution += value;
+            static if (!centered) scale = max(scale, fabs(value));
+        }
+        static if (ordinary)
+            if (infiniteContribution != 0) return finish(infiniteContribution);
+        static if (centered)
+        {
+            assert(lowIndex <= highIndex && lowIndex < end);
+            location.base = typeof(location.base)(workspace[lowIndex].value, workspace[highIndex].value);
+            scale = max(fabs(valueAt(lowIndex)), fabs(valueAt(highIndex)));
+        }
+        if (scale == 0) return finish(0);
+    }
+    else
+    {
+        const real lowValue = valueAt(lowIndex), highValue = valueAt(highIndex);
+        scale = fabs(lowValue) > fabs(highValue) ? fabs(lowValue) : fabs(highValue);
+        static if (ordinary)
+            if (scale == real.infinity) return finish(lowValue + highValue);
+    }
+    real lowerCDF = 0;
+    real previousTail = 0;
+    bool hasPreviousTail = false;
+    foreach (i; first .. end)
+    {
+        static if (trimmed)
+        {
+            const left = i == 0 ? 0.0L : workspace[i - 1].cumulative / total;
+            const right = i + 1 == workspace.length ? 1.0L : workspace[i].cumulative / total;
+            if (edge.radius != 0)
+            {
+                const overlap = edgeOverlap(i, right);
+                if (overlap >= 0)
+                {
+                    if (overlap > 0)
+                    {
+                        import mir.stat.distribution.beta : betaPDF;
+                        // Integrate the sliver directly. Its two CDF values
+                        // can round to the same number.
+                        const below = right <= 0.5L;
+                        const midpoint = (below ? right : upperCoordinate(i)) - overlap / 2;
+                        const coefficient = overlap * (below ? betaPDF(midpoint, a, b)
+                                                            : betaPDF(midpoint, b, a));
+                        coefficients.put(coefficient);
+                        estimate.put(coefficient * (valueAt(i) / scale));
+                    }
+                    hasPreviousTail = false;
+                    continue;
+                }
+            }
+            const clippedLeft = max(left, lower), clippedRight = min(right, upper);
+            // Preserve independently accumulated suffixes for unclipped edges.
+            const leftTail = left >= lower ? upperCoordinate(i) : window.lowerTail;
+            const rightTail = right <= upper ?
+                (i + 1 == workspace.length ? 0.0L : upperCoordinate(i + 1)) : window.upperTail;
+            // Equal rounded prefixes may still enclose a nonzero upper mass.
+            if (clippedRight <= clippedLeft && rightTail >= leftTail) continue;
+            lowerCDF = weightedBetaBoundary(clippedLeft, leftTail, a, b);
+            const upperCDF = weightedBetaBoundary(clippedRight, rightTail, a, b);
+        }
+        else
+            const upperCDF = i + 1 == workspace.length ? 1.0L :
+                weightedBetaBoundary(workspace[i].cumulative / total,
+                    upperCoordinate(i + 1), a, b);
+        real coefficient;
+        if (upperCDF <= 0.5L)
+        {
+            coefficient = upperCDF - lowerCDF;
+            hasPreviousTail = false;
+        }
+        else
+        {
+            static if (trimmed)
+                const upperTail = weightedBetaBoundary(rightTail, clippedRight, b, a);
+            else
+                const upperTail = i + 1 == workspace.length ? 0.0L :
+                    weightedBetaBoundary(upperCoordinate(i + 1),
+                        workspace[i].cumulative / total, b, a);
+            if (lowerCDF >= 0.5L)
+            {
+                // Adjacent retained intervals share this boundary. Reuse its
+                // upper probability instead of evaluating the beta tail twice.
+                // Skipped interior intervals have zero mass in both coordinates;
+                // intervals skipped before the trimmed window leave the flag unset.
+                if (hasPreviousTail)
+                    coefficient = previousTail - upperTail;
+                else
+                {
+                    static if (trimmed)
+                        coefficient = weightedBetaBoundary(leftTail, clippedLeft, b, a) - upperTail;
+                    else
+                        coefficient = weightedBetaBoundary(upperCoordinate(i),
+                            i == 0 ? 0.0L : workspace[i - 1].cumulative / total, b, a) - upperTail;
+                }
+            }
+            else
+                coefficient = 1 - lowerCDF - upperTail;
+            previousTail = upperTail;
+            hasPreviousTail = true;
+        }
+        // Roundoff in nearly identical beta evaluations must not create a
+        // negative averaging weight. Renormalize the resulting coefficients.
+        if (coefficient < 0)
+            coefficient = 0;
+        coefficients.put(coefficient);
+        estimate.put(coefficient * (valueAt(i) / scale));
+        lowerCDF = upperCDF;
+    }
+    assert(coefficients.sum > 0, "weightedQuantile: invalid Harrell-Davis coefficients");
+    auto normalized = estimate.sum / coefficients.sum;
+    const low = valueAt(lowIndex) / scale, high = valueAt(highIndex) / scale;
+    if (normalized < low) normalized = low;
+    if (normalized > high) normalized = high;
+    return finish(normalized * scale);
+}
+
+// Present ordinary order statistics to the beta kernel without storing unit weights.
+package struct OrdinaryHarrellDavisRows(V)
+{
+    V values;
+    struct Row
+    {
+        typeof(V.init[0]) value;
+        real cumulative, upper;
+    }
+    @property size_t length() { return values.length; }
+    alias opDollar = length;
+    Row opIndex(size_t i) { return Row(values[i], i + 1, length - i); }
+}

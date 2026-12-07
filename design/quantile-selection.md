@@ -233,7 +233,7 @@ Freedman-Diaconis bin counts using either Harrell-Davis estimator sort the obser
 
 ## Implementation and maintenance
 
-Relevant functions are in [quantiles.d](../source/mir/stat/descriptive/univariate/quantiles.d): `dispatchQuantile`, `allocatedQuantile`, `tryScanQuantileEndpoints`, `mixedQuantileInterior`, `copyQuantileExtrema`, `quantileIntoImpl`, `orderedQuantileBatch`, `selectQuantileImpl`, and `partitionQuantileRank`.
+The existing `mir.stat.descriptive.univariate.quantiles` import re-exports ordinary quantiles from [ordinary.d](../source/mir/stat/descriptive/univariate/quantiles/ordinary.d). Ordinary selection uses `dispatchQuantile`, `allocatedQuantile`, `tryScanQuantileEndpoints`, `mixedQuantileInterior`, `copyQuantileExtrema`, `quantileIntoImpl`, `orderedQuantileBatch`, `selectQuantileImpl`, and `partitionQuantileRank`. Ordinary and weighted calculations share rank and interpolation arithmetic in [common.d](../source/mir/stat/descriptive/univariate/quantiles/common.d) and the beta kernel in [harrell_davis.d](../source/mir/stat/descriptive/univariate/quantiles/harrell_davis.d).
 
 Cached rank selection and strategy dispatch are implemented in [internal/partition.d](../source/mir/stat/descriptive/univariate/internal/partition.d). The selector adapted from mir-algorithm's Phobos-derived rank-guided implementation lives in [internal/rank_partition.d](../source/mir/stat/descriptive/univariate/internal/rank_partition.d).
 

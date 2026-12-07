@@ -104,7 +104,7 @@ These choices do not make every kind of weight interchangeable. In particular,
 Relative sample correction is not a survey-design correction or the uncertainty of a mean
 formed using inverse-variance weights. See
 $(REF WeightInterpretation, mir, stat, descriptive, weighting)
-and $(REF QuantileAlgo, mir, stat, descriptive, univariate, quantiles)
+and $(REF QuantileAlgo, mir, stat, descriptive, univariate, quantiles, common)
 for each estimator's assumptions.
 
 Weight validity also depends on the function. Weighted means and sums allow
