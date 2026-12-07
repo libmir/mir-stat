@@ -203,7 +203,7 @@ enum QuantileAlgo {
     with equal weights and later be reweighted to represent another scenario.
     This provides interpolation using arithmetic interval overlaps, without the
     beta-function evaluations required by Harrell-Davis. For weights recording
-    how many times each outcome occurred, use $(REF frequencyQuantile, mir, stat, descriptive, univariate, quantiles).
+    how many times each outcome occurred, use $(REF frequencyQuantile, mir, stat, descriptive, univariate, quantiles, frequency).
 
     Compute $(TT nEff = (sum w)^2 / sum(w^2)) from the original positive-weight
     rows. Set $(TT h = (nEff - 1)*p + 1), clamped to [1, nEff]. Each sorted
@@ -231,7 +231,7 @@ enum QuantileAlgo {
     sample is [0, 0, 10, 10] and its first quartile is 0. The relative-weight
     definition instead gives 2.5. Use frequency interpretation for a compact
     sample of repeated observations, such as survey ratings with response counts.
-    Type 7 is the default for $(REF frequencyQuantile, mir, stat, descriptive, univariate, quantiles).
+    Type 7 is the default for $(REF frequencyQuantile, mir, stat, descriptive, univariate, quantiles, frequency).
 
     References:
         $(LINK2 https://arxiv.org/abs/2304.07265, Akinshin (2023), Weighted quantile estimators).
@@ -252,7 +252,7 @@ enum QuantileAlgo {
     desired equal-weight convention. Like $(LREF type7), it offers arithmetic
     interpolation as weights change, without beta-function evaluations. For
     example, use it when reweighting simulated outcomes whose original quantiles
-    were calculated with type 8. Use $(REF frequencyQuantile, mir, stat, descriptive, univariate, quantiles) with type8 for repeated observations.
+    were calculated with type 8. Use $(REF frequencyQuantile, mir, stat, descriptive, univariate, quantiles, frequency) with type8 for repeated observations.
 
     Uses the same uniform-interval construction as $(LREF type7), with
     $(TT h = (nEff + 1/3)*p + 1/3), clamped to [1, nEff].

@@ -1,0 +1,962 @@
+/++ Sorted and partitioned storage for repeated frequency and relative quantiles. +/
+module mir.stat.descriptive.univariate.quantiles.tables;
+
+import mir.stat.descriptive.univariate.quantiles.common;
+import mir.stat.descriptive.univariate.quantiles.harrell_davis;
+import mir.stat.descriptive.univariate.quantiles.paired;
+import mir.stat.descriptive.weighting: WeightInterpretation;
+import mir.internal.utility: isFloatingPoint;
+import mir.ndslice.slice: Slice;
+import std.traits: isIntegral;
+import mir.stat.descriptive.univariate.means: midpoint;
+
+/++
+An owning snapshot for repeated weighted quantiles, medians, and IQRs.
+
+Construct with $(REF weightedQuantileTable, mir, stat, descriptive, univariate, quantiles), $(REF rcWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles),
+or $(REF makeWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles). Construction copies positive-weight
+observations into O(n) storage. Entries already ordered by value and then by
+weight take O(n) time to prepare, including reverse-ordered entries. Other
+inputs use the usual sort, as do equal-weight ties between opposite signed zeros.
+Later changes to the inputs do not affect the table. Each scalar query takes
+O(log n) time and allocates no memory.
+
+Use $(REF weightedQuantileTable, mir, stat, descriptive, univariate, quantiles) for probabilities or relative emphasis and choose the estimator at each query: scaling all weights by the same positive factor leaves the
+mathematical definition unchanged. Relative tables support `type1` and
+`type2`. With observations [0, 10] and equal weights, the first
+selects 0 at probability 0.5. The second averages at the exact split and gives
+5. Relative tables use type1 for quantiles and IQR, and type2
+for the median.
+
+Use $(REF frequencyQuantileTable, mir, stat, descriptive, univariate, quantiles, frequency) for counts of repeated observations. With values
+[0, 10] and counts [1, 3], the represented sample is [0, 10, 10, 10].
+Frequency tables store exact cumulative counts so that expanded-sample
+queries can locate ranks without expanding that sample. Quantiles and IQR
+default to type 7. The median is the median of the expanded sample.
+
+For one batch of known probabilities, $(REF weightedQuantile, mir, stat, descriptive, univariate, quantiles) already shares
+preparation; use a table when queries arrive separately or the data are reused.
+The numerical limits of $(REF weightedQuantile, mir, stat, descriptive, univariate, quantiles) also apply here.
+
+Queries are read-only and can be called on a const table. Copying a table
+shares its prepared storage without copying or sorting the observations
+again. GC tables retain GC-managed storage;
+RC copies retain reference-counted storage until the last owner is destroyed.
+Custom-allocated tables require explicit disposal with their allocator.
+An uninitialized or disposed table cannot be queried.
++/
+struct WeightedQuantileTable(Iterator, bool customAllocated = false)
+{
+    private alias State = WeightedQuantileTableImpl!(Iterator, customAllocated, WeightInterpretation.relative);
+    private State state;
+
+    /// Returns: The number of positive-weight rows, including ties.
+    @property size_t length() const @safe pure nothrow @nogc { return state.length; }
+
+    /++ Params:
+        F = optional result type; type1 defaults to the observation type
+        algorithm = type1 (default) or type2
+        probability = floating-point probability in [0, 1]
+    Returns:
+        The quantile at the requested probability. Endpoints select the positive-weight extrema.
+    +/
+    auto quantile(F, QuantileAlgo algorithm = QuantileAlgo.type1, P)(P probability) const
+        if (__traits(compiles, state.quantile!(F, algorithm)(probability)))
+    {
+        return state.quantile!(F, algorithm)(probability);
+    }
+
+    /// ditto
+    auto quantile(QuantileAlgo algorithm = QuantileAlgo.type1, P)(P probability) const
+        if (__traits(compiles, state.quantile!algorithm(probability)))
+    {
+        return state.quantile!algorithm(probability);
+    }
+
+    /++ Params:
+        F = floating-point result type, inferred from observations when omitted
+    Returns:
+        The averaged inverse CDF at probability 0.5.
+    +/
+    auto median(F = quantileType!(typeof(state.entries[0].value), QuantileAlgo.type7))() const
+        if (isFloatingPoint!F)
+    {
+        return state.median!F();
+    }
+
+    /++ Params:
+        F = optional result type; type1 defaults to the observation type
+        algorithm = type1 (default) or type2
+    Returns:
+        The third quartile minus the first quartile.
+    +/
+    auto interquartileRange(F, QuantileAlgo algorithm = QuantileAlgo.type1)() const
+        if (__traits(compiles, state.interquartileRange!(F, algorithm)()))
+    {
+        return state.interquartileRange!(F, algorithm)();
+    }
+
+    /// ditto
+    auto interquartileRange(QuantileAlgo algorithm = QuantileAlgo.type1)() const
+        if (__traits(compiles, state.interquartileRange!algorithm()))
+    {
+        return state.interquartileRange!algorithm();
+    }
+
+    static if (customAllocated)
+    {
+        /++ Release the shared storage once, after all copies are finished.
+        Params:
+            allocator = allocator used to construct the table
+        +/
+        void dispose(Allocator)(auto ref Allocator allocator)
+        {
+            state.dispose(allocator);
+        }
+    }
+}
+
+/// Owning table for repeated queries over occurrence counts.
+struct FrequencyQuantileTable(Iterator, bool customAllocated = false)
+{
+    private alias State = WeightedQuantileTableImpl!(Iterator, customAllocated, WeightInterpretation.frequency);
+    private State state;
+
+    /// Returns: The number of positive-weight rows, including ties.
+    @property size_t length() const @safe pure nothrow @nogc { return state.length; }
+
+    /++ Params:
+        F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
+        algorithm = any QuantileAlgo estimator (default type7)
+        probability = floating-point probability in [0, 1]
+    Returns:
+        The quantile at the requested probability. Endpoints select the positive-weight extrema.
+    +/
+    auto quantile(F, QuantileAlgo algorithm = QuantileAlgo.type7, P)(P probability) const
+        if (__traits(compiles, state.quantile!(F, algorithm)(probability)))
+    {
+        return state.quantile!(F, algorithm)(probability);
+    }
+
+    /// ditto
+    auto quantile(QuantileAlgo algorithm = QuantileAlgo.type7, P)(P probability) const
+        if (__traits(compiles, state.quantile!algorithm(probability)))
+    {
+        return state.quantile!algorithm(probability);
+    }
+
+    /++ Params:
+        F = floating-point result type, inferred from observations when omitted
+    Returns:
+        The median of the expanded sample.
+    +/
+    auto median(F = quantileType!(typeof(state.entries[0].value), QuantileAlgo.type7))() const
+        if (isFloatingPoint!F)
+    {
+        return state.median!F();
+    }
+
+    /++ Params:
+        F = optional result type; types 1 and 3 preserve the observation type by default
+        algorithm = any QuantileAlgo estimator (default type7)
+    Returns:
+        The expanded-sample third quartile minus the first, computed from the stored cumulative counts.
+    +/
+    auto interquartileRange(F, QuantileAlgo algorithm = QuantileAlgo.type7)() const
+        if (__traits(compiles, state.interquartileRange!(F, algorithm)()))
+    {
+        return state.interquartileRange!(F, algorithm)();
+    }
+
+    /// ditto
+    auto interquartileRange(QuantileAlgo algorithm = QuantileAlgo.type7)() const
+        if (__traits(compiles, state.interquartileRange!algorithm()))
+    {
+        return state.interquartileRange!algorithm();
+    }
+
+    static if (customAllocated)
+    {
+        /++ Release the shared storage once, after all copies are finished.
+        Params:
+            allocator = allocator used to construct the table
+        +/
+        void dispose(Allocator)(auto ref Allocator allocator)
+        {
+            state.dispose(allocator);
+        }
+    }
+}
+
+private struct WeightedQuantileTableImpl(Iterator, bool customAllocated = false,
+    WeightInterpretation interpretation = WeightInterpretation.relative)
+{
+    private import std.traits: isNumeric;
+    private Slice!Iterator entries;
+    private alias Element = typeof(typeof(entries).DeepElement.init.value);
+
+    private enum defaultAlgorithm = weightedTableDefault!interpretation;
+    private enum supports(QuantileAlgo algorithm) =
+        interpretation == WeightInterpretation.frequency
+            ? validWeightedQuantileOptions!(interpretation, algorithm)
+            : isWeightedInverseCDF!algorithm;
+
+    private this(Slice!Iterator storage)
+    {
+        import core.lifetime: move;
+        entries = storage.move;
+    }
+
+    /// Number of positive-weight input rows, including ties. A row with count 3 contributes one to length.
+    @property size_t length() const @safe pure nothrow @nogc
+    {
+        return entries.length;
+    }
+
+    /++ Query a scalar floating-point probability in [0, 1]. The endpoints
+    return the smallest and largest positive-weight observations.
+    F optionally specifies the
+    result type. Without F, types 1 and 3 preserve the observation type and
+    interpolating algorithms use the same floating result type as weightedMedian. +/
+    auto quantile(F, QuantileAlgo algorithm = defaultAlgorithm, P)(P probability) const
+        if (supports!algorithm &&
+            (selectsObservation!algorithm || isFloatingPoint!F) && isNumeric!F && isFloatingPoint!P)
+    {
+        assert(length > 0, "WeightedQuantileTable: table must not be empty");
+        return weightedQuantileAt!(F, interpretation, algorithm)(entries.lightScope, probability, 1);
+    }
+
+    /// ditto
+    auto quantile(QuantileAlgo algorithm = defaultAlgorithm, P)(P probability) const
+        if (supports!algorithm && isFloatingPoint!P)
+    {
+        alias F = WeightedQuantileResult!(Element[], algorithm);
+        return quantile!(F, algorithm)(probability);
+    }
+
+    /// Median using type2 for relative weights or the expanded-sample median for counts.
+    auto median(F = quantileType!(Element, QuantileAlgo.type7))() const
+        if (isFloatingPoint!F)
+    {
+        static if (interpretation == WeightInterpretation.frequency)
+            return quantile!(F, QuantileAlgo.type7)(0.5);
+        else
+            return quantile!(F, QuantileAlgo.type2)(0.5);
+    }
+
+    /// Difference between the 75th and 25th percentiles, matching weightedInterquartileRange.
+    F interquartileRange(F, QuantileAlgo algorithm = defaultAlgorithm)() const
+        if (supports!algorithm &&
+            (isFloatingPoint!F || (selectsObservation!algorithm && (interpretation == WeightInterpretation.frequency || isIntegral!Element) && isIntegral!F)))
+    {
+        static if (interpretation == WeightInterpretation.frequency)
+        {
+            assert(length, "frequencyInterquartileRange: table is empty");
+            static if (isHarrellDavis!algorithm)
+                return harrellDavisSpread!(F, algorithm, true)(entries.lightScope, 0.25, 0.75);
+            else
+            {
+                alias Parts = QuantileParts!(Element, real);
+                auto at(double p)
+                {
+                    return weightedQuantileAt!(Parts, interpretation, algorithm)(entries.lightScope, p, 1);
+                }
+                return quantileSpreadFromParts!(F, real)(at(0.25), at(0.75));
+            }
+        }
+        else static if (algorithm == QuantileAlgo.type1 && isIntegral!Element)
+        {
+            const lower = quantile!Element(0.25);
+            const upper = quantile!Element(0.75);
+            const ulong distance = cast(ulong) upper - cast(ulong) lower;
+            static if (isIntegral!F)
+                assert(distance <= F.max, "weightedInterquartileRange: result is out of range");
+            return cast(F) distance;
+        }
+        else
+            return cast(F)(quantile!(real, algorithm)(0.75) - quantile!(real, algorithm)(0.25));
+    }
+
+    /// ditto
+    auto interquartileRange(QuantileAlgo algorithm = defaultAlgorithm)() const
+        if (supports!algorithm)
+    {
+        alias F = WeightedQuantileResult!(Element[], algorithm);
+        return interquartileRange!(F, algorithm)();
+    }
+
+    static if (customAllocated)
+    {
+        /++ Release custom storage with the allocator used at construction.
+        Call exactly once for shared storage, after all copies are no longer
+        needed. Other copies become invalid. The allocator's backing state
+        must remain valid until disposal. GC and RC tables do not expose
+        this operation. +/
+        void dispose(Allocator)(auto ref Allocator allocator)
+        {
+            if (entries.length)
+                releaseQuantiles(allocator, entries);
+            entries = typeof(entries).init;
+        }
+    }
+}
+
+package enum weightedTableDefault(WeightInterpretation interpretation) =
+    interpretation == WeightInterpretation.frequency ? QuantileAlgo.type7 : QuantileAlgo.type1;
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.frequency :
+        rcFrequencyQuantileTableByPartition, rcFrequencyQuantileTableSortFirst;
+    int[257] values;
+    uint[257] counts;
+    foreach (i, ref value; values)
+    {
+        value = cast(int)((113 * i) % values.length);
+        counts[i] = cast(uint)(i % 8);
+    }
+    auto table = rcFrequencyQuantileTableByPartition(values, counts);
+    auto copy = table;
+    const sorted = rcFrequencyQuantileTableSortFirst(values, counts);
+    assert(table.length == sorted.length && table.median == sorted.median);
+    table = typeof(table).init;
+    values[] = -1;
+    foreach (i; 0 .. 1025)
+    {
+        const p = ((i * 673) % 1025) / 1024.0;
+        static foreach (a; [QuantileAlgo.type7, QuantileAlgo.type8])
+            assert(copy.quantile!(real, a)(p) is sorted.quantile!(real, a)(p));
+    }
+    assert(copy.state.nodes.length == maxWeightedPartitions && copy.state.nodes[0].used == copy.state.nodes.length);
+    assert(copy.interquartileRange == sorted.interquartileRange);
+}
+
+version (mir_stat_test)
+@system unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.frequency :
+        makeFrequencyQuantileTableByPartition, rcFrequencyQuantileTableByPartition, rcFrequencyQuantileTableSortFirst;
+    import core.exception: AssertError;
+    import std.exception: assertThrown;
+    double[5] values = [-0.0, 2, -0.0, 0.0, -1];
+    int[5] counts = [2, 1, 3, 0, 1];
+    QuantileTestAllocator!() allocator;
+    auto table = makeFrequencyQuantileTableByPartition(allocator, values, counts);
+    const sorted = rcFrequencyQuantileTableSortFirst(values, counts);
+    foreach (i; 0 .. 129)
+        static foreach (a; [QuantileAlgo.type7, QuantileAlgo.type8])
+            assert(table.quantile!(real, a)(i / 128.0) is sorted.quantile!(real, a)(i / 128.0));
+    auto copy = table;
+    assert(copy.median is sorted.median);
+    copy.dispose(allocator);
+    assert(allocator.allocations == 2 && allocator.releases == 2 && !copy.length);
+    QuantileTestAllocator!true failing;
+    failing.failAt = 2;
+    assertThrown!Exception(makeFrequencyQuantileTableByPartition(failing, values, counts));
+    assert(failing.releases == 1);
+    auto single = makeFrequencyQuantileTableByPartition(allocator, [-0.0, 4.0], [3, 0]);
+    assert(!single.state.nodes.length && single.median is -0.0 && allocator.allocations == 3);
+    single.dispose(allocator);
+    assert(allocator.releases == 3);
+    counts[3] = 1;
+    auto mixed = rcFrequencyQuantileTableByPartition(values, counts);
+    const eager = rcFrequencyQuantileTableSortFirst(values, counts);
+    assert(mixed.state.nodes.length == values.length);
+    foreach (i; 0 .. 129)
+        static foreach (a; [QuantileAlgo.type7, QuantileAlgo.type8])
+            assert(mixed.quantile!(real, a)(i / 128.0) is eager.quantile!(real, a)(i / 128.0));
+    counts[3] = counts[0];
+    assertThrown!AssertError(rcFrequencyQuantileTableByPartition(values, counts));
+}
+
+private struct WeightedPartition(Mass)
+{
+    size_t first, end;
+    ubyte left, right;
+    ubyte used; // Number of occupied nodes. Only the root uses this field.
+    Mass before, through;
+}
+
+// All rows in this pivot group compare equal to zero.
+private bool hasOppositeZero(Rows, T)(Rows rows, T pivot)
+{
+    foreach (i; 0 .. rows.length)
+        if (rows[i].value !is pivot) return true;
+    return false;
+}
+
+private enum maxWeightedPartitions = 64;
+
+private auto findWeightedPartition(bool byIndex = false, Rows, Nodes, Mass, Target)(Rows rows, Nodes nodes, Mass total, Target target)
+{
+    size_t low, high = rows.length;
+    Mass base = 0;
+    ubyte id = nodes[0].used ? 1 : 0, parent;
+    bool left;
+    while (true)
+    {
+        WeightedPartition!Mass hit;
+        if (id)
+            hit = nodes[id - 1];
+        else
+        {
+            size_t first, end;
+            Mass below, equal;
+            const pivot = partitionWeightedRows(rows[low .. high], first, end, below, equal);
+            static if (is(Mass == ulong) && isFloatingPoint!(typeof(pivot)))
+                if (pivot == 0 && hasOppositeZero(rows[low + first .. low + end], pivot))
+                {
+                    size_t smaller, larger;
+                    ulong smallerMass;
+                    partitionFrequencyCounts(rows[low + first .. low + end],
+                        smaller, larger, smallerMass, equal);
+                    end = first + larger;
+                    first += smaller;
+                    below += smallerMass;
+                }
+            hit = WeightedPartition!Mass(low + first, low + end, 0, 0, 0, base + below, base + below + equal);
+            if (nodes[0].used < nodes.length)
+            {
+                nodes[nodes[0].used] = hit;
+                id = ++nodes[0].used;
+                if (parent)
+                {
+                    if (left) nodes[parent - 1].left = id;
+                    else nodes[parent - 1].right = id;
+                }
+            }
+        }
+        parent = id;
+        static if (byIndex)
+        {
+            const goLeft = target < hit.first;
+            const goRight = target >= hit.end;
+        }
+        else static if (is(Mass == real))
+        {
+            const goLeft = hit.first > low && target <= hit.before / total;
+            const goRight = hit.end < high && target > hit.through / total;
+        }
+        else
+        {
+            const goLeft = target <= hit.before;
+            const goRight = target > hit.through;
+        }
+        if (goLeft)
+        {
+            id = hit.left;
+            high = hit.first;
+            left = true;
+        }
+        else if (goRight)
+        {
+            id = hit.right;
+            low = hit.end;
+            base = hit.through;
+            left = false;
+        }
+        else return hit;
+    }
+}
+
+// Within a tied observation the sorted evaluator orders the raw counts.
+private ulong partitionFrequencyCounts(Rows)(Rows rows, out size_t first, out size_t end,
+    out ulong below, out ulong equal)
+{
+    import mir.utility: swap;
+    const pivot = rows[rows.length / 2].cumulative;
+    size_t i;
+    end = rows.length;
+    while (i < end)
+    {
+        const count = rows[i].cumulative;
+        if (count < pivot)
+        {
+            below += count;
+            swap(rows[first++], rows[i++]);
+        }
+        else if (count > pivot)
+            swap(rows[i], rows[--end]);
+        else
+        {
+            equal += count;
+            ++i;
+        }
+    }
+    return pivot;
+}
+
+private bool frequencyRowBoundary(Rows)(Rows rows, ulong target)
+{
+    while (true)
+    {
+        size_t first, end;
+        ulong below, equal;
+        const pivot = partitionFrequencyCounts(rows, first, end, below, equal);
+        if (target < below)
+            rows = rows[0 .. first];
+        else if (target <= below + equal)
+            return (target - below) % pivot == 0;
+        else
+        {
+            target -= below + equal;
+            rows = rows[end .. $];
+        }
+    }
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+    alias Entry = WeightedQuantileEntry!(int, WeightInterpretation.frequency, QuantileAlgo.type7);
+    Entry[3] rows = [Entry(7, 1), Entry(7, 2), Entry(7, 5)];
+    // Both ranks lie beyond the first three occurrences. Only rank 8 ends a row.
+    assert(!frequencyRowBoundary(rows[].sliced, 4));
+    assert(frequencyRowBoundary(rows[].sliced, 8));
+}
+
+version (assert)
+private bool unambiguousFrequencyZeros(Rows)(Rows rows)
+{
+    import mir.utility: swap;
+    import std.math: signbit;
+    size_t zeros;
+    foreach (i; 0 .. rows.length)
+        if (rows[i].value == 0)
+            swap(rows[zeros++], rows[i]);
+
+    bool check(Rows group)
+    {
+        while (group.length > 1)
+        {
+            size_t first, end;
+            ulong below, equal;
+            partitionFrequencyCounts(group, first, end, below, equal);
+            const negative = signbit(group[first].value);
+            foreach (i; first + 1 .. end)
+                if (signbit(group[i].value) != negative) return false;
+            // Recurse only on the smaller group to bound stack use.
+            auto left = group[0 .. first], right = group[end .. $];
+            if (left.length > right.length) swap(left, right);
+            if (!check(left)) return false;
+            group = right;
+        }
+        return true;
+    }
+    return check(rows[0 .. zeros]);
+}
+
+/// Owning weighted table with shared mutable partition storage. Serialize queries through copies.
+struct PartitionedWeightedQuantileTable(Iterator, StateIterator, bool customAllocated = false)
+{
+    private alias State = PartitionedWeightedQuantileTableImpl!(Iterator, StateIterator, customAllocated, WeightInterpretation.relative);
+    private State state;
+
+    /// Returns: The number of positive-weight rows, including ties.
+    @property size_t length() const @safe pure nothrow @nogc { return state.length; }
+
+    /++ Params:
+        F = optional result type; type1 defaults to the observation type
+        algorithm = type1 (default) or type2
+        probability = floating-point probability in [0, 1]
+    Returns:
+        The quantile at the requested probability. Endpoints select the positive-weight extrema.
+    +/
+    auto quantile(F, QuantileAlgo algorithm = QuantileAlgo.type1, P)(P probability)
+        if (__traits(compiles, state.quantile!(F, algorithm)(probability)))
+    {
+        return state.quantile!(F, algorithm)(probability);
+    }
+
+    /// ditto
+    auto quantile(QuantileAlgo algorithm = QuantileAlgo.type1, P)(P probability)
+        if (__traits(compiles, state.quantile!algorithm(probability)))
+    {
+        return state.quantile!algorithm(probability);
+    }
+
+    /++ Params:
+        F = floating-point result type, inferred from observations when omitted
+    Returns:
+        The averaged inverse CDF at probability 0.5.
+    +/
+    auto median(F = quantileType!(typeof(state.entries[0].value), QuantileAlgo.type7))()
+        if (isFloatingPoint!F)
+    {
+        return state.median!F();
+    }
+
+    /++ Params:
+        F = optional result type; type1 defaults to the observation type
+        algorithm = type1 (default) or type2
+    Returns:
+        The third quartile minus the first quartile.
+    +/
+    auto interquartileRange(F, QuantileAlgo algorithm = QuantileAlgo.type1)()
+        if (__traits(compiles, state.interquartileRange!(F, algorithm)()))
+    {
+        return state.interquartileRange!(F, algorithm)();
+    }
+
+    /// ditto
+    auto interquartileRange(QuantileAlgo algorithm = QuantileAlgo.type1)()
+        if (__traits(compiles, state.interquartileRange!algorithm()))
+    {
+        return state.interquartileRange!algorithm();
+    }
+
+    static if (customAllocated)
+    {
+        /++ Release the shared storage once, after all copies are finished.
+        Params:
+            allocator = allocator used to construct the table
+        +/
+        void dispose(Allocator)(auto ref Allocator allocator)
+        {
+            state.dispose(allocator);
+        }
+    }
+}
+
+/// Owning table for repeated queries over occurrence counts.
+struct PartitionedFrequencyQuantileTable(Iterator, StateIterator, bool customAllocated = false)
+{
+    private alias State = PartitionedWeightedQuantileTableImpl!(Iterator, StateIterator, customAllocated, WeightInterpretation.frequency);
+    private State state;
+
+    /// Returns: The number of positive-weight rows, including ties.
+    @property size_t length() const @safe pure nothrow @nogc { return state.length; }
+
+    /++ Params:
+        F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
+        algorithm = type1 through type9 (default type7)
+        probability = floating-point probability in [0, 1]
+    Returns:
+        The quantile at the requested probability. Endpoints select the positive-weight extrema.
+    +/
+    auto quantile(F, QuantileAlgo algorithm = QuantileAlgo.type7, P)(P probability)
+        if (__traits(compiles, state.quantile!(F, algorithm)(probability)))
+    {
+        return state.quantile!(F, algorithm)(probability);
+    }
+
+    /// ditto
+    auto quantile(QuantileAlgo algorithm = QuantileAlgo.type7, P)(P probability)
+        if (__traits(compiles, state.quantile!algorithm(probability)))
+    {
+        return state.quantile!algorithm(probability);
+    }
+
+    /++ Params:
+        F = floating-point result type, inferred from observations when omitted
+    Returns:
+        The median of the expanded sample.
+    +/
+    auto median(F = quantileType!(typeof(state.entries[0].value), QuantileAlgo.type7))()
+        if (isFloatingPoint!F)
+    {
+        return state.median!F();
+    }
+
+    /++ Params:
+        F = optional result type; types 1 and 3 preserve the observation type by default
+        algorithm = type1 through type9 (default type7)
+    Returns:
+        The third quartile minus the first quartile.
+    +/
+    auto interquartileRange(F, QuantileAlgo algorithm = QuantileAlgo.type7)()
+        if (__traits(compiles, state.interquartileRange!(F, algorithm)()))
+    {
+        return state.interquartileRange!(F, algorithm)();
+    }
+
+    /// ditto
+    auto interquartileRange(QuantileAlgo algorithm = QuantileAlgo.type7)()
+        if (__traits(compiles, state.interquartileRange!algorithm()))
+    {
+        return state.interquartileRange!algorithm();
+    }
+
+    static if (customAllocated)
+    {
+        /++ Release the shared storage once, after all copies are finished.
+        Params:
+            allocator = allocator used to construct the table
+        +/
+        void dispose(Allocator)(auto ref Allocator allocator)
+        {
+            state.dispose(allocator);
+        }
+    }
+}
+
+private struct PartitionedWeightedQuantileTableImpl(Iterator, StateIterator, bool customAllocated,
+    WeightInterpretation interpretation = WeightInterpretation.frequency)
+{
+    private Slice!Iterator entries;
+    private Slice!StateIterator nodes;
+    private typeof(entries[0].cumulative) total;
+    private enum defaultAlgorithm = weightedTableDefault!interpretation;
+    private import std.traits: isNumeric;
+    private enum supports(QuantileAlgo algorithm) = interpretation == WeightInterpretation.frequency
+        ? isHyndmanFanQuantile!algorithm : isWeightedInverseCDF!algorithm;
+    private alias Element = typeof(entries[0].value);
+    private alias A = QuantileAlgo;
+
+    /// Returns: The number of positive-weight rows.
+    @property size_t length() const @safe pure nothrow @nogc { return entries.length; }
+
+    /++ Params:
+        F = result type; types 1 and 3 default to the observation type
+        algorithm = type1 through type9 (default type7) for frequencies; type1 (default) or type2 for relative weights
+        probability = finite scalar probability in [0, 1]
+    Returns:
+        The weighted quantile as F. The endpoints select the minimum and maximum.
+    +/
+    F quantile(F, A algorithm = defaultAlgorithm, P)(P probability)
+        if (supports!algorithm && isNumeric!F && (selectsObservation!algorithm || isFloatingPoint!F) && isFloatingPoint!P)
+    {
+        assert(length && probability >= 0 && probability <= 1);
+        auto rows = entries.lightScope;
+        if (length == 1)
+        {
+            static if (interpretation == WeightInterpretation.frequency && algorithm == A.type2)
+                if (probability > 0 && probability < 1 && frequencyQuantileRank!algorithm(total, probability).fraction)
+                    return midpoint!F(rows[0].value, rows[0].value);
+            return cast(F) rows[0].value;
+        }
+        auto cache = nodes.lightScope;
+        static if (interpretation == WeightInterpretation.frequency)
+            return frequencyPartitionQuantile!(F, algorithm)(rows, cache, probability);
+        else
+            return relativePartitionQuantile!(F, algorithm)(rows, cache, probability);
+    }
+
+    private F frequencyPartitionQuantile(F, A algorithm, Rows, Cache, P)(Rows rows, Cache cache, P probability)
+    {
+        const rank = probability == 0 ? FrequencyQuantileRank(0, 0) :
+            probability == 1 ? FrequencyQuantileRank(total - 1, 0) :
+            frequencyQuantileRank!algorithm(total, probability);
+        const lower = findWeightedPartition(rows, cache, total, rank.index + 1);
+        const value = rows[lower.first].value;
+        if (!rank.fraction) return cast(F) value;
+        if (rank.index + 1 == lower.through)
+        {
+            const upper = findWeightedPartition(rows, cache, total, rank.index + 2);
+            static if (isQuantileParts!F)
+                return F(value, rows[upper.first].value, rank.fraction);
+            else static if (algorithm == A.type2)
+                return midpoint!F(value, rows[upper.first].value);
+            else
+                return interpolateQuantile!F(value, rows[upper.first].value, rank.fraction);
+        }
+        static if (isQuantileParts!F)
+            return F(value, value, rank.fraction);
+        else static if (algorithm == A.type2)
+            return midpoint!F(value, value);
+        else if (lower.end - lower.first > 1)
+        {
+            const interpolated = interpolateQuantile!F(value, value, rank.fraction);
+            if (interpolated !is cast(F) value &&
+                frequencyRowBoundary(rows[lower.first .. lower.end], rank.index + 1 - lower.before))
+                return interpolated;
+        }
+        return cast(F) value;
+    }
+
+    private F relativePartitionQuantile(F, A algorithm, Rows, Cache, P)(Rows rows, Cache cache, P probability)
+    {
+        const lower = findWeightedPartition(rows, cache, total, cast(real) probability);
+        auto asGroup(typeof(lower) hit)
+        {
+            return RelativeCdfGroup!Element(hit.first, hit.end, hit.before, hit.through,
+                rows[hit.first].value);
+        }
+        auto groupAt(size_t index)
+        {
+            return asGroup(findWeightedPartition!true(rows, cache, total, index));
+        }
+        if (probability == 0 || probability == 1) return cast(F) rows[lower.first].value;
+        return finishRelativeCdfQuery!(F, algorithm, groupAt)(
+            asGroup(lower), probability, total, rows.length);
+    }
+
+    /// ditto
+    auto quantile(A algorithm = defaultAlgorithm, P)(P probability)
+        if (supports!algorithm && isFloatingPoint!P)
+    {
+        return quantile!(WeightedQuantileResult!(Element[], algorithm), algorithm)(probability);
+    }
+
+    /++ Params:
+        F = floating-point result type
+    Returns:
+        Expanded-sample type 7 median for frequencies or averaged inverse CDF at 0.5 for relative weights.
+    +/
+    auto median(F = quantileType!(Element, QuantileAlgo.type7))()
+        if (isFloatingPoint!F)
+    {
+        static if (interpretation == WeightInterpretation.relative)
+            return quantile!(F, A.type2)(0.5);
+        else return quantile!F(0.5);
+    }
+
+    /++ Params:
+        F = result type; types 1 and 3 default to the observation type
+        algorithm = type1 through type9 (default type7) for frequencies; type1 (default) or type2 for relative weights
+    Returns:
+        The difference between the third and first quartiles as F.
+    +/
+    F interquartileRange(F, A algorithm = defaultAlgorithm)()
+        if (supports!algorithm &&
+            (isFloatingPoint!F || (selectsObservation!algorithm && (interpretation == WeightInterpretation.frequency || isIntegral!Element) && isIntegral!F)))
+    {
+        static if (interpretation == WeightInterpretation.frequency)
+        {
+            assert(length, "frequencyInterquartileRange: table is empty");
+            alias Parts = QuantileParts!(Element, real);
+            if (length == 1) return F(0);
+            auto at(double p)
+            {
+                return frequencyPartitionQuantile!(Parts, algorithm)(entries.lightScope, nodes.lightScope, p);
+            }
+            return quantileSpreadFromParts!(F, real)(at(0.25), at(0.75));
+        }
+        else static if (algorithm == QuantileAlgo.type1 && isIntegral!Element)
+        {
+            const lower = quantile!Element(0.25);
+            const upper = quantile!Element(0.75);
+            const ulong distance = cast(ulong) upper - cast(ulong) lower;
+            static if (isIntegral!F)
+                assert(distance <= F.max, "weightedInterquartileRange: result is out of range");
+            return cast(F) distance;
+        }
+        else
+            return cast(F)(quantile!(real, algorithm)(0.75) - quantile!(real, algorithm)(0.25));
+    }
+
+    /// ditto
+    auto interquartileRange(A algorithm = defaultAlgorithm)()
+        if (supports!algorithm)
+    {
+        return interquartileRange!(WeightedQuantileResult!(Element[], algorithm), algorithm)();
+    }
+
+    static if (customAllocated)
+    {
+        /++ Release table storage after all copies are finished.
+        Params:
+            allocator = allocator used at construction
+        +/
+        void dispose(Allocator)(auto ref Allocator allocator)
+        {
+            if (nodes.length) releaseQuantiles(allocator, nodes);
+            if (entries.length) releaseQuantiles(allocator, entries);
+            nodes = typeof(nodes).init;
+            entries = typeof(entries).init;
+        }
+    }
+}
+
+package auto allocatePartitionTable(QuantileAllocation allocation,
+    WeightInterpretation interpretation = WeightInterpretation.frequency, Context, Data, Weights)(
+    ref Context context, scope auto ref Data data, scope auto ref Weights weights)
+{
+    import core.lifetime: move;
+    import mir.ndslice.slice: IteratorOf;
+    import std.traits: Unqual, isNumeric;
+    enum relative = interpretation == WeightInterpretation.relative;
+    enum algorithm = weightedTableDefault!interpretation;
+    scope auto values = quantileSlice(data);
+    scope auto weightsView = quantileSlice(weights);
+    static assert(typeof(values).N == 1 && typeof(weightsView).N == 1);
+    alias Element = Unqual!(typeof(values).DeepElement);
+    static assert(isNumeric!Element && isNumeric!(typeof(weightsView).DeepElement));
+    const input = validateWeightedQuantileInput!(interpretation, algorithm, false, relative)(values.lightScope, weightsView.lightScope);
+    alias Entry = WeightedQuantileEntry!(Element, interpretation, algorithm);
+    alias Mass = typeof(Entry.init.cumulative);
+    alias Rows = typeof(allocateQuantiles!(Entry, allocation)(context, input.count));
+    alias Nodes = typeof(allocateQuantiles!(WeightedPartition!Mass, allocation)(context, 1));
+    static if (relative)
+        alias Table = PartitionedWeightedQuantileTable!(IteratorOf!Rows, IteratorOf!Nodes, allocation == QuantileAllocation.custom);
+    else
+        alias Table = PartitionedFrequencyQuantileTable!(IteratorOf!Rows, IteratorOf!Nodes, allocation == QuantileAllocation.custom);
+    static if (relative)
+    {
+        import std.typecons: Nullable;
+        import std.math: frexp, ldexp;
+        if (!input.count) return Nullable!Table.init;
+        int exponent;
+        frexp(input.maximum, exponent);
+    }
+    auto rows = allocateQuantiles!(Entry, allocation)(context, input.count);
+    static if (allocation == QuantileAllocation.custom)
+        scope(failure) releaseQuantiles(context, rows);
+    Mass total = 0;
+    size_t j;
+    version (assert) static if (!relative && isFloatingPoint!Element) { bool positiveZero, negativeZero; }
+    foreach (i; 0 .. weightsView.length)
+    {
+        const weight = weightsView[i];
+        if (!weight) continue;
+        static if (relative)
+            const mass = ldexp(cast(real) weight, 1 - exponent);
+        else
+            const mass = cast(ulong) weight;
+        const value = values[i];
+        version (assert) static if (!relative && isFloatingPoint!Element)
+            if (value == 0)
+            {
+                import std.math: signbit;
+                if (signbit(value)) negativeZero = true;
+                else positiveZero = true;
+            }
+        rows[j++] = Entry(value, mass);
+        total += mass;
+    }
+    version (assert) static if (!relative && isFloatingPoint!Element)
+        assert(!positiveZero || !negativeZero || unambiguousFrequencyZeros(rows.lightScope),
+            "ByPartition requires zero observations with the same count to have the same sign");
+    Nodes nodes;
+    if (input.count > 1)
+    {
+        const capacity = input.count < maxWeightedPartitions ? input.count : maxWeightedPartitions;
+        nodes = allocateQuantiles!(WeightedPartition!Mass, allocation)(context, capacity);
+    }
+    auto table = Table(Table.State(rows.move, nodes.move, total));
+    static if (relative) return Nullable!Table(table.move);
+    else return table;
+}
+
+package auto allocatedWeightedQuantileTable(QuantileAllocation allocation, WeightInterpretation interpretation,
+    Context, Data, Weights)(
+    ref Context context, scope auto ref Data data, scope auto ref Weights weights)
+{
+    import std.traits: Unqual, isNumeric;
+    import mir.ndslice.slice: IteratorOf;
+    import core.lifetime: move;
+    scope auto values = quantileSlice(data);
+    scope auto masses = quantileSlice(weights);
+    static assert(typeof(values).N == 1 && typeof(masses).N == 1,
+        "Weighted quantiles require one-dimensional observations and weights");
+    alias Element = Unqual!(typeof(values).DeepElement);
+    alias Weight = Unqual!(typeof(masses).DeepElement);
+    static assert(isNumeric!Element && isNumeric!Weight,
+        "Weighted quantiles require numeric observations and weights");
+    enum algorithm = weightedTableDefault!interpretation;
+    alias Entry = WeightedQuantileEntry!(Element, interpretation, algorithm);
+    const input = validateWeightedQuantileInput!(interpretation, algorithm)(values.lightScope, masses.lightScope);
+    auto storage = allocateQuantiles!(Entry, allocation)(context, input.count);
+    static if (allocation == QuantileAllocation.custom)
+        scope(failure) releaseQuantiles(context, storage);
+    prepareWeightedQuantileWorkspace!(interpretation, algorithm)(
+        storage.lightScope, values.lightScope, masses.lightScope, input.maximum);
+    alias Iterator = IteratorOf!(typeof(storage));
+    static if (interpretation == WeightInterpretation.frequency)
+        alias Table = FrequencyQuantileTable!(Iterator, allocation == QuantileAllocation.custom);
+    else
+        alias Table = WeightedQuantileTable!(Iterator, allocation == QuantileAllocation.custom);
+    return Table(Table.State(storage.move));
+}

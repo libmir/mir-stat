@@ -27,7 +27,7 @@ therefore becomes weightedKurtosis(x, w, true, true).
 
 Quantiles, interquartile range, and median absolute deviation select the
 weight meaning by function name. Use $(REF weightedQuantile, mir, stat, descriptive, univariate, quantiles)
-for relative weights and $(REF frequencyQuantile, mir, stat, descriptive, univariate, quantiles)
+for relative weights and $(REF frequencyQuantile, mir, stat, descriptive, univariate, quantiles, frequency)
 for occurrence counts. Neither family takes a population/sample correction.
 
 Mean and correlation retain their existing APIs. Neither needs a sample
