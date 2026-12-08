@@ -28,7 +28,7 @@ import mir.stat.distribution.internal.beta_large_shape: betaLargeShapeLPDF, beta
 import mir.stat.distribution.internal.fp_location_scale: position;
 import mir.internal.utility: isFloatingPoint;
 
-/// Algorithm for native beta density and tail evaluations.
+/// Algorithm for native beta density, tail, and quantile evaluations.
 enum BetaAlgo
 {
     /// Use the default beta calculation.
@@ -1177,6 +1177,121 @@ unittest
         static if (real.mant_dig < 100)
             assert(betaInvCDF(T(0.5L), T(1), T(0.01L)) == 1);
     }}
+}
+
+/++
+Evaluates the beta quantile with the selected algorithm. For interior
+probabilities, $(D approxNormal) takes the quantile of the normal
+distribution with the beta mean and variance and clamps it to the unit
+interval. Accuracy is best near the center when both shapes are large.
+
+The arguments and result share the same native floating-point type.
+
+Params:
+    algorithm = $(D BetaAlgo.direct) or $(D BetaAlgo.approxNormal), also
+        accepted as $(D "direct") or $(D "approxNormal")
+    p = cumulative probability in the closed unit interval
+    alpha = finite positive lower-endpoint shape
+    beta = finite positive upper-endpoint shape
+
+Returns:
+    The quantile as $(D T), with zero at probability zero and one at
+    probability one. Clamping can also give zero or one at an interior
+    probability.
++/
+template betaInvCDF(BetaAlgo algorithm)
+{
+    @safe pure nothrow @nogc
+    T betaInvCDF(T)(T p, T alpha, T beta)
+        if (isFloatingPoint!T)
+        in (p >= 0 && p <= 1)
+        in (alpha > 0 && alpha < T.infinity && beta > 0 && beta < T.infinity)
+    {
+        static if (algorithm == BetaAlgo.direct)
+            return .betaInvCDF!T(p, alpha, beta);
+        else
+        {
+            static assert(algorithm == BetaAlgo.approxNormal);
+            import mir.stat.distribution.normal : normalInvCDF;
+            import std.algorithm : clamp;
+            import std.math : sqrt;
+
+            if (p == 0) return 0;
+            if (p == 1) return 1;
+
+            const real large = alpha > beta ? alpha : beta;
+            const real small = alpha > beta ? beta : alpha;
+            const ratio = small / large;
+            const sum = 1 + ratio;
+            // Work in units of the larger shape. The shifted numerator
+            // and its complement then share a denominator of 1 + ratio.
+            const rootTotal = large < 1 ? sqrt(1 + small + large) :
+                sqrt(large) * sqrt(sum + 1 / large);
+            const z = normalInvCDF(cast(real) p);
+            if (ratio < real.min_normal && large >= 1)
+            {
+                // The scaled mean and shift can each round to zero while
+                // their sum is representable. Combine them in shape units.
+                const offset = z * sqrt(small) * (sqrt(large) / rootTotal);
+                const near = (alpha < beta ? small + offset : small - offset) / large;
+                return cast(T) clamp(alpha < beta ? near : 1 - near, 0.0L, 1.0L);
+            }
+            const shift = (z * sqrt(small) / sqrt(large)) / rootTotal;
+            const lower = alpha / large + shift;
+            const upper = beta / large - shift;
+            const x = lower <= upper ? lower / sum : 1 - upper / sum;
+            return cast(T) clamp(x, 0.0L, 1.0L);
+        }
+    }
+}
+
+/// ditto
+template betaInvCDF(string algorithm)
+{
+    alias betaInvCDF = .betaInvCDF!(__traits(getMember, BetaAlgo, algorithm));
+}
+
+///
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.math.common : approxEqual;
+    // Beta(4, 4) has mean 1/2 and standard deviation 1/6.
+    assert(betaInvCDF!"approxNormal"(0.975, 4.0, 4.0).approxEqual(0.826660664090009));
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.math : fabs, sqrt;
+    import std.meta : AliasSeq;
+    alias inverse = betaInvCDF!(BetaAlgo.approxNormal);
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        static assert(is(typeof(inverse(T(0.5), T(2), T(3))) == T));
+        assert(inverse(T(0), T(4), T(4)) == 0 && inverse(T(1), T(4), T(4)) == 1);
+        assert(inverse(T(0.01), T(1), T(1)) == 0 && inverse(T(0.99), T(1), T(1)) == 1);
+        assert(inverse(T(0.5), T(64), T(192)) == T(0.25));
+        const x = inverse(T(0.25), T(0.25), T(0.75));
+        // Standard normal lower quartile, evaluated independently.
+        const expected = 0.25L - 0.67448975019608174320L * sqrt(3.0L / 32);
+        const tolerance = 8 * (T.epsilon + double.epsilon);
+        assert(fabs(x - expected) <= tolerance);
+        assert(fabs(inverse(T(0.75), T(0.75), T(0.25)) - (1 - expected)) <= tolerance);
+        assert(fabs(betaCDF!"approxNormal"(x, T(0.25), T(0.75)) - 0.25L) <= tolerance);
+        assert(betaInvCDF!"direct"(T(0.5), T(2), T(2)) == betaInvCDF(T(0.5), T(2), T(2)));
+    }}
+    assert(inverse(0.5L, real.max, real.max) == 0.5L);
+    // With a=1/4 and b near real.max the variance underflows, but both
+    // the mean and the positive displacement remain observable in x*b.
+    // Half a subnormal spacing plus a positive shift must round up.
+    import std.math : ldexp, nextUp;
+    const least = nextUp(0.0L);
+    const large = ldexp(1.0L, real.max_exp - 1);
+    const small = (large * least) / 2;
+    assert(inverse(0.5L + sqrt(small) / 8, small, large) == least);
+    const scaled = inverse(0.75L, 0.25L, real.max) * real.max;
+    assert(fabs(scaled - (0.25L + 0.67448975019608174320L / 2)) < 8 * double.epsilon);
 }
 
 /++
