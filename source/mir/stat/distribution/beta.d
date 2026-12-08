@@ -28,6 +28,15 @@ import mir.stat.distribution.internal.beta_large_shape: betaLargeShapeLPDF, beta
 import mir.stat.distribution.internal.fp_location_scale: position;
 import mir.internal.utility: isFloatingPoint;
 
+/// Algorithm for native beta density, tail, and quantile evaluations.
+enum BetaAlgo
+{
+    /// Use the default beta calculation.
+    direct,
+    /// Use a normal distribution with the beta mean and variance.
+    approxNormal,
+}
+
 /++
 Computes the beta probability density function (PDF).
 
@@ -168,6 +177,59 @@ unittest
 }
 
 /++
+Evaluates the beta density with the selected algorithm. For interior
+observations, $(D approxNormal) uses the normal distribution with the same
+mean and variance. Accuracy is best near the center when both shapes are large.
+
+The arguments and result share the same native floating-point type.
+
+Params:
+    algorithm = $(D BetaAlgo.direct) or $(D BetaAlgo.approxNormal), also
+        accepted as $(D "direct") or $(D "approxNormal")
+    x = observation in the closed unit interval
+    alpha = finite positive lower-endpoint shape
+    beta = finite positive upper-endpoint shape
+
+Returns:
+    The density as $(D T). At zero and one both algorithms return the
+    beta endpoint value, which can differ from the interior approximation's limit.
++/
+template betaPDF(BetaAlgo algorithm)
+{
+    @safe pure nothrow @nogc
+    T betaPDF(T)(T x, T alpha, T beta)
+        if (isFloatingPoint!T)
+        in (x >= 0 && x <= 1)
+        in (alpha > 0 && alpha < T.infinity && beta > 0 && beta < T.infinity)
+    {
+        static if (algorithm == BetaAlgo.direct)
+            return .betaPDF!T(x, alpha, beta);
+        else
+        {
+            static assert(algorithm == BetaAlgo.approxNormal);
+            import std.math : exp;
+            if (x == 0 || x == 1) return .betaPDF!T(x, alpha, beta);
+            return cast(T) exp(betaNormalLogDensity(x, alpha, beta));
+        }
+    }
+}
+
+/// ditto
+template betaPDF(string algorithm)
+{
+    alias betaPDF = .betaPDF!(__traits(getMember, BetaAlgo, algorithm));
+}
+
+///
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.math.common : approxEqual;
+    // Beta(4, 4) has mean 1/2 and standard deviation 1/6.
+    assert(betaPDF!"approxNormal"(0.5, 4.0, 4.0).approxEqual(2.393653682408596));
+}
+
+/++
 Computes the beta density in guarded extended precision.
 
 Params:
@@ -246,6 +308,48 @@ private real unitShapeBetaTail(bool upper)(real x, real a, real b)
     return upper == (a == 1) ? exp(logPower) : -expm1(logPower);
 }
 
+// Standardize without forming a*b, a+b, or a rounded mean. For a very
+// narrow distribution, rounding the mean first can move a tail by O(1).
+private real betaNormalScore(real x, real a, real b) @safe pure nothrow @nogc
+{
+    import std.math : frexp, ldexp, sqrt;
+    import mir.stat.distribution.internal.beta_large_shape : betaScaledDisplacement;
+    const small = a < b ? a : b;
+    const large = a < b ? b : a;
+    if (large < 1)
+    {
+        const ratio = sqrt(a) / sqrt(b);
+        return (x / ratio - (1 - x) * ratio) * sqrt(1 + a + b);
+    }
+    real displacement;
+    if (small < 1)
+        displacement = x * b - (1 - x) * a;
+    else
+    {
+        int exponent;
+        frexp(large, exponent);
+        const scaled = betaScaledDisplacement(x, ldexp(a, -exponent), ldexp(b, -exponent));
+        if (scaled == 0) return 0;
+        displacement = -ldexp(scaled, exponent);
+    }
+    return displacement / sqrt(small) * sqrt(1 + small / large + 1 / large);
+}
+
+private real betaNormalLogDensity(real x, real a, real b) @safe pure nothrow @nogc
+{
+    import mir.stat.distribution.normal : normalLPDF;
+    import std.math : log, log1p;
+
+    // variance = r / ((1+r)^2 * (1+a+b)), where r = small/large.
+    // Keep the log scale finite even if the variance underflows.
+    const small = a < b ? a : b;
+    const large = a < b ? b : a;
+    const r = small / large;
+    const logRatio = r >= real.min_normal ? log(r) : log(small) - log(large);
+    const logTotal = large < 1 ? log1p(a + b) : log(large) + log1p(r + 1 / large);
+    return normalLPDF(betaNormalScore(x, a, b)) + (logTotal - logRatio) / 2 + log1p(r);
+}
+
 /++
 Computes the beta cumulative distribution function (CDF).
 
@@ -307,6 +411,61 @@ unittest
     assert(0.5.betaCDF(1, 1).approxEqual(0.5));
     assert(0.75.betaCDF(1, 2).approxEqual(0.9375));
     assert(0.25.betaCDF(0.5, 4).approxEqual(0.8588867));
+}
+
+/++
+Evaluates the lower beta tail with the selected algorithm. The normal
+approximation matches the beta mean and variance. It is most useful near
+the center when both shapes are large. Skew and small tail probabilities
+can give substantial relative errors.
+
+The arguments and result share the same native floating-point type.
+
+Params:
+    algorithm = $(D BetaAlgo.direct) for the usual beta calculation or
+        $(D BetaAlgo.approxNormal) for the normal approximation. The
+        corresponding strings $(D "direct") and $(D "approxNormal") are also accepted.
+    x = observation in the closed unit interval
+    alpha = finite positive lower-endpoint shape
+    beta = finite positive upper-endpoint shape
+
+Returns:
+    The lower probability $(D P(X <= x)) as $(D T), with exact endpoint
+    results of 0 at zero and 1 at one.
++/
+template betaCDF(BetaAlgo algorithm)
+{
+    @safe pure nothrow @nogc
+    T betaCDF(T)(T x, T alpha, T beta)
+        if (isFloatingPoint!T)
+        in (x >= 0 && x <= 1)
+        in (alpha > 0 && alpha < T.infinity && beta > 0 && beta < T.infinity)
+    {
+        static if (algorithm == BetaAlgo.direct)
+            return .betaCDF!T(x, alpha, beta);
+        else
+        {
+            static assert(algorithm == BetaAlgo.approxNormal);
+            import mir.stat.distribution.normal : normalCDF;
+            if (x == 0) return 0;
+            if (x == 1) return 1;
+            return cast(T) normalCDF(betaNormalScore(x, alpha, beta));
+        }
+    }
+}
+
+/// ditto
+template betaCDF(string algorithm)
+{
+    alias betaCDF = .betaCDF!(__traits(getMember, BetaAlgo, algorithm));
+}
+
+///
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    assert(betaCDF!"approxNormal"(0.5, 100.0, 100.0) == 0.5);
+    assert(betaCDF!(BetaAlgo.direct)(0.25, 2.0, 3.0) == betaCDF(0.25, 2.0, 3.0));
 }
 
 /++
@@ -427,6 +586,87 @@ unittest
     assert(0.5.betaCCDF(1, 1).approxEqual(0.5));
     assert(0.75.betaCCDF(1, 2).approxEqual(0.0625));
     assert(0.25.betaCCDF(0.5, 4).approxEqual(0.1411133));
+}
+
+/++
+Evaluates the upper beta tail with the selected algorithm. The normal
+approximation matches the beta mean and variance. It is most useful near
+the center when both shapes are large. Skew and small tail probabilities
+can give substantial relative errors.
+
+The arguments and result share the same native floating-point type.
+
+Params:
+    algorithm = $(D BetaAlgo.direct) for the usual beta calculation or
+        $(D BetaAlgo.approxNormal) for the normal approximation. The
+        corresponding strings $(D "direct") and $(D "approxNormal") are also accepted.
+    x = observation in the closed unit interval
+    alpha = finite positive lower-endpoint shape
+    beta = finite positive upper-endpoint shape
+
+Returns:
+    The upper probability $(D P(X > x)) as $(D T), with exact endpoint
+    results of 1 at zero and 0 at one.
++/
+template betaCCDF(BetaAlgo algorithm)
+{
+    @safe pure nothrow @nogc
+    T betaCCDF(T)(T x, T alpha, T beta)
+        if (isFloatingPoint!T)
+        in (x >= 0 && x <= 1)
+        in (alpha > 0 && alpha < T.infinity && beta > 0 && beta < T.infinity)
+    {
+        static if (algorithm == BetaAlgo.direct)
+            return .betaCCDF!T(x, alpha, beta);
+        else
+        {
+            static assert(algorithm == BetaAlgo.approxNormal);
+            import mir.stat.distribution.normal : normalCCDF;
+            if (x == 0) return 1;
+            if (x == 1) return 0;
+            return cast(T) normalCCDF(betaNormalScore(x, alpha, beta));
+        }
+    }
+}
+
+/// ditto
+template betaCCDF(string algorithm)
+{
+    alias betaCCDF = .betaCCDF!(__traits(getMember, BetaAlgo, algorithm));
+}
+
+///
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    assert(betaCCDF!"approxNormal"(0.5, 100.0, 100.0) == 0.5);
+    assert(betaCCDF!(BetaAlgo.direct)(0.25, 2.0, 3.0) == betaCCDF(0.25, 2.0, 3.0));
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.distribution.normal : normalCDF;
+    import std.math : fabs, nextUp, sqrt;
+    import std.meta : AliasSeq;
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        alias lower = betaCDF!(BetaAlgo.approxNormal);
+        alias upper = betaCCDF!"approxNormal";
+        static assert(is(typeof(lower(T(0), T(2), T(3))) == T));
+        assert(lower(T(0), T(2), T(3)) == 0 && upper(T(0), T(2), T(3)) == 1);
+        assert(lower(T(1), T(2), T(3)) == 1 && upper(T(1), T(2), T(3)) == 0);
+        assert(lower(T(0.25), T(64), T(192)) == T(0.5));
+        // Beta(1/4, 3/4) has mean 1/4 and variance 3/32.
+        assert(fabs(lower(T(0.5), T(0.25), T(0.75)) -
+            normalCDF(1 / sqrt(1.5L))) <= T.epsilon);
+        assert(upper(T(0.75), T(256), T(256)) > 0);
+        assert(lower(T(0.75), T(256), T(256)) == 1);
+    }}
+    assert(betaCDF!"approxNormal"(0.5L, real.max, real.max) == 0.5L);
+    assert(betaCCDF!"approxNormal"(nextUp(0.5L), real.max, real.max) == 0);
+    assert(betaCDF!"approxNormal"(0.5L, 0.5L, 1.5L) ==
+        betaCCDF!"approxNormal"(0.5L, 1.5L, 0.5L));
 }
 
 // Public large-shape CDF and CCDF regressions. The numerical references
@@ -940,6 +1180,121 @@ unittest
 }
 
 /++
+Evaluates the beta quantile with the selected algorithm. For interior
+probabilities, $(D approxNormal) takes the quantile of the normal
+distribution with the beta mean and variance and clamps it to the unit
+interval. Accuracy is best near the center when both shapes are large.
+
+The arguments and result share the same native floating-point type.
+
+Params:
+    algorithm = $(D BetaAlgo.direct) or $(D BetaAlgo.approxNormal), also
+        accepted as $(D "direct") or $(D "approxNormal")
+    p = cumulative probability in the closed unit interval
+    alpha = finite positive lower-endpoint shape
+    beta = finite positive upper-endpoint shape
+
+Returns:
+    The quantile as $(D T), with zero at probability zero and one at
+    probability one. Clamping can also give zero or one at an interior
+    probability.
++/
+template betaInvCDF(BetaAlgo algorithm)
+{
+    @safe pure nothrow @nogc
+    T betaInvCDF(T)(T p, T alpha, T beta)
+        if (isFloatingPoint!T)
+        in (p >= 0 && p <= 1)
+        in (alpha > 0 && alpha < T.infinity && beta > 0 && beta < T.infinity)
+    {
+        static if (algorithm == BetaAlgo.direct)
+            return .betaInvCDF!T(p, alpha, beta);
+        else
+        {
+            static assert(algorithm == BetaAlgo.approxNormal);
+            import mir.stat.distribution.normal : normalInvCDF;
+            import std.algorithm : clamp;
+            import std.math : sqrt;
+
+            if (p == 0) return 0;
+            if (p == 1) return 1;
+
+            const real large = alpha > beta ? alpha : beta;
+            const real small = alpha > beta ? beta : alpha;
+            const ratio = small / large;
+            const sum = 1 + ratio;
+            // Work in units of the larger shape. The shifted numerator
+            // and its complement then share a denominator of 1 + ratio.
+            const rootTotal = large < 1 ? sqrt(1 + small + large) :
+                sqrt(large) * sqrt(sum + 1 / large);
+            const z = normalInvCDF(cast(real) p);
+            if (ratio < real.min_normal && large >= 1)
+            {
+                // The scaled mean and shift can each round to zero while
+                // their sum is representable. Combine them in shape units.
+                const offset = z * sqrt(small) * (sqrt(large) / rootTotal);
+                const near = (alpha < beta ? small + offset : small - offset) / large;
+                return cast(T) clamp(alpha < beta ? near : 1 - near, 0.0L, 1.0L);
+            }
+            const shift = (z * sqrt(small) / sqrt(large)) / rootTotal;
+            const lower = alpha / large + shift;
+            const upper = beta / large - shift;
+            const x = lower <= upper ? lower / sum : 1 - upper / sum;
+            return cast(T) clamp(x, 0.0L, 1.0L);
+        }
+    }
+}
+
+/// ditto
+template betaInvCDF(string algorithm)
+{
+    alias betaInvCDF = .betaInvCDF!(__traits(getMember, BetaAlgo, algorithm));
+}
+
+///
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.math.common : approxEqual;
+    // Beta(4, 4) has mean 1/2 and standard deviation 1/6.
+    assert(betaInvCDF!"approxNormal"(0.975, 4.0, 4.0).approxEqual(0.826660664090009));
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.math : fabs, sqrt;
+    import std.meta : AliasSeq;
+    alias inverse = betaInvCDF!(BetaAlgo.approxNormal);
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        static assert(is(typeof(inverse(T(0.5), T(2), T(3))) == T));
+        assert(inverse(T(0), T(4), T(4)) == 0 && inverse(T(1), T(4), T(4)) == 1);
+        assert(inverse(T(0.01), T(1), T(1)) == 0 && inverse(T(0.99), T(1), T(1)) == 1);
+        assert(inverse(T(0.5), T(64), T(192)) == T(0.25));
+        const x = inverse(T(0.25), T(0.25), T(0.75));
+        // Standard normal lower quartile, evaluated independently.
+        const expected = 0.25L - 0.67448975019608174320L * sqrt(3.0L / 32);
+        const tolerance = 8 * (T.epsilon + double.epsilon);
+        assert(fabs(x - expected) <= tolerance);
+        assert(fabs(inverse(T(0.75), T(0.75), T(0.25)) - (1 - expected)) <= tolerance);
+        assert(fabs(betaCDF!"approxNormal"(x, T(0.25), T(0.75)) - 0.25L) <= tolerance);
+        assert(betaInvCDF!"direct"(T(0.5), T(2), T(2)) == betaInvCDF(T(0.5), T(2), T(2)));
+    }}
+    assert(inverse(0.5L, real.max, real.max) == 0.5L);
+    // With a=1/4 and b near real.max the variance underflows, but both
+    // the mean and the positive displacement remain observable in x*b.
+    // Half a subnormal spacing plus a positive shift must round up.
+    import std.math : ldexp, nextUp;
+    const least = nextUp(0.0L);
+    const large = ldexp(1.0L, real.max_exp - 1);
+    const small = (large * least) / 2;
+    assert(inverse(0.5L + sqrt(small) / 8, small, large) == least);
+    const scaled = inverse(0.75L, 0.25L, real.max) * real.max;
+    assert(fabs(scaled - (0.25L + 0.67448975019608174320L / 2)) < 8 * double.epsilon);
+}
+
+/++
 Computes the beta quantile using guarded extended precision.
 
 Params:
@@ -1100,6 +1455,95 @@ unittest
                 64 * T.epsilon, T(0)));
         }
     }}
+}
+
+/++
+Evaluates the beta log-density with the selected algorithm. For interior
+observations, $(D approxNormal) uses the normal distribution with the same
+mean and variance. Accuracy is best near the center when both shapes are large.
+
+The arguments and result share the same native floating-point type.
+
+Params:
+    algorithm = $(D BetaAlgo.direct) or $(D BetaAlgo.approxNormal), also
+        accepted as $(D "direct") or $(D "approxNormal")
+    x = observation in the closed unit interval
+    alpha = finite positive lower-endpoint shape
+    beta = finite positive upper-endpoint shape
+
+Returns:
+    The log-density as $(D T). At zero and one both algorithms return the
+    beta endpoint value, which can differ from the interior approximation's limit.
++/
+template betaLPDF(BetaAlgo algorithm)
+{
+    @safe pure nothrow @nogc
+    T betaLPDF(T)(T x, T alpha, T beta)
+        if (isFloatingPoint!T)
+        in (x >= 0 && x <= 1)
+        in (alpha > 0 && alpha < T.infinity && beta > 0 && beta < T.infinity)
+    {
+        static if (algorithm == BetaAlgo.direct)
+            return .betaLPDF!T(x, alpha, beta);
+        else
+        {
+            static assert(algorithm == BetaAlgo.approxNormal);
+            import std.math : log;
+            if (x == 0 || x == 1) return log(.betaPDF!T(x, alpha, beta));
+            return cast(T) betaNormalLogDensity(x, alpha, beta);
+        }
+    }
+}
+
+/// ditto
+template betaLPDF(string algorithm)
+{
+    alias betaLPDF = .betaLPDF!(__traits(getMember, BetaAlgo, algorithm));
+}
+
+///
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.math.common : approxEqual;
+    // Beta(4, 4) has mean 1/2 and standard deviation 1/6.
+    assert(betaLPDF!"approxNormal"(0.5, 4.0, 4.0).approxEqual(0.8728209360233823));
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.distribution.normal : normalLPDF;
+    import std.math : fabs, log, sqrt;
+    import std.meta : AliasSeq;
+    alias pdf = betaPDF!(BetaAlgo.approxNormal);
+    alias lpdf = betaLPDF!(BetaAlgo.approxNormal);
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        static assert(is(typeof(pdf(T(0), T(1), T(1))) == T));
+        static assert(is(typeof(lpdf(T(0), T(1), T(1))) == T));
+        foreach (shape; [T(0.5), T(1), T(2)])
+        {
+            const density = betaPDF(T(0), shape, T(4));
+            assert(pdf(T(0), shape, T(4)) == density && pdf(T(1), T(4), shape) == density);
+            assert(lpdf(T(0), shape, T(4)) == log(density) && lpdf(T(1), T(4), shape) == log(density));
+        }
+        // Beta(1/4, 3/4) has variance 3/32. Check the interior away from the mode.
+        const expected = normalLPDF(0.5L, 0.25L, sqrt(3.0L / 32));
+        assert(fabs(lpdf(T(0.5), T(0.25), T(0.75)) - expected) <= 4 * T.epsilon);
+        assert(betaPDF!"direct"(T(0.5), T(2), T(3)) == betaPDF(T(0.5), T(2), T(3)));
+        assert(betaLPDF!"direct"(T(0.5), T(2), T(3)) == betaLPDF(T(0.5), T(2), T(3)));
+    }}
+    assert(pdf(0.75L, 100000.0L, 100000.0L) == 0);
+    const far = lpdf(0.75L, 100000.0L, 100000.0L);
+    assert(far > -real.infinity && far < -20000);
+    // At x=1/b, a=1/4 and b=real.max, the standardized distance rounds
+    // close to 1.5 while the variance is too small to represent.
+    const b = real.max;
+    const expected = normalLPDF(1.5L) + log(b) + log(2.0L);
+    assert(fabs(lpdf(1 / b, 0.25L, b) - expected) <= 4 * real.epsilon * expected);
+    const peak = lpdf(0.5L, real.max, real.max);
+    assert(peak > 0 && peak < real.infinity);
 }
 
 /++
