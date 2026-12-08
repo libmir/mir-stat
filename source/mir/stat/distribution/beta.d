@@ -28,6 +28,15 @@ import mir.stat.distribution.internal.beta_large_shape: betaLargeShapeLPDF, beta
 import mir.stat.distribution.internal.fp_location_scale: position;
 import mir.internal.utility: isFloatingPoint;
 
+/// Algorithm for native beta CDF and CCDF evaluations.
+enum BetaAlgo
+{
+    /// Evaluate the beta tail using the default implementation.
+    direct,
+    /// Use a normal distribution with the beta mean and variance.
+    approxNormal,
+}
+
 /++
 Computes the beta probability density function (PDF).
 
@@ -246,6 +255,33 @@ private real unitShapeBetaTail(bool upper)(real x, real a, real b)
     return upper == (a == 1) ? exp(logPower) : -expm1(logPower);
 }
 
+// Standardize without forming a*b, a+b, or a rounded mean. For a very
+// narrow distribution, rounding the mean first can move a tail by O(1).
+private real betaNormalScore(real x, real a, real b) @safe pure nothrow @nogc
+{
+    import std.math : frexp, ldexp, sqrt;
+    import mir.stat.distribution.internal.beta_large_shape : betaScaledDisplacement;
+    const small = a < b ? a : b;
+    const large = a < b ? b : a;
+    if (large < 1)
+    {
+        const ratio = sqrt(a) / sqrt(b);
+        return (x / ratio - (1 - x) * ratio) * sqrt(1 + a + b);
+    }
+    real displacement;
+    if (small < 1)
+        displacement = x * b - (1 - x) * a;
+    else
+    {
+        int exponent;
+        frexp(large, exponent);
+        const scaled = betaScaledDisplacement(x, ldexp(a, -exponent), ldexp(b, -exponent));
+        if (scaled == 0) return 0;
+        displacement = -ldexp(scaled, exponent);
+    }
+    return displacement / sqrt(small) * sqrt(1 + small / large + 1 / large);
+}
+
 /++
 Computes the beta cumulative distribution function (CDF).
 
@@ -307,6 +343,61 @@ unittest
     assert(0.5.betaCDF(1, 1).approxEqual(0.5));
     assert(0.75.betaCDF(1, 2).approxEqual(0.9375));
     assert(0.25.betaCDF(0.5, 4).approxEqual(0.8588867));
+}
+
+/++
+Evaluates the lower beta tail with the selected algorithm. The normal
+approximation matches the beta mean and variance. It is most useful near
+the center when both shapes are large. Skew and small tail probabilities
+can give substantial relative errors.
+
+The arguments and result share the same native floating-point type.
+
+Params:
+    algorithm = $(D BetaAlgo.direct) for the usual beta calculation or
+        $(D BetaAlgo.approxNormal) for the normal approximation. The
+        corresponding strings $(D "direct") and $(D "approxNormal") are also accepted.
+    x = observation in the closed unit interval
+    alpha = finite positive lower-endpoint shape
+    beta = finite positive upper-endpoint shape
+
+Returns:
+    The lower probability $(D P(X <= x)) as $(D T), with exact endpoint
+    results of 0 at zero and 1 at one.
++/
+template betaCDF(BetaAlgo algorithm)
+{
+    @safe pure nothrow @nogc
+    T betaCDF(T)(T x, T alpha, T beta)
+        if (isFloatingPoint!T)
+        in (x >= 0 && x <= 1)
+        in (alpha > 0 && alpha < T.infinity && beta > 0 && beta < T.infinity)
+    {
+        static if (algorithm == BetaAlgo.direct)
+            return .betaCDF!T(x, alpha, beta);
+        else
+        {
+            static assert(algorithm == BetaAlgo.approxNormal);
+            import mir.stat.distribution.normal : normalCDF;
+            if (x == 0) return 0;
+            if (x == 1) return 1;
+            return cast(T) normalCDF(betaNormalScore(x, alpha, beta));
+        }
+    }
+}
+
+/// ditto
+template betaCDF(string algorithm)
+{
+    alias betaCDF = .betaCDF!(__traits(getMember, BetaAlgo, algorithm));
+}
+
+///
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    assert(betaCDF!"approxNormal"(0.5, 100.0, 100.0) == 0.5);
+    assert(betaCDF!(BetaAlgo.direct)(0.25, 2.0, 3.0) == betaCDF(0.25, 2.0, 3.0));
 }
 
 /++
@@ -427,6 +518,87 @@ unittest
     assert(0.5.betaCCDF(1, 1).approxEqual(0.5));
     assert(0.75.betaCCDF(1, 2).approxEqual(0.0625));
     assert(0.25.betaCCDF(0.5, 4).approxEqual(0.1411133));
+}
+
+/++
+Evaluates the upper beta tail with the selected algorithm. The normal
+approximation matches the beta mean and variance. It is most useful near
+the center when both shapes are large. Skew and small tail probabilities
+can give substantial relative errors.
+
+The arguments and result share the same native floating-point type.
+
+Params:
+    algorithm = $(D BetaAlgo.direct) for the usual beta calculation or
+        $(D BetaAlgo.approxNormal) for the normal approximation. The
+        corresponding strings $(D "direct") and $(D "approxNormal") are also accepted.
+    x = observation in the closed unit interval
+    alpha = finite positive lower-endpoint shape
+    beta = finite positive upper-endpoint shape
+
+Returns:
+    The upper probability $(D P(X > x)) as $(D T), with exact endpoint
+    results of 1 at zero and 0 at one.
++/
+template betaCCDF(BetaAlgo algorithm)
+{
+    @safe pure nothrow @nogc
+    T betaCCDF(T)(T x, T alpha, T beta)
+        if (isFloatingPoint!T)
+        in (x >= 0 && x <= 1)
+        in (alpha > 0 && alpha < T.infinity && beta > 0 && beta < T.infinity)
+    {
+        static if (algorithm == BetaAlgo.direct)
+            return .betaCCDF!T(x, alpha, beta);
+        else
+        {
+            static assert(algorithm == BetaAlgo.approxNormal);
+            import mir.stat.distribution.normal : normalCCDF;
+            if (x == 0) return 1;
+            if (x == 1) return 0;
+            return cast(T) normalCCDF(betaNormalScore(x, alpha, beta));
+        }
+    }
+}
+
+/// ditto
+template betaCCDF(string algorithm)
+{
+    alias betaCCDF = .betaCCDF!(__traits(getMember, BetaAlgo, algorithm));
+}
+
+///
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    assert(betaCCDF!"approxNormal"(0.5, 100.0, 100.0) == 0.5);
+    assert(betaCCDF!(BetaAlgo.direct)(0.25, 2.0, 3.0) == betaCCDF(0.25, 2.0, 3.0));
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.distribution.normal : normalCDF;
+    import std.math : fabs, nextUp, sqrt;
+    import std.meta : AliasSeq;
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        alias lower = betaCDF!(BetaAlgo.approxNormal);
+        alias upper = betaCCDF!"approxNormal";
+        static assert(is(typeof(lower(T(0), T(2), T(3))) == T));
+        assert(lower(T(0), T(2), T(3)) == 0 && upper(T(0), T(2), T(3)) == 1);
+        assert(lower(T(1), T(2), T(3)) == 1 && upper(T(1), T(2), T(3)) == 0);
+        assert(lower(T(0.25), T(64), T(192)) == T(0.5));
+        // Beta(1/4, 3/4) has mean 1/4 and variance 3/32.
+        assert(fabs(lower(T(0.5), T(0.25), T(0.75)) -
+            normalCDF(1 / sqrt(1.5L))) <= T.epsilon);
+        assert(upper(T(0.75), T(256), T(256)) > 0);
+        assert(lower(T(0.75), T(256), T(256)) == 1);
+    }}
+    assert(betaCDF!"approxNormal"(0.5L, real.max, real.max) == 0.5L);
+    assert(betaCCDF!"approxNormal"(nextUp(0.5L), real.max, real.max) == 0);
+    assert(betaCDF!"approxNormal"(0.5L, 0.5L, 1.5L) ==
+        betaCCDF!"approxNormal"(0.5L, 1.5L, 0.5L));
 }
 
 // Public large-shape CDF and CCDF regressions. The numerical references

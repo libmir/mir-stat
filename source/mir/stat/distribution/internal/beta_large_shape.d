@@ -404,7 +404,7 @@ real betaProductError(real a, real b, real product)
 // Return scaledA*(1-x) - scaledB*x in the caller's power-of-two scale.
 // x and the scaled shapes are in [0,1]. For x >= 1/2, 1-x is exact.
 // Keep the low parts of the products and of 1-x when the leading terms cancel.
-private @safe pure nothrow @nogc
+package(mir.stat.distribution) @safe pure nothrow @nogc
 real betaScaledDisplacement(real x, real scaledA, real scaledB)
 {
     const q = 1 - x;
