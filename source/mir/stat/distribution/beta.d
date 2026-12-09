@@ -37,6 +37,8 @@ enum BetaAlgo
     approxNormal,
     /// Wise (1960), equation (4), for finite shapes of at least two.
     wise,
+    /// Peizer and Pratt (1968), for native beta tails with both shapes at least one.
+    peizerPratt,
 }
 
 /++
@@ -408,6 +410,62 @@ private struct WiseBeta
     }
 }
 
+// One contribution to the squared scale in Peizer and Pratt's normal score.
+// With r = shape / expected, this is 2*(r*log(r)-r+1)/(r-1)^2 / expected.
+private real peizerPrattScaleTerm(real shape, real n, real x) @safe pure nothrow @nogc
+{
+    import std.math : fabs, log;
+    const expected = n * x;
+    if (shape > 2 * expected)
+    {
+        const inverse = expected / shape;
+        // A subnormal product can lose a large fraction of n*x before
+        // taking the log. Both factors still carry their full information.
+        const logRatio = expected < real.min_normal ? (log(shape) - log(n)) - log(x) :
+            inverse > real.min_normal ? -log(inverse) : log(shape) - log(expected);
+        const diff = 1 - inverse;
+        return (2 * (logRatio - diff) / (diff * diff)) / shape;
+    }
+    const r = shape / expected;
+    const d = r - 1;
+    if (fabs(d) < 0.125L)
+    {
+        // Taylor series at r=1, including its removable singularity.
+        real sum = 1, power = 2;
+        for (int k = 1; ; ++k)
+        {
+            power *= -d;
+            const next = sum + power / ((k + 1) * (k + 2));
+            if (next == sum) return sum / expected;
+            sum = next;
+        }
+    }
+    return 2 * ((r == 0 ? 0 : r * log(r)) - d) / (d * d) / expected;
+}
+
+private real peizerPrattScore(real x, real a, real b) @safe pure nothrow @nogc
+{
+    import std.math : frexp, ldexp, sqrt;
+    import mir.stat.distribution.internal.beta_large_shape : betaScaledDisplacement;
+    const y = 1 - x;
+    const large = a > b ? a : b;
+    int exponent;
+    frexp(large, exponent);
+    const sa = ldexp(a, -exponent), sb = ldexp(b, -exponent);
+    const displacement = sa < real.min_normal || sb < real.min_normal ?
+        x * b - y * a : -ldexp(betaScaledDisplacement(x, sa, sb), exponent);
+    const invTotal = (1 / large) / (a / large + b / large);
+    const offset = (y - x) / 3 + 0.02L * (x / b - y / a + (x - 0.5L) * invTotal);
+    // Evaluate with half shapes if a+b-1 exceeds the native range.
+    const h = a + (b - 1);
+    const half = h == real.infinity;
+    const n = half ? a / 2 + b / 2 : h;
+    const factor = half ? 0.5L : 1.0L;
+    const left = peizerPrattScaleTerm((a - 0.5L) * factor, n, x);
+    const right = peizerPrattScaleTerm((b - 0.5L) * factor, n, y);
+    return (displacement + offset) * sqrt(((left + right) * factor) / (1 + factor / (6 * n)));
+}
+
 // Standardize without forming a*b, a+b, or a rounded mean. For a very
 // narrow distribution, rounding the mean first can move a tail by O(1).
 private real betaNormalScore(real x, real a, real b) @safe pure nothrow @nogc
@@ -525,12 +583,17 @@ from 0.05 to 0.95. For large equal shapes it can lose accuracy even at
 the median: at $(D x = 0.5) and $(D alpha = beta = 1_000_000), Wise gives
 about 0.113 while the beta CDF is 0.5.
 
+$(D peizerPratt) uses the corrected normal score of
+$(LINK2 https://doi.org/10.1080/01621459.1968.10480938, Peizer and Pratt 1968)
+with the 0.02 correction. Both shapes must be at least one. This tail
+approximation is intended for large shapes.
+
 The arguments and result share the same native floating-point type.
 
 Params:
     algorithm = $(D BetaAlgo.direct) for the usual beta calculation or
         $(D BetaAlgo.approxNormal) for the normal approximation. The
-        string names are also accepted, including $(D "wise") for Wise's approximation.
+        names $(D "direct"), $(D "approxNormal"), $(D "wise"), and $(D "peizerPratt") are also accepted.
     x = observation in the closed unit interval
     alpha = finite positive lower-endpoint shape
     beta = finite positive upper-endpoint shape
@@ -547,6 +610,7 @@ template betaCDF(BetaAlgo algorithm)
         in (x >= 0 && x <= 1)
         in (alpha > 0 && alpha < T.infinity && beta > 0 && beta < T.infinity)
         in (algorithm != BetaAlgo.wise || (alpha >= 2 && beta >= 2))
+        in (algorithm != BetaAlgo.peizerPratt || (alpha >= 1 && beta >= 1))
     {
         static if (algorithm == BetaAlgo.direct)
             return .betaCDF!T(x, alpha, beta);
@@ -561,6 +625,8 @@ template betaCDF(BetaAlgo algorithm)
                 const y = fit.score(x, fit.logCoordinate(x));
                 return cast(T) normalCDF(fit.reflected ? y : -y);
             }
+            else static if (algorithm == BetaAlgo.peizerPratt)
+                return cast(T) normalCDF(peizerPrattScore(x, alpha, beta));
             else
             {
                 static assert(algorithm == BetaAlgo.approxNormal);
@@ -716,12 +782,17 @@ from 0.05 to 0.95. For large equal shapes it can lose accuracy even at
 the median: at $(D x = 0.5) and $(D alpha = beta = 1_000_000), the Wise
 upper tail is about 0.887 while the beta upper tail is 0.5.
 
+$(D peizerPratt) uses the corrected normal score of
+$(LINK2 https://doi.org/10.1080/01621459.1968.10480938, Peizer and Pratt 1968)
+with the 0.02 correction. Both shapes must be at least one. This tail
+approximation is intended for large shapes.
+
 The arguments and result share the same native floating-point type.
 
 Params:
     algorithm = $(D BetaAlgo.direct) for the usual beta calculation or
         $(D BetaAlgo.approxNormal) for the normal approximation. The
-        string names are also accepted, including $(D "wise") for Wise's approximation.
+        names $(D "direct"), $(D "approxNormal"), $(D "wise"), and $(D "peizerPratt") are also accepted.
     x = observation in the closed unit interval
     alpha = finite positive lower-endpoint shape
     beta = finite positive upper-endpoint shape
@@ -738,6 +809,7 @@ template betaCCDF(BetaAlgo algorithm)
         in (x >= 0 && x <= 1)
         in (alpha > 0 && alpha < T.infinity && beta > 0 && beta < T.infinity)
         in (algorithm != BetaAlgo.wise || (alpha >= 2 && beta >= 2))
+        in (algorithm != BetaAlgo.peizerPratt || (alpha >= 1 && beta >= 1))
     {
         static if (algorithm == BetaAlgo.direct)
             return .betaCCDF!T(x, alpha, beta);
@@ -752,6 +824,8 @@ template betaCCDF(BetaAlgo algorithm)
                 const y = fit.score(x, fit.logCoordinate(x));
                 return cast(T) normalCCDF(fit.reflected ? y : -y);
             }
+            else static if (algorithm == BetaAlgo.peizerPratt)
+                return cast(T) normalCCDF(peizerPrattScore(x, alpha, beta));
             else
             {
                 static assert(algorithm == BetaAlgo.approxNormal);
@@ -803,6 +877,39 @@ version(mir_stat_test)
 
 // Table 2 reports the reference CDF and approximation error separately,
 // each rounded to four decimal places. Allow their combined rounding.
+///
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.math : fabs;
+    // The exact upper probability for Beta(120,100) is about 0.05104232.
+    assert(fabs(betaCCDF!"peizerPratt"(0.6, 120, 100) - 0.05104232) < 3e-7);
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.math : fabs, nextUp;
+    alias lower = betaCDF!(BetaAlgo.peizerPratt);
+    alias upper = betaCCDF!"peizerPratt";
+    static assert(is(typeof(lower(0.5f, 2, 2)) == float));
+    assert(lower(0.0, 1, 4) == 0 && upper(0.0, 1, 4) == 1);
+    assert(lower(1.0, 4, 1) == 1 && upper(1.0, 4, 1) == 0);
+    // Independent evaluations of the corrected normal score.
+    assert(fabs(lower(0.45, 100, 100) - 0.0783878833611795) < 2e-15);
+    assert(fabs(lower(0.125, 4, 20) - 0.3225542907500476) < 2e-15);
+    assert(lower(0.125, 4, 20) == upper(0.875, 20, 4));
+    // The lower probability rounds to one while the upper tail is representable.
+    assert(fabs(upper(0.8, 100, 100) / 1.9396538170085764e-21 - 1) < 5e-14);
+    assert(lower(0.5L, real.max, real.max) == 0.5L);
+    assert(lower(nextUp(0.5L), real.max, real.max) == 1);
+    // At the smallest binary64 x, n*x rounds up for b=1.5 and down
+    // for b=1.25. The published score gives normal, nonzero tails.
+    const least = nextUp(0.0);
+    assert(fabs(lower(least, 1, 1.5) / 1.4363153885770915e-279 - 1) < 1e-12);
+    assert(fabs(lower(least, 1, 1.25) / 1.4382694297580206e-274 - 1) < 1e-12);
+}
+
 version(mir_stat_test)
 @safe nothrow @nogc unittest
 {
