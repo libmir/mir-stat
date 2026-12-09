@@ -1364,11 +1364,14 @@ probabilities, $(D approxNormal) takes the quantile of the normal
 distribution with the beta mean and variance and clamps it to the unit
 interval. Accuracy is best near the center when both shapes are large.
 
+$(D wise) inverts equation (4) used by $(LREF betaCDF) for shapes of at
+least two. An interior probability beyond the range of the transformed
+normal coordinate maps to the nearest beta endpoint.
+
 The arguments and result share the same native floating-point type.
 
 Params:
-    algorithm = $(D BetaAlgo.direct) or $(D BetaAlgo.approxNormal), also
-        accepted as $(D "direct") or $(D "approxNormal")
+    algorithm = $(D direct), $(D approxNormal), or $(D wise), as a $(D BetaAlgo) or string
     p = cumulative probability in the closed unit interval
     alpha = finite positive lower-endpoint shape
     beta = finite positive upper-endpoint shape
@@ -1385,9 +1388,24 @@ template betaInvCDF(BetaAlgo algorithm)
         if (isFloatingPoint!T)
         in (p >= 0 && p <= 1)
         in (alpha > 0 && alpha < T.infinity && beta > 0 && beta < T.infinity)
+        in (algorithm != BetaAlgo.wise || (alpha >= 2 && beta >= 2))
     {
         static if (algorithm == BetaAlgo.direct)
             return .betaInvCDF!T(p, alpha, beta);
+        else static if (algorithm == BetaAlgo.wise)
+        {
+            import mir.stat.distribution.normal : normalInvCDF;
+            import std.math : exp, expm1;
+
+            if (p == 0) return 0;
+            if (p == 1) return 1;
+            const fit = WiseBeta(alpha, beta);
+            const z = normalInvCDF(cast(real) p);
+            const root = 1 + ((fit.reflected ? z : -z) / (3 * fit.rootQ) - fit.correction);
+            if (root <= 0) return fit.reflected ? 0 : 1;
+            const t = fit.scale * (root * root * root);
+            return cast(T)(fit.reflected ? -expm1(-t) : exp(-t));
+        }
         else
         {
             static assert(algorithm == BetaAlgo.approxNormal);
@@ -1471,6 +1489,33 @@ version(mir_stat_test)
     assert(inverse(0.5L + sqrt(small) / 8, small, large) == least);
     const scaled = inverse(0.75L, 0.25L, real.max) * real.max;
     assert(fabs(scaled - (0.25L + 0.67448975019608174320L / 2)) < 8 * double.epsilon);
+}
+
+///
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.math.common : approxEqual;
+    // Invert the Table 2 approximation at x = 0.68, p = 12, q = 2.
+    assert(betaInvCDF!"wise"(0.04655522274407165, 12, 2).approxEqual(0.68));
+}
+
+version(mir_stat_test)
+@safe nothrow @nogc unittest
+{
+    import std.math : fabs;
+    alias inverse = betaInvCDF!(BetaAlgo.wise);
+    assert(inverse(0.0f, 2, 5) == 0 && inverse(1.0f, 5, 2) == 1);
+    assert(inverse(1e-8, 2, 5) == 0 && inverse(1 - 1e-8, 5, 2) == 1);
+    foreach (p; [0.05L, 0.25L, 0.5L, 0.75L, 0.95L])
+    {
+        const x = inverse(p, 12, 2);
+        assert(fabs(betaCDF!"wise"(x, 12, 2) - p) < 8 * double.epsilon);
+        assert(fabs(inverse(1 - p, 2, 12) - (1 - x)) < 8 * double.epsilon);
+    }
+    // The reflected quantile survives even when exp(-t) rounds to one.
+    const tiny = inverse(0.5, 2, 1e100);
+    assert(tiny > 0 && fabs(betaCDF!"wise"(tiny, 2, 1e100) - 0.5) < 8 * double.epsilon);
 }
 
 /++
