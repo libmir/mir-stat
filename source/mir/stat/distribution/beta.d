@@ -1757,7 +1757,8 @@ version(mir_stat_test)
         {
             const density = betaPDF(T(0), shape, T(4));
             assert(pdf(T(0), shape, T(4)) == density && pdf(T(1), T(4), shape) == density);
-            assert(lpdf(T(0), shape, T(4)) == log(density) && lpdf(T(1), T(4), shape) == log(density));
+            const T logDensity = log(density);
+            assert(lpdf(T(0), shape, T(4)) == logDensity && lpdf(T(1), T(4), shape) == logDensity);
         }
         // Beta(1/4, 3/4) has variance 3/32. Check the interior away from the mode.
         const expected = normalLPDF(0.5L, 0.25L, sqrt(3.0L / 32));
