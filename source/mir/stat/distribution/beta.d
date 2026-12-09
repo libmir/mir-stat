@@ -37,7 +37,7 @@ enum BetaAlgo
     approxNormal,
     /// Wise (1960), equation (4), for finite shapes of at least two.
     wise,
-    /// Peizer and Pratt (1968), for native beta tails with both shapes at least one.
+    /// Peizer and Pratt (1968), for finite shapes of at least one.
     peizerPratt,
 }
 
@@ -463,17 +463,27 @@ private real peizerPrattScaleDerivative(real shape, real difference) @safe pure 
     }
 }
 
-private real peizerPrattAt(bool logDensity = false)(real x, real a, real b) @safe pure nothrow @nogc
+private real peizerPrattAt(bool logDensity = false, bool halfStep = false)(real x, real a, real b) @safe pure nothrow @nogc
 {
     import std.math : frexp, ldexp, sqrt;
     import mir.stat.distribution.internal.beta_large_shape : betaScaledDisplacement;
     const y = 1 - x;
     const large = a > b ? a : b;
-    int exponent;
-    frexp(large, exponent);
-    const sa = ldexp(a, -exponent), sb = ldexp(b, -exponent);
-    const displacement = sa < real.min_normal || sb < real.min_normal ?
-        x * b - y * a : -ldexp(betaScaledDisplacement(x, sa, sb), exponent);
+    real displacement;
+    static if (halfStep)
+    {
+        // x holds the smallest positive real. At x/2 the complement
+        // rounds to one; halve the shapes before multiplying by x.
+        displacement = (x * (b / 2) + x * (a / 2)) - a;
+    }
+    else
+    {
+        int exponent;
+        frexp(large, exponent);
+        const sa = ldexp(a, -exponent), sb = ldexp(b, -exponent);
+        displacement = sa < real.min_normal || sb < real.min_normal ?
+            x * b - y * a : -ldexp(betaScaledDisplacement(x, sa, sb), exponent);
+    }
     const invTotal = (1 / large) / (a / large + b / large);
     const offset = (y - x) / 3 + 0.02L * (x / b - y / a + (x - 0.5L) * invTotal);
     // Evaluate with half shapes if a+b-1 exceeds the native range.
@@ -481,7 +491,7 @@ private real peizerPrattAt(bool logDensity = false)(real x, real a, real b) @saf
     const half = h == real.infinity;
     const n = half ? a / 2 + b / 2 : h;
     const factor = half ? 0.5L : 1.0L;
-    const left = peizerPrattScaleTerm((a - 0.5L) * factor, n, x);
+    const left = peizerPrattScaleTerm((a - 0.5L) * factor, halfStep ? n / 2 : n, x);
     const right = peizerPrattScaleTerm((b - 0.5L) * factor, n, y);
     const correction = 1 / (1 + (factor / 6) / n);
     const scale = sqrt(((left + right) * factor) * correction);
@@ -516,6 +526,28 @@ private real peizerPrattAt(bool logDensity = false)(real x, real a, real b) @saf
         }
         return normalLPDF(score) + logSlope;
     }
+}
+
+// Work on the half containing the solution (after reflection if needed).
+// Compare normal scores, so small tail probabilities never require 1-p.
+private real peizerPrattInverseHalf(real target, real a, real b, real middle)
+    @safe pure nothrow @nogc
+{
+    import std.math : fabs, nextUp;
+    import std.numeric : findRoot;
+    const smallest = nextUp(0.0L);
+    real residual(real x) { return peizerPrattAt(x, a, b) - target; }
+    const low = residual(smallest);
+    if (low == 0) return smallest;
+    if (low > 0)
+    {
+        // Round between zero and the smallest real at the half-unit
+        // score. An exact midpoint rounds to the even endpoint, zero.
+        const midpoint = peizerPrattAt!(false, true)(smallest, a, b);
+        return target > midpoint ? smallest : 0;
+    }
+    const bracket = findRoot(&residual, smallest, 0.5L, low, middle - target);
+    return fabs(bracket[2]) <= fabs(bracket[3]) ? bracket[0] : bracket[1];
 }
 
 // Standardize without forming a*b, a+b, or a rounded mean. For a very
@@ -1527,10 +1559,13 @@ $(D wise) inverts equation (4) used by $(LREF betaCDF) for shapes of at
 least two. An interior probability beyond the range of the transformed
 normal coordinate maps to the nearest beta endpoint.
 
+$(D peizerPratt) numerically inverts the normal score used by $(LREF betaCDF)
+for shapes of at least one.
+
 The arguments and result share the same native floating-point type.
 
 Params:
-    algorithm = $(D direct), $(D approxNormal), or $(D wise), as a $(D BetaAlgo) or string
+    algorithm = $(D direct), $(D approxNormal), $(D wise), or $(D peizerPratt), as a $(D BetaAlgo) or string
     p = cumulative probability in the closed unit interval
     alpha = finite positive lower-endpoint shape
     beta = finite positive upper-endpoint shape
@@ -1548,9 +1583,21 @@ template betaInvCDF(BetaAlgo algorithm)
         in (p >= 0 && p <= 1)
         in (alpha > 0 && alpha < T.infinity && beta > 0 && beta < T.infinity)
         in (algorithm != BetaAlgo.wise || (alpha >= 2 && beta >= 2))
+        in (algorithm != BetaAlgo.peizerPratt || (alpha >= 1 && beta >= 1))
     {
         static if (algorithm == BetaAlgo.direct)
             return .betaInvCDF!T(p, alpha, beta);
+        else static if (algorithm == BetaAlgo.peizerPratt)
+        {
+            import mir.stat.distribution.normal : normalInvCDF;
+            if (p == 0 || p == 1) return p;
+            const target = normalInvCDF(cast(real) p);
+            const middle = peizerPrattAt(0.5L, alpha, beta);
+            if (target == middle) return T(0.5);
+            if (target < middle)
+                return cast(T) peizerPrattInverseHalf(target, alpha, beta, middle);
+            return cast(T)(1 - peizerPrattInverseHalf(-target, beta, alpha, -middle));
+        }
         else static if (algorithm == BetaAlgo.wise)
         {
             import mir.stat.distribution.normal : normalInvCDF;
@@ -1657,6 +1704,34 @@ version(mir_stat_test)
     import mir.math.common : approxEqual;
     // Invert the Table 2 approximation at x = 0.68, p = 12, q = 2.
     assert(betaInvCDF!"wise"(0.04655522274407165, 12, 2).approxEqual(0.68));
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.math : fabs, nextDown;
+    alias inverse = betaInvCDF!"peizerPratt";
+    alias lower = betaCDF!(BetaAlgo.peizerPratt);
+    alias upper = betaCCDF!(BetaAlgo.peizerPratt);
+    assert(inverse(0.0, 1, 2) == 0 && inverse(1.0, 2, 1) == 1);
+    assert(inverse(0.5f, 4, 4) == 0.5f);
+    assert(fabs(inverse(0.3225542907500476, 4, 20) - 0.125) < 1e-15);
+    foreach (p; [1e-200, 1e-20, 0.05, 0.5, 0.9, nextDown(1.0)])
+    {
+        const x = inverse(p, 4, 20);
+        assert(x > 0 && x < 1);
+        if (p <= 0.5) assert(fabs(lower(x, 4, 20) / p - 1) < 5e-12);
+        else assert(fabs(upper(x, 4, 20) / (1 - p) - 1) < 5e-13);
+    }
+    // For equal unit shapes these probabilities put the quantile below
+    // half a binary64 subnormal unit and at about three quarters of it.
+    import std.math : nextUp;
+    assert(inverse(1e-267, 1, 1) == 0);
+    assert(inverse(1.9916718469472825e-267, 1, 1) == nextUp(0.0));
+    const tiny = inverse(0.5, 2, 1e250);
+    assert(tiny > 0 && fabs(lower(tiny, 2, 1e250) - 0.5) < 2e-14);
+    assert(inverse(0.5, 1e250, 2) == 1);
+    assert(inverse(0.75L, real.max, real.max) == 0.5L);
 }
 
 version(mir_stat_test)
