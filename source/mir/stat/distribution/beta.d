@@ -182,36 +182,43 @@ unittest
 Evaluates the beta density with the selected algorithm. For interior
 observations, $(D approxNormal) uses the normal distribution with the same
 mean and variance. Accuracy is best near the center when both shapes are large.
+For $(D wise), both shapes must be at least two. The interior density is the
+derivative of Wise's approximate CDF in $(LREF betaCDF).
 
 The arguments and result share the same native floating-point type.
 
 Params:
-    algorithm = $(D BetaAlgo.direct) or $(D BetaAlgo.approxNormal), also
-        accepted as $(D "direct") or $(D "approxNormal")
+    algorithm = $(D direct), $(D approxNormal), or $(D wise), as a $(D BetaAlgo) or string
     x = observation in the closed unit interval
     alpha = finite positive lower-endpoint shape
     beta = finite positive upper-endpoint shape
 
 Returns:
-    The density as $(D T). At zero and one both algorithms return the
+    The density as $(D T). At zero and one all algorithms return the
     beta endpoint value, which can differ from the interior approximation's limit.
 +/
 template betaPDF(BetaAlgo algorithm)
 {
-    @safe pure nothrow @nogc
+    @safe nothrow @nogc
     T betaPDF(T)(T x, T alpha, T beta)
         if (isFloatingPoint!T)
         in (x >= 0 && x <= 1)
         in (alpha > 0 && alpha < T.infinity && beta > 0 && beta < T.infinity)
+        in (algorithm != BetaAlgo.wise || (alpha >= 2 && beta >= 2))
     {
         static if (algorithm == BetaAlgo.direct)
             return .betaPDF!T(x, alpha, beta);
         else
         {
-            static assert(algorithm == BetaAlgo.approxNormal);
             import std.math : exp;
             if (x == 0 || x == 1) return .betaPDF!T(x, alpha, beta);
-            return cast(T) exp(betaNormalLogDensity(x, alpha, beta));
+            static if (algorithm == BetaAlgo.wise)
+                return cast(T) exp(WiseBeta(alpha, beta).logDensity(x));
+            else
+            {
+                static assert(algorithm == BetaAlgo.approxNormal);
+                return cast(T) exp(betaNormalLogDensity(x, alpha, beta));
+            }
         }
     }
 }
@@ -389,6 +396,15 @@ private struct WiseBeta
             ratio > 0.5L && ratio < 2 ?
             ((t - scale) / scale) / (root * root + root + 1) : root - 1;
         return 3 * rootQ * (delta + correction);
+    }
+
+    real logDensity()(real x) const
+    {
+        import mir.stat.distribution.normal : normalLPDF;
+        import std.math : log;
+        const t = logCoordinate(x);
+        // |dy/dx| = sqrt(q) * exp(t) / (scale^(1/3) * t^(2/3)).
+        return normalLPDF(score(x, t)) + log(rootQ) + t - (log(scale) + 2 * log(t)) / 3;
     }
 }
 
@@ -1624,36 +1640,43 @@ unittest
 Evaluates the beta log-density with the selected algorithm. For interior
 observations, $(D approxNormal) uses the normal distribution with the same
 mean and variance. Accuracy is best near the center when both shapes are large.
+For $(D wise), both shapes must be at least two. The interior density is the
+derivative of Wise's approximate CDF in $(LREF betaCDF).
 
 The arguments and result share the same native floating-point type.
 
 Params:
-    algorithm = $(D BetaAlgo.direct) or $(D BetaAlgo.approxNormal), also
-        accepted as $(D "direct") or $(D "approxNormal")
+    algorithm = $(D direct), $(D approxNormal), or $(D wise), as a $(D BetaAlgo) or string
     x = observation in the closed unit interval
     alpha = finite positive lower-endpoint shape
     beta = finite positive upper-endpoint shape
 
 Returns:
-    The log-density as $(D T). At zero and one both algorithms return the
+    The log-density as $(D T). At zero and one all algorithms return the
     beta endpoint value, which can differ from the interior approximation's limit.
 +/
 template betaLPDF(BetaAlgo algorithm)
 {
-    @safe pure nothrow @nogc
+    @safe nothrow @nogc
     T betaLPDF(T)(T x, T alpha, T beta)
         if (isFloatingPoint!T)
         in (x >= 0 && x <= 1)
         in (alpha > 0 && alpha < T.infinity && beta > 0 && beta < T.infinity)
+        in (algorithm != BetaAlgo.wise || (alpha >= 2 && beta >= 2))
     {
         static if (algorithm == BetaAlgo.direct)
             return .betaLPDF!T(x, alpha, beta);
         else
         {
-            static assert(algorithm == BetaAlgo.approxNormal);
             import std.math : log;
             if (x == 0 || x == 1) return log(.betaPDF!T(x, alpha, beta));
-            return cast(T) betaNormalLogDensity(x, alpha, beta);
+            static if (algorithm == BetaAlgo.wise)
+                return cast(T) WiseBeta(alpha, beta).logDensity(x);
+            else
+            {
+                static assert(algorithm == BetaAlgo.approxNormal);
+                return cast(T) betaNormalLogDensity(x, alpha, beta);
+            }
         }
     }
 }
@@ -1707,6 +1730,27 @@ version(mir_stat_test)
     assert(fabs(lpdf(1 / b, 0.25L, b) - expected) <= 4 * real.epsilon * expected);
     const peak = lpdf(0.5L, real.max, real.max);
     assert(peak > 0 && peak < real.infinity);
+}
+
+version(mir_stat_test)
+@safe nothrow @nogc unittest
+{
+    import std.math : fabs;
+    alias pdf = betaPDF!"wise";
+    alias lpdf = betaLPDF!(BetaAlgo.wise);
+    // Differentiate equation (4) at the (12, 2) observation in Table 2.
+    assert(fabs(pdf(0.68, 12, 2) - 0.70402537742146) < 2e-14);
+    assert(fabs(lpdf(0.32, 2, 12) - (-0.35094087600012447)) < 2e-14);
+    const x = 0.68, h = 1e-6;
+    const slope = (betaCDF!"wise"(x + h, 12, 2) - betaCDF!"wise"(x - h, 12, 2)) / (2 * h);
+    assert(fabs(pdf(x, 12, 2) - slope) < 1e-9);
+    assert(pdf(0.0f, 2, 5) == 0 && pdf(1.0f, 2, 5) == 0);
+    assert(lpdf(0.0L, 5, 2) == -real.infinity && lpdf(1.0L, 5, 2) == -real.infinity);
+    assert(pdf(0.0001, 10000, 10000) == 0);
+    // The same equation (4) displacement enters the derivative.
+    assert(fabs(lpdf(0x1.00370a306e5f9p-1, 0x1p106, 0x1p106) - 36.81441441508152) < 2e-14);
+    const tail = lpdf(0.0001, 10000, 10000);
+    assert(tail > -double.infinity && tail < -1000);
 }
 
 /++
