@@ -35,6 +35,8 @@ enum BetaAlgo
     direct,
     /// Use a normal distribution with the beta mean and variance.
     approxNormal,
+    /// Wise (1960), equation (4), for finite shapes of at least two.
+    wise,
 }
 
 /++
@@ -180,36 +182,43 @@ unittest
 Evaluates the beta density with the selected algorithm. For interior
 observations, $(D approxNormal) uses the normal distribution with the same
 mean and variance. Accuracy is best near the center when both shapes are large.
+For $(D wise), both shapes must be at least two. The interior density is the
+derivative of Wise's approximate CDF in $(LREF betaCDF).
 
 The arguments and result share the same native floating-point type.
 
 Params:
-    algorithm = $(D BetaAlgo.direct) or $(D BetaAlgo.approxNormal), also
-        accepted as $(D "direct") or $(D "approxNormal")
+    algorithm = $(D direct), $(D approxNormal), or $(D wise), as a $(D BetaAlgo) or string
     x = observation in the closed unit interval
     alpha = finite positive lower-endpoint shape
     beta = finite positive upper-endpoint shape
 
 Returns:
-    The density as $(D T). At zero and one both algorithms return the
+    The density as $(D T). At zero and one all algorithms return the
     beta endpoint value, which can differ from the interior approximation's limit.
 +/
 template betaPDF(BetaAlgo algorithm)
 {
-    @safe pure nothrow @nogc
+    @safe nothrow @nogc
     T betaPDF(T)(T x, T alpha, T beta)
         if (isFloatingPoint!T)
         in (x >= 0 && x <= 1)
         in (alpha > 0 && alpha < T.infinity && beta > 0 && beta < T.infinity)
+        in (algorithm != BetaAlgo.wise || (alpha >= 2 && beta >= 2))
     {
         static if (algorithm == BetaAlgo.direct)
             return .betaPDF!T(x, alpha, beta);
         else
         {
-            static assert(algorithm == BetaAlgo.approxNormal);
             import std.math : exp;
             if (x == 0 || x == 1) return .betaPDF!T(x, alpha, beta);
-            return cast(T) exp(betaNormalLogDensity(x, alpha, beta));
+            static if (algorithm == BetaAlgo.wise)
+                return cast(T) exp(WiseBeta(alpha, beta).logDensity(x));
+            else
+            {
+                static assert(algorithm == BetaAlgo.approxNormal);
+                return cast(T) exp(betaNormalLogDensity(x, alpha, beta));
+            }
         }
     }
 }
@@ -306,6 +315,97 @@ private real unitShapeBetaTail(bool upper)(real x, real a, real b)
     const logPower = a == 1 ? b * (x <= 0.5L ? log1p(-x) : log(1 - x))
                             : a * (x <= 0.5L ? log(x) : log1p(x - 1));
     return upper == (a == 1) ? exp(logPower) : -expm1(logPower);
+}
+
+// Wise (1960), Biometrika 47, 173-175, equation (4).
+// Use the original orientation when the shapes are equal.
+private struct WiseBeta
+{
+    bool reflected;
+    real p, q, rootQ, scale, correction;
+
+    @safe nothrow @nogc:
+    this(real a, real b) pure
+    {
+        import std.math : sqrt;
+        reflected = a < b;
+        p = reflected ? b : a;
+        q = reflected ? a : b;
+        rootQ = sqrt(q);
+        correction = (1.0L / 9) / q;
+        // N = p + (q-1)/2. Form q/K with N and K scaled by p,
+        // where K = N - (q-1)*(q+1/3)/(12*N).
+        const ratio = q / p;
+        const n = 1 + ((q - 1) / p) / 2;
+        scale = ratio / (n - ((q - 1) / p) * ((q + 1.0L / 3) / p) / (12 * n));
+    }
+
+    real logCoordinate(real x) const pure
+    {
+        import std.math : log, log1p;
+        return reflected ? -log1p(-x) : -log(x);
+    }
+
+    // Compute t*K/q - 1 before converting back to native precision.
+    // Separate the leading difference t*p - q from the smaller terms of K.
+    private real centeredRatio(real x) const pure
+    {
+        import mir.stat.distribution.internal.fp_shape_transform : ShapeTransform;
+        alias B = ShapeTransform!64;
+        alias S = B.S;
+        alias W = Fp!(B.work);
+        alias Input = Fp!(B.work - 192);
+        const one = S.from(W(1)), two = S.from(W(2)), three = S.from(W(3));
+        const a = S.from(Input(p)), b = S.from(Input(q));
+        const t = reflected ? B.L.complement(Input(x)) : B.L.probability(Input(x));
+
+        auto difference(S lhs, S rhs)
+        {
+            return B.combine(B.Term(lhs, false, true), B.Term(rhs, true, true));
+        }
+        // Separate the first two terms of -log(1-x) when subtracting x
+        // would consume over half the working bits. In particular p*x
+        // may equal q exactly while p*x*x/2 still changes the score.
+        const tiny = reflected && x < 0x1p-224L;
+        const leading = tiny ? S.from(Input(x)) : t;
+        const product = leading.multiply(a);
+        auto residual = difference(product, b);
+        if (tiny)
+            residual = B.combine(residual, B.Term(product.multiply(leading).divide(two), false, true));
+
+        const qm1 = difference(b, one).value;
+        const n = a.add(qm1.divide(two));
+        const adjustment = difference(one, b.add(one.divide(three)).divide(n.multiply(S.from(W(6))))).value;
+        const remainder = t.multiply(qm1).multiply(adjustment).divide(two);
+        const centered = B.combine(residual, B.Term(remainder, false, true));
+        if (!centered.present) return 0;
+        const magnitude = cast(real) centered.value.divide(b).finish!256;
+        return centered.negative ? -magnitude : magnitude;
+    }
+
+    real score()(real x, real t) const
+    {
+        import std.math : cbrt, fabs, sqrt;
+        const ratio = t / scale;
+        const root = ratio == real.infinity ? cbrt(t) / cbrt(scale) : cbrt(ratio);
+        // Rationalize the cube-root difference near one.
+        // When sqrt(q) exceeds the inverse square root of machine epsilon,
+        // native rounding of either coordinate can dominate a central score.
+        const centered = rootQ > 1 / sqrt(real.epsilon) && fabs(ratio - 1) < 0.125L;
+        const delta = centered ? centeredRatio(x) / (root * root + root + 1) :
+            ratio > 0.5L && ratio < 2 ?
+            ((t - scale) / scale) / (root * root + root + 1) : root - 1;
+        return 3 * rootQ * (delta + correction);
+    }
+
+    real logDensity()(real x) const
+    {
+        import mir.stat.distribution.normal : normalLPDF;
+        import std.math : log;
+        const t = logCoordinate(x);
+        // |dy/dx| = sqrt(q) * exp(t) / (scale^(1/3) * t^(2/3)).
+        return normalLPDF(score(x, t)) + log(rootQ) + t - (log(scale) + 2 * log(t)) / 3;
+    }
 }
 
 // Standardize without forming a*b, a+b, or a rounded mean. For a very
@@ -419,12 +519,18 @@ approximation matches the beta mean and variance. It is most useful near
 the center when both shapes are large. Skew and small tail probabilities
 can give substantial relative errors.
 
+$(D wise) uses equation (4) of $(LINK2 https://doi.org/10.1093/biomet/47.1-2.173, Wise 1960).
+Both shapes must be at least two. Wise assessed central probabilities
+from 0.05 to 0.95. For large equal shapes it can lose accuracy even at
+the median: at $(D x = 0.5) and $(D alpha = beta = 1_000_000), Wise gives
+about 0.113 while the beta CDF is 0.5.
+
 The arguments and result share the same native floating-point type.
 
 Params:
     algorithm = $(D BetaAlgo.direct) for the usual beta calculation or
         $(D BetaAlgo.approxNormal) for the normal approximation. The
-        corresponding strings $(D "direct") and $(D "approxNormal") are also accepted.
+        string names are also accepted, including $(D "wise") for Wise's approximation.
     x = observation in the closed unit interval
     alpha = finite positive lower-endpoint shape
     beta = finite positive upper-endpoint shape
@@ -435,21 +541,31 @@ Returns:
 +/
 template betaCDF(BetaAlgo algorithm)
 {
-    @safe pure nothrow @nogc
+    @safe nothrow @nogc
     T betaCDF(T)(T x, T alpha, T beta)
         if (isFloatingPoint!T)
         in (x >= 0 && x <= 1)
         in (alpha > 0 && alpha < T.infinity && beta > 0 && beta < T.infinity)
+        in (algorithm != BetaAlgo.wise || (alpha >= 2 && beta >= 2))
     {
         static if (algorithm == BetaAlgo.direct)
             return .betaCDF!T(x, alpha, beta);
         else
         {
-            static assert(algorithm == BetaAlgo.approxNormal);
             import mir.stat.distribution.normal : normalCDF;
             if (x == 0) return 0;
             if (x == 1) return 1;
-            return cast(T) normalCDF(betaNormalScore(x, alpha, beta));
+            static if (algorithm == BetaAlgo.wise)
+            {
+                const fit = WiseBeta(alpha, beta);
+                const y = fit.score(x, fit.logCoordinate(x));
+                return cast(T) normalCDF(fit.reflected ? y : -y);
+            }
+            else
+            {
+                static assert(algorithm == BetaAlgo.approxNormal);
+                return cast(T) normalCDF(betaNormalScore(x, alpha, beta));
+            }
         }
     }
 }
@@ -594,12 +710,18 @@ approximation matches the beta mean and variance. It is most useful near
 the center when both shapes are large. Skew and small tail probabilities
 can give substantial relative errors.
 
+$(D wise) uses equation (4) of $(LINK2 https://doi.org/10.1093/biomet/47.1-2.173, Wise 1960).
+Both shapes must be at least two. Wise assessed central probabilities
+from 0.05 to 0.95. For large equal shapes it can lose accuracy even at
+the median: at $(D x = 0.5) and $(D alpha = beta = 1_000_000), the Wise
+upper tail is about 0.887 while the beta upper tail is 0.5.
+
 The arguments and result share the same native floating-point type.
 
 Params:
     algorithm = $(D BetaAlgo.direct) for the usual beta calculation or
         $(D BetaAlgo.approxNormal) for the normal approximation. The
-        corresponding strings $(D "direct") and $(D "approxNormal") are also accepted.
+        string names are also accepted, including $(D "wise") for Wise's approximation.
     x = observation in the closed unit interval
     alpha = finite positive lower-endpoint shape
     beta = finite positive upper-endpoint shape
@@ -610,21 +732,31 @@ Returns:
 +/
 template betaCCDF(BetaAlgo algorithm)
 {
-    @safe pure nothrow @nogc
+    @safe nothrow @nogc
     T betaCCDF(T)(T x, T alpha, T beta)
         if (isFloatingPoint!T)
         in (x >= 0 && x <= 1)
         in (alpha > 0 && alpha < T.infinity && beta > 0 && beta < T.infinity)
+        in (algorithm != BetaAlgo.wise || (alpha >= 2 && beta >= 2))
     {
         static if (algorithm == BetaAlgo.direct)
             return .betaCCDF!T(x, alpha, beta);
         else
         {
-            static assert(algorithm == BetaAlgo.approxNormal);
             import mir.stat.distribution.normal : normalCCDF;
             if (x == 0) return 1;
             if (x == 1) return 0;
-            return cast(T) normalCCDF(betaNormalScore(x, alpha, beta));
+            static if (algorithm == BetaAlgo.wise)
+            {
+                const fit = WiseBeta(alpha, beta);
+                const y = fit.score(x, fit.logCoordinate(x));
+                return cast(T) normalCCDF(fit.reflected ? y : -y);
+            }
+            else
+            {
+                static assert(algorithm == BetaAlgo.approxNormal);
+                return cast(T) normalCCDF(betaNormalScore(x, alpha, beta));
+            }
         }
     }
 }
@@ -667,6 +799,53 @@ version(mir_stat_test)
     assert(betaCCDF!"approxNormal"(nextUp(0.5L), real.max, real.max) == 0);
     assert(betaCDF!"approxNormal"(0.5L, 0.5L, 1.5L) ==
         betaCCDF!"approxNormal"(0.5L, 1.5L, 0.5L));
+}
+
+// Table 2 reports the reference CDF and approximation error separately,
+// each rounded to four decimal places. Allow their combined rounding.
+version(mir_stat_test)
+@safe nothrow @nogc unittest
+{
+    import std.math : fabs;
+    static immutable int[6] p = [2, 5, 5, 12, 12, 12];
+    static immutable int[6] q = [2, 2, 4, 2, 6, 10];
+    static immutable double[6][4] x = [[0.14, 0.42, 0.29, 0.68, 0.48, 0.37], [0.36, 0.64, 0.47, 0.82, 0.61, 0.49],
+              [0.64, 0.82, 0.65, 0.92, 0.73, 0.60], [0.86, 0.94, 0.81, 0.97, 0.83, 0.71]];
+    static immutable int[6][4] rounded = [[486, 495, 469, 466, 499, 446], [2919, 2996, 2964, 2914, 2905, 2948],
+                    [7091, 7079, 7094, 7238, 7030, 6936], [9452, 9516, 9527, 9415, 9456, 9467]];
+    foreach (i, row; x)
+        foreach (j, value; row)
+        {
+            const lower = betaCDF!"wise"(value, p[j], q[j]);
+            assert(fabs(lower - rounded[i][j] / 10000.0) <= 0.0001);
+            assert(fabs(lower + betaCCDF!(BetaAlgo.wise)(value, p[j], q[j]) - 1) <= double.epsilon);
+            if (p[j] != q[j])
+                assert(fabs(lower - betaCCDF!"wise"(1 - value, q[j], p[j])) <= 8 * double.epsilon);
+        }
+
+    assert(betaCDF!"wise"(0.0, 2, 5) == 0 && betaCCDF!"wise"(1.0, 2, 5) == 0);
+    assert(betaCDF!"wise"(1.0, 5, 2) == 1 && betaCCDF!"wise"(0.0, 5, 2) == 1);
+    assert(betaCDF!"wise"(0.5f, 2, 2) > 0.5f);
+    assert(betaCCDF!"wise"(0.5L, 2, 2) < 0.5L);
+}
+
+version(mir_stat_test)
+@safe nothrow @nogc unittest
+{
+    import std.math : fabs;
+    // Equation (4) evaluated at the represented dyadic x with 110-digit
+    // decimal arithmetic. Rounding the log and scale separately gives 0.5.
+    const binary64 = betaCDF!"wise"(0x1.00370a306e5f9p-1, 0x1p106, 0x1p106);
+    assert(fabs(binary64 - 0.36080243923215477) < 2e-15);
+    // With p*x=q and sqrt(q)*x=1, the two quadratic corrections each
+    // contribute 1/2 to the reflected normal score.
+    assert(fabs(betaCDF!"wise"(0x1p-260, 0x1p520, 0x1p780) - 0.8413447460685429) < 2e-15);
+    static if (real.mant_dig >= 64)
+    {
+        const x = 0x1.00370a306e5f91fap-1L;
+        assert(fabs(betaCDF!"wise"(x, 0x1p128L, 0x1p128L) - 0.7064365759526263L) < 2e-15L);
+        assert(fabs(betaCCDF!"wise"(x, 0x1p128L, 0x1p128L) - 0.2935634240473737L) < 2e-15L);
+    }
 }
 
 // Public large-shape CDF and CCDF regressions. The numerical references
@@ -1185,11 +1364,14 @@ probabilities, $(D approxNormal) takes the quantile of the normal
 distribution with the beta mean and variance and clamps it to the unit
 interval. Accuracy is best near the center when both shapes are large.
 
+$(D wise) inverts equation (4) used by $(LREF betaCDF) for shapes of at
+least two. An interior probability beyond the range of the transformed
+normal coordinate maps to the nearest beta endpoint.
+
 The arguments and result share the same native floating-point type.
 
 Params:
-    algorithm = $(D BetaAlgo.direct) or $(D BetaAlgo.approxNormal), also
-        accepted as $(D "direct") or $(D "approxNormal")
+    algorithm = $(D direct), $(D approxNormal), or $(D wise), as a $(D BetaAlgo) or string
     p = cumulative probability in the closed unit interval
     alpha = finite positive lower-endpoint shape
     beta = finite positive upper-endpoint shape
@@ -1206,9 +1388,24 @@ template betaInvCDF(BetaAlgo algorithm)
         if (isFloatingPoint!T)
         in (p >= 0 && p <= 1)
         in (alpha > 0 && alpha < T.infinity && beta > 0 && beta < T.infinity)
+        in (algorithm != BetaAlgo.wise || (alpha >= 2 && beta >= 2))
     {
         static if (algorithm == BetaAlgo.direct)
             return .betaInvCDF!T(p, alpha, beta);
+        else static if (algorithm == BetaAlgo.wise)
+        {
+            import mir.stat.distribution.normal : normalInvCDF;
+            import std.math : exp, expm1;
+
+            if (p == 0) return 0;
+            if (p == 1) return 1;
+            const fit = WiseBeta(alpha, beta);
+            const z = normalInvCDF(cast(real) p);
+            const root = 1 + ((fit.reflected ? z : -z) / (3 * fit.rootQ) - fit.correction);
+            if (root <= 0) return fit.reflected ? 0 : 1;
+            const t = fit.scale * (root * root * root);
+            return cast(T)(fit.reflected ? -expm1(-t) : exp(-t));
+        }
         else
         {
             static assert(algorithm == BetaAlgo.approxNormal);
@@ -1292,6 +1489,33 @@ version(mir_stat_test)
     assert(inverse(0.5L + sqrt(small) / 8, small, large) == least);
     const scaled = inverse(0.75L, 0.25L, real.max) * real.max;
     assert(fabs(scaled - (0.25L + 0.67448975019608174320L / 2)) < 8 * double.epsilon);
+}
+
+///
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.math.common : approxEqual;
+    // Invert the Table 2 approximation at x = 0.68, p = 12, q = 2.
+    assert(betaInvCDF!"wise"(0.04655522274407165, 12, 2).approxEqual(0.68));
+}
+
+version(mir_stat_test)
+@safe nothrow @nogc unittest
+{
+    import std.math : fabs;
+    alias inverse = betaInvCDF!(BetaAlgo.wise);
+    assert(inverse(0.0f, 2, 5) == 0 && inverse(1.0f, 5, 2) == 1);
+    assert(inverse(1e-8, 2, 5) == 0 && inverse(1 - 1e-8, 5, 2) == 1);
+    foreach (p; [0.05L, 0.25L, 0.5L, 0.75L, 0.95L])
+    {
+        const x = inverse(p, 12, 2);
+        assert(fabs(betaCDF!"wise"(x, 12, 2) - p) < 8 * double.epsilon);
+        assert(fabs(inverse(1 - p, 2, 12) - (1 - x)) < 8 * double.epsilon);
+    }
+    // The reflected quantile survives even when exp(-t) rounds to one.
+    const tiny = inverse(0.5, 2, 1e100);
+    assert(tiny > 0 && fabs(betaCDF!"wise"(tiny, 2, 1e100) - 0.5) < 8 * double.epsilon);
 }
 
 /++
@@ -1461,36 +1685,43 @@ unittest
 Evaluates the beta log-density with the selected algorithm. For interior
 observations, $(D approxNormal) uses the normal distribution with the same
 mean and variance. Accuracy is best near the center when both shapes are large.
+For $(D wise), both shapes must be at least two. The interior density is the
+derivative of Wise's approximate CDF in $(LREF betaCDF).
 
 The arguments and result share the same native floating-point type.
 
 Params:
-    algorithm = $(D BetaAlgo.direct) or $(D BetaAlgo.approxNormal), also
-        accepted as $(D "direct") or $(D "approxNormal")
+    algorithm = $(D direct), $(D approxNormal), or $(D wise), as a $(D BetaAlgo) or string
     x = observation in the closed unit interval
     alpha = finite positive lower-endpoint shape
     beta = finite positive upper-endpoint shape
 
 Returns:
-    The log-density as $(D T). At zero and one both algorithms return the
+    The log-density as $(D T). At zero and one all algorithms return the
     beta endpoint value, which can differ from the interior approximation's limit.
 +/
 template betaLPDF(BetaAlgo algorithm)
 {
-    @safe pure nothrow @nogc
+    @safe nothrow @nogc
     T betaLPDF(T)(T x, T alpha, T beta)
         if (isFloatingPoint!T)
         in (x >= 0 && x <= 1)
         in (alpha > 0 && alpha < T.infinity && beta > 0 && beta < T.infinity)
+        in (algorithm != BetaAlgo.wise || (alpha >= 2 && beta >= 2))
     {
         static if (algorithm == BetaAlgo.direct)
             return .betaLPDF!T(x, alpha, beta);
         else
         {
-            static assert(algorithm == BetaAlgo.approxNormal);
             import std.math : log;
             if (x == 0 || x == 1) return log(.betaPDF!T(x, alpha, beta));
-            return cast(T) betaNormalLogDensity(x, alpha, beta);
+            static if (algorithm == BetaAlgo.wise)
+                return cast(T) WiseBeta(alpha, beta).logDensity(x);
+            else
+            {
+                static assert(algorithm == BetaAlgo.approxNormal);
+                return cast(T) betaNormalLogDensity(x, alpha, beta);
+            }
         }
     }
 }
@@ -1526,7 +1757,8 @@ version(mir_stat_test)
         {
             const density = betaPDF(T(0), shape, T(4));
             assert(pdf(T(0), shape, T(4)) == density && pdf(T(1), T(4), shape) == density);
-            assert(lpdf(T(0), shape, T(4)) == log(density) && lpdf(T(1), T(4), shape) == log(density));
+            const T logDensity = log(density);
+            assert(lpdf(T(0), shape, T(4)) == logDensity && lpdf(T(1), T(4), shape) == logDensity);
         }
         // Beta(1/4, 3/4) has variance 3/32. Check the interior away from the mode.
         const expected = normalLPDF(0.5L, 0.25L, sqrt(3.0L / 32));
@@ -1544,6 +1776,27 @@ version(mir_stat_test)
     assert(fabs(lpdf(1 / b, 0.25L, b) - expected) <= 4 * real.epsilon * expected);
     const peak = lpdf(0.5L, real.max, real.max);
     assert(peak > 0 && peak < real.infinity);
+}
+
+version(mir_stat_test)
+@safe nothrow @nogc unittest
+{
+    import std.math : fabs;
+    alias pdf = betaPDF!"wise";
+    alias lpdf = betaLPDF!(BetaAlgo.wise);
+    // Differentiate equation (4) at the (12, 2) observation in Table 2.
+    assert(fabs(pdf(0.68, 12, 2) - 0.70402537742146) < 2e-14);
+    assert(fabs(lpdf(0.32, 2, 12) - (-0.35094087600012447)) < 2e-14);
+    const x = 0.68, h = 1e-6;
+    const slope = (betaCDF!"wise"(x + h, 12, 2) - betaCDF!"wise"(x - h, 12, 2)) / (2 * h);
+    assert(fabs(pdf(x, 12, 2) - slope) < 1e-9);
+    assert(pdf(0.0f, 2, 5) == 0 && pdf(1.0f, 2, 5) == 0);
+    assert(lpdf(0.0L, 5, 2) == -real.infinity && lpdf(1.0L, 5, 2) == -real.infinity);
+    assert(pdf(0.0001, 10000, 10000) == 0);
+    // The same equation (4) displacement enters the derivative.
+    assert(fabs(lpdf(0x1.00370a306e5f9p-1, 0x1p106, 0x1p106) - 36.81441441508152) < 2e-14);
+    const tail = lpdf(0.0001, 10000, 10000);
+    assert(tail > -double.infinity && tail < -1000);
 }
 
 /++
