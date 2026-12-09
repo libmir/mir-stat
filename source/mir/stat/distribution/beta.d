@@ -187,10 +187,12 @@ mean and variance. Accuracy is best near the center when both shapes are large.
 For $(D wise), both shapes must be at least two. The interior density is the
 derivative of Wise's approximate CDF in $(LREF betaCDF).
 
+$(D peizerPratt) differentiates the Peizer-Pratt CDF for shapes of at least one.
+
 The arguments and result share the same native floating-point type.
 
 Params:
-    algorithm = $(D direct), $(D approxNormal), or $(D wise), as a $(D BetaAlgo) or string
+    algorithm = $(D direct), $(D approxNormal), $(D wise), or $(D peizerPratt), as a $(D BetaAlgo) or string
     x = observation in the closed unit interval
     alpha = finite positive lower-endpoint shape
     beta = finite positive upper-endpoint shape
@@ -207,6 +209,7 @@ template betaPDF(BetaAlgo algorithm)
         in (x >= 0 && x <= 1)
         in (alpha > 0 && alpha < T.infinity && beta > 0 && beta < T.infinity)
         in (algorithm != BetaAlgo.wise || (alpha >= 2 && beta >= 2))
+        in (algorithm != BetaAlgo.peizerPratt || (alpha >= 1 && beta >= 1))
     {
         static if (algorithm == BetaAlgo.direct)
             return .betaPDF!T(x, alpha, beta);
@@ -216,6 +219,8 @@ template betaPDF(BetaAlgo algorithm)
             if (x == 0 || x == 1) return .betaPDF!T(x, alpha, beta);
             static if (algorithm == BetaAlgo.wise)
                 return cast(T) exp(WiseBeta(alpha, beta).logDensity(x));
+            else static if (algorithm == BetaAlgo.peizerPratt)
+                return cast(T) exp(peizerPrattAt!true(x, alpha, beta));
             else
             {
                 static assert(algorithm == BetaAlgo.approxNormal);
@@ -443,7 +448,22 @@ private real peizerPrattScaleTerm(real shape, real n, real x) @safe pure nothrow
     return 2 * ((r == 0 ? 0 : r * log(r)) - d) / (d * d) / expected;
 }
 
-private real peizerPrattScore(real x, real a, real b) @safe pure nothrow @nogc
+// At fixed shape s the term is 2*(v-log(1+v))/(s*v^2), v=(e-s)/s.
+// Differentiate its series with respect to e for |v| <= 1/2.
+private real peizerPrattScaleDerivative(real shape, real difference) @safe pure nothrow @nogc
+{
+    const v = difference / shape;
+    real sum = 1.0L / 3, power = 1;
+    for (int k = 1; ; ++k)
+    {
+        power *= -v;
+        const next = sum + power * (k + 1) / (k + 3);
+        if (next == sum) return (-2 * sum / shape) / shape;
+        sum = next;
+    }
+}
+
+private real peizerPrattAt(bool logDensity = false)(real x, real a, real b) @safe pure nothrow @nogc
 {
     import std.math : frexp, ldexp, sqrt;
     import mir.stat.distribution.internal.beta_large_shape : betaScaledDisplacement;
@@ -463,7 +483,39 @@ private real peizerPrattScore(real x, real a, real b) @safe pure nothrow @nogc
     const factor = half ? 0.5L : 1.0L;
     const left = peizerPrattScaleTerm((a - 0.5L) * factor, n, x);
     const right = peizerPrattScaleTerm((b - 0.5L) * factor, n, y);
-    return (displacement + offset) * sqrt(((left + right) * factor) / (1 + factor / (6 * n)));
+    const correction = 1 / (1 + (factor / 6) / n);
+    const scale = sqrt(((left + right) * factor) * correction);
+    const score = (displacement + offset) * scale;
+    static if (!logDensity)
+        return score;
+    else
+    {
+        import std.math : fabs, log;
+        import mir.stat.distribution.normal : normalLPDF;
+        // Write the score as (u+c)*scale with u=h*x-(a-1/2).
+        const u = displacement + (0.5L - x);
+        const dc = 1.0L / 3 + 0.02L * (1 / a + 1 / b + invTotal);
+        real logSlope;
+        if (fabs(u) <= 0.25L)
+        {
+            // Differentiate the two scale terms directly near u=0.
+            const dl = peizerPrattScaleDerivative((a - 0.5L) * factor, u * factor);
+            const dr = peizerPrattScaleDerivative((b - 0.5L) * factor, -u * factor);
+            const relative = 1 + dc * factor / n
+                + ((displacement + offset) * factor / 2) * ((dl - dr) / (left + right));
+            logSlope = log(n) - log(factor) + log(scale) + log(relative);
+        }
+        else
+        {
+            // u*scale is the signed square root of the scaled binomial
+            // deviance. Its derivative is correction/(x*y*scale).
+            const c = (x - 0.5L) / 3 + 0.02L * (x / b - y / a + (x - 0.5L) * invTotal);
+            const ratio = (n * x) * (y * left) + (n * y) * (x * right);
+            const relative = 1 + (c / u) * (1 - ratio) + (dc * factor / n) * ratio;
+            logSlope = log(correction * relative) - log(x) - log(y) - log(scale);
+        }
+        return normalLPDF(score) + logSlope;
+    }
 }
 
 // Standardize without forming a*b, a+b, or a rounded mean. For a very
@@ -626,7 +678,7 @@ template betaCDF(BetaAlgo algorithm)
                 return cast(T) normalCDF(fit.reflected ? y : -y);
             }
             else static if (algorithm == BetaAlgo.peizerPratt)
-                return cast(T) normalCDF(peizerPrattScore(x, alpha, beta));
+                return cast(T) normalCDF(peizerPrattAt(x, alpha, beta));
             else
             {
                 static assert(algorithm == BetaAlgo.approxNormal);
@@ -825,7 +877,7 @@ template betaCCDF(BetaAlgo algorithm)
                 return cast(T) normalCCDF(fit.reflected ? y : -y);
             }
             else static if (algorithm == BetaAlgo.peizerPratt)
-                return cast(T) normalCCDF(peizerPrattScore(x, alpha, beta));
+                return cast(T) normalCCDF(peizerPrattAt(x, alpha, beta));
             else
             {
                 static assert(algorithm == BetaAlgo.approxNormal);
@@ -1795,10 +1847,12 @@ mean and variance. Accuracy is best near the center when both shapes are large.
 For $(D wise), both shapes must be at least two. The interior density is the
 derivative of Wise's approximate CDF in $(LREF betaCDF).
 
+$(D peizerPratt) differentiates the Peizer-Pratt CDF for shapes of at least one.
+
 The arguments and result share the same native floating-point type.
 
 Params:
-    algorithm = $(D direct), $(D approxNormal), or $(D wise), as a $(D BetaAlgo) or string
+    algorithm = $(D direct), $(D approxNormal), $(D wise), or $(D peizerPratt), as a $(D BetaAlgo) or string
     x = observation in the closed unit interval
     alpha = finite positive lower-endpoint shape
     beta = finite positive upper-endpoint shape
@@ -1815,6 +1869,7 @@ template betaLPDF(BetaAlgo algorithm)
         in (x >= 0 && x <= 1)
         in (alpha > 0 && alpha < T.infinity && beta > 0 && beta < T.infinity)
         in (algorithm != BetaAlgo.wise || (alpha >= 2 && beta >= 2))
+        in (algorithm != BetaAlgo.peizerPratt || (alpha >= 1 && beta >= 1))
     {
         static if (algorithm == BetaAlgo.direct)
             return .betaLPDF!T(x, alpha, beta);
@@ -1824,6 +1879,8 @@ template betaLPDF(BetaAlgo algorithm)
             if (x == 0 || x == 1) return log(.betaPDF!T(x, alpha, beta));
             static if (algorithm == BetaAlgo.wise)
                 return cast(T) WiseBeta(alpha, beta).logDensity(x);
+            else static if (algorithm == BetaAlgo.peizerPratt)
+                return cast(T) peizerPrattAt!true(x, alpha, beta);
             else
             {
                 static assert(algorithm == BetaAlgo.approxNormal);
@@ -1883,6 +1940,28 @@ version(mir_stat_test)
     assert(fabs(lpdf(1 / b, 0.25L, b) - expected) <= 4 * real.epsilon * expected);
     const peak = lpdf(0.5L, real.max, real.max);
     assert(peak > 0 && peak < real.infinity);
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.math : exp, fabs, log, nextUp;
+    alias pdf = betaPDF!(BetaAlgo.peizerPratt);
+    alias lpdf = betaLPDF!"peizerPratt";
+    // Differentiate the published score independently at high precision.
+    assert(fabs(lpdf(0.125, 4, 20) - 1.699676578218152) < 3e-14);
+    assert(fabs(lpdf(0.3, 2, 4) - 0.723838765064276) < 3e-14);
+    assert(fabs(lpdf(0.5, 100, 100) - 2.4221186234270746) < 3e-14);
+    assert(fabs(lpdf(1e-100, 1, 1) - 38.474799432434374) < 2e-13);
+    assert(fabs(pdf(0.875, 20, 4) - exp(1.699676578218152)) < 5e-14);
+    assert(pdf(0.0f, 1, 2) == 2 && lpdf(1.0, 2, 2) == -double.infinity);
+    // The density underflows when rounded to its binary64 result type.
+    const double density = pdf(0.9, 10000, 10000);
+    assert(density is 0.0);
+    const logDensity = lpdf(0.9, 10000, 10000);
+    assert(logDensity > -double.infinity && logDensity < -1000);
+    assert(fabs(lpdf(0.5L, real.max, real.max) - log(real.max) / 2) < 1);
+    assert(lpdf(nextUp(0.0L), 1.0L, 1.0L) < real.infinity);
 }
 
 version(mir_stat_test)
