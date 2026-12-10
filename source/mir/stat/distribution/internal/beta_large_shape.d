@@ -428,7 +428,7 @@ version(mir_stat_test)
 // log(1+z)-z for |z|<=1/2, without subtracting its nearly equal linear term.
 // With t=z/(2+z), log(1+z)=2*(t+t^3/3+t^5/5+...), and 2*t-z=-z*t.
 // Here |t|<=1/3, so the series converges rapidly even at the boundary.
-private @safe pure nothrow @nogc
+package(mir.stat) @safe pure nothrow @nogc
 real betaLog1pmx(real z)
 {
     const t = z / (2 + z);

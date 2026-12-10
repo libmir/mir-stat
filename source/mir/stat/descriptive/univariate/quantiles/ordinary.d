@@ -3413,11 +3413,57 @@ private F sortedQuantileAt(F, QuantileAlgo algorithm, V, P)(scope V values, P pr
         if (probability == 0 || values.length == 1) return cast(F) values[0];
         if (probability == 1) return cast(F) values[values.length - 1];
         auto rows = OrdinaryHarrellDavisRows!V(values);
-        return weightedHarrellDavisAt!(F, algorithm == QuantileAlgo.trimmedHarrellDavis)(
+        return weightedHarrellDavisAt!(F, isTrimmedHarrellDavis!algorithm, false, usesHDMidpoint!algorithm)(
             rows, probability, values.length, values.length);
     }
     else
         return quantileRanks!algorithm(values.length, probability).evaluate!(F, algorithm)(values);
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.math : fabs;
+    alias A = QuantileAlgo;
+    real[1021] values;
+    // Beta(511,511) upper probabilities at the rows straddling the
+    // switch from midpoint integration to the direct upper tail.
+    const real[3] expected = [5.56772739676741601e-5L,
+        4.28762792565742098e-5L, 3.28894562991157082e-5L];
+    foreach (j, target; expected)
+    {
+        values[0 .. 572 + j] = 0;
+        values[572 + j .. $] = 1;
+        const q = quantileAssumeSorted!(real, A.harrellDavisMidpoint)(values, 0.5L);
+        assert(fabs(q / target - 1) < 2e-11L);
+    }
+    // Only part of row 526 survives the upper edge of the median window.
+    values[0 .. 526] = 0;
+    values[526 .. $] = 1;
+    const clipped = quantileAssumeSorted!(real, A.trimmedHarrellDavisMidpoint)(values, 0.5L);
+    assert(fabs(clipped / 0.0107312668941386685674L - 1) < 2e-12L);
+    values[] = 0;
+    values[$ - 1] = 1e300L;
+    const tail = quantileAssumeSorted!(real, A.harrellDavisMidpoint)(values, 0.9L);
+    assert(fabs(tail / 8.93407951446650036e134L - 1) < 2e-11L);
+    assert(quantileAssumeSorted!(real, A.trimmedHarrellDavisMidpoint)(values, 0.9L) == 0);
+    foreach (i, ref v; values) v = i;
+    const spread = interquartileRangeAssumeSorted!(real, A.trimmedHarrellDavisMidpoint)(values);
+    assert(fabs(spread - interquartileRangeAssumeSorted!(real, A.trimmedHarrellDavis)(values)) < 1e-8L);
+    // Small queries use the direct evaluator, including its rounding.
+    assert(quantileAssumeSorted!"harrellDavisMidpoint"(values[0 .. 9], 0.3) is
+        quantileAssumeSorted!(A.harrellDavis)(values[0 .. 9], 0.3));
+}
+
+version(mir_stat_test) @safe unittest
+{
+    import std.math : fabs;
+    // A sorted unit step isolates the cumulative weight above the split.
+    // Reference: the upper Beta(50000.5, 50000.5) tail at 49998/100000.
+    auto values = new ubyte[100_000];
+    values[49_998 .. $] = 1;
+    const q = quantileAssumeSorted!(QuantileAlgo.harrellDavisMidpoint)(values, 0.5);
+    assert(fabs(q - 0.5050461430968946) < 1e-12);
 }
 
 version(mir_stat_test)

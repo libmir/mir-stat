@@ -52,6 +52,7 @@ import mir.math.common: fmamath;
 import mir.stat.internal.standardize: FloatingScale;
 import mir.math.sum: Summation;
 import mir.ndslice.slice: isConvertibleToSlice, isSlice, Slice, SliceKind;
+import mir.stat.descriptive.univariate.quantiles.common: isHarrellDavis;
 import mir.stat.descriptive.univariate: mean, QuantileAlgo, standardDeviation, VarianceAlgo;
 
 /++
@@ -1374,8 +1375,7 @@ template robustScale(F,
             static if (allowModifySlice) return temp.vmap(operation);
             else return slice.vmap(operation);
         }
-        else static if (isFloatingPoint!(slice.DeepElement) &&
-            (quantileAlgo == QuantileAlgo.harrellDavis || quantileAlgo == QuantileAlgo.trimmedHarrellDavis))
+        else static if (isFloatingPoint!(slice.DeepElement) && isHarrellDavis!quantileAlgo)
         {
             import mir.ndslice.sorting: sort;
             import mir.ndslice.topology: map, vmap;
