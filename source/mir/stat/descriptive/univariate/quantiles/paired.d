@@ -36,8 +36,7 @@ package enum selectsObservation(QuantileAlgo algorithm) =
     algorithm == QuantileAlgo.type1 || algorithm == QuantileAlgo.type3;
 
 package(mir.stat) enum isFrequencyQuantileAlgo(QuantileAlgo algorithm) =
-    isHyndmanFanQuantile!algorithm || algorithm == QuantileAlgo.harrellDavis ||
-    algorithm == QuantileAlgo.trimmedHarrellDavis;
+    isHyndmanFanQuantile!algorithm || isHarrellDavis!algorithm;
 
 package enum isWeightedUniformQuantile(QuantileAlgo algorithm) =
     algorithm >= QuantileAlgo.type4 && algorithm <= QuantileAlgo.type9;
@@ -656,7 +655,7 @@ package auto weightedQuantileAt(F, WeightInterpretation interpretation, Quantile
             const sampleSize = workspace[$ - 1].cumulative;
         else
             alias sampleSize = effectiveSize;
-        return weightedHarrellDavisAt!(F, algorithm == QuantileAlgo.trimmedHarrellDavis, frequency)(
+        return weightedHarrellDavisAt!(F, isTrimmedHarrellDavis!algorithm, frequency, usesHDMidpoint!algorithm)(
             workspace, probability, sampleSize, frequency ? sampleSize : squares);
     }
     else static if (interpretation == WeightInterpretation.frequency)
@@ -1847,7 +1846,7 @@ package auto allocatedWeightedQuantile(F, WeightInterpretation interpretation, Q
     alias Weight = Unqual!(DeepElementType!(typeof(masses)));
     static assert(isNumeric!Element && isNumeric!Weight && (isNumeric!F ||
         (interpretation == WeightInterpretation.frequency && is(F == QuantileParts!(Element, real))) ||
-        (algorithm == QuantileAlgo.trimmedHarrellDavis && is(F == QuantileLocation!Element))),
+        (isTrimmedHarrellDavis!algorithm && is(F == QuantileLocation!Element))),
         "Weighted quantiles require numeric values, weights, and output");
     // Check the ordering contract before acquiring caller-managed scratch.
     version (assert)
@@ -2459,7 +2458,7 @@ package meanType!F allocatedWeightedMAD(F, WeightInterpretation interpretation, 
         auto deviations = median!(QuantileParts!(ulong, real))(distances);
         return center.finish!Result(deviations);
     }
-    else static if (isIntegral!Element && algorithm != QuantileAlgo.trimmedHarrellDavis)
+    else static if (isIntegral!Element && !isTrimmedHarrellDavis!algorithm)
     {
         Element anchor = Element.max;
         foreach (i; 0 .. values.length)
@@ -2490,7 +2489,8 @@ package meanType!F allocatedWeightedMAD(F, WeightInterpretation interpretation, 
     }
     else
     {
-        static if (interpretation == WeightInterpretation.frequency && algorithm == QuantileAlgo.harrellDavis)
+        static if (interpretation == WeightInterpretation.frequency &&
+            isHarrellDavis!algorithm && !isTrimmedHarrellDavis!algorithm)
         {
             import mir.ndslice.topology : vmap;
             import std.algorithm : min, max;
@@ -2510,7 +2510,7 @@ package meanType!F allocatedWeightedMAD(F, WeightInterpretation interpretation, 
             const parts = median!(QuantileParts!(Element, real))(values);
             const center = FloatingMADCenter!real(parts.low, parts.high);
         }
-        else static if (algorithm == QuantileAlgo.trimmedHarrellDavis)
+        else static if (isTrimmedHarrellDavis!algorithm)
             const center = median!(QuantileLocation!Element)(values);
         else
         {
