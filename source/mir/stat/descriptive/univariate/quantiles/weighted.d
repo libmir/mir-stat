@@ -539,6 +539,9 @@ $(TT O(n log n + k log n)) time. Harrell-Davis takes
 $(TT O(n log n + k*n)) time, including beta CDF evaluations, and reuses effective
 sample size and cumulative masses across probabilities. Trimmed Harrell-Davis
 adds a bounded interval search per probability and skips excluded intervals.
+Use $(D harrellDavisMidpoint) or $(D trimmedHarrellDavisMidpoint) to integrate
+smooth intervals with corrected midpoints. Both use direct beta probabilities
+for steep or wide intervals and for queries with a small effective sample size.
 Fractional-rank types 3 through 9 usually take $(TT O(log n)) per query after preparation.
 Type 3 retains unequal raw weights so an ambiguous midpoint can be compared exactly.
 Types 4 through 9 retain raw weights when the smallest-to-largest positive weight
@@ -2252,6 +2255,46 @@ unittest
     testWeightedHDTinyBoundaries!float();
     testWeightedHDTinyBoundaries!double();
     testWeightedHDTinyBoundaries!real();
+}
+
+// A step sample makes the estimate equal the beta mass above the step.
+version(mir_stat_test)
+@safe unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.ordinary : quantileAssumeSorted;
+    import std.math : fabs;
+    alias A = QuantileAlgo;
+    enum n = 1024, cut = 683;
+    int[n + 1] values;
+    values[cut .. n] = 1;
+    values[n] = 2; // zero-weight row outside the positive support
+    const double[1] levels = [0.5];
+    static foreach (algo; [A.harrellDavisMidpoint, A.trimmedHarrellDavisMidpoint])
+    {{
+        double[n + 1] weights;
+        weights[0 .. cut] = 1;
+        weights[cut .. n] = 2;
+        weights[n] = 0;
+        // Independent beta integration with nEff = 1365^^2 / 2047.
+        enum expected = algo == A.harrellDavisMidpoint ?
+            0.49118067987955773721 : 0.48708653582162636752;
+        real[weightedQuantileScratchLength!algo(n + 1)] scratch;
+        double[1] output;
+        weightedQuantileAssumeSortedInto!algo(values, weights, levels, output, scratch[]);
+        assert(fabs(output[0] - expected) < 1e-13);
+        weights[] *= 7.3;
+        assert(fabs(rcWeightedQuantile!(algo, RelativeQuantileMethod.akinshin)(
+            values, weights, 0.5) - expected) < 1e-13);
+
+        weights[0 .. n] = 1;
+        enum stepProbability = cast(double)cut / n;
+        assert(fabs(weightedQuantile!algo(values, weights, stepProbability) -
+            quantileAssumeSorted!algo(values[0 .. n], stepProbability)) < 1e-13);
+        weights[n - 1] = n;
+        enum direct = algo == A.harrellDavisMidpoint ? A.harrellDavis : A.trimmedHarrellDavis;
+        assert(weightedQuantile!algo(values, weights, 0.5) ==
+            weightedQuantile!direct(values, weights, 0.5));
+    }}
 }
 
 // Reusing a boundary must remain correct across rounded cumulative plateaus,

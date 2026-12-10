@@ -43,14 +43,12 @@ package enum isWeightedUniformQuantile(QuantileAlgo algorithm) =
 
 package enum validWeightedQuantileOptions(WeightInterpretation interpretation, QuantileAlgo algorithm) =
     (interpretation == WeightInterpretation.relative &&
-        (isHyndmanFanQuantile!algorithm ||
-         algorithm == QuantileAlgo.harrellDavis || algorithm == QuantileAlgo.trimmedHarrellDavis)) ||
+        (isHyndmanFanQuantile!algorithm || isHarrellDavis!algorithm)) ||
     (interpretation == WeightInterpretation.frequency && isFrequencyQuantileAlgo!algorithm);
 
 private enum weightedQuantileUsesEffectiveSize(WeightInterpretation interpretation, QuantileAlgo algorithm) =
     interpretation == WeightInterpretation.relative &&
-    (algorithm == QuantileAlgo.harrellDavis || algorithm == QuantileAlgo.trimmedHarrellDavis ||
-     isWeightedUniformQuantile!algorithm);
+    (isHarrellDavis!algorithm || isWeightedUniformQuantile!algorithm);
 
 private enum needsSecondWeightField(WeightInterpretation interpretation, QuantileAlgo algorithm) =
     weightedQuantileUsesEffectiveSize!(interpretation, algorithm) ||
@@ -883,7 +881,7 @@ private struct WeightedQuantileState(WeightInterpretation interpretation, Quanti
         real effectiveSize = 1;
     else
         enum real effectiveSize = 1;
-    static if (interpretation == WeightInterpretation.relative && algorithm == QuantileAlgo.trimmedHarrellDavis)
+    static if (interpretation == WeightInterpretation.relative && isTrimmedHarrellDavis!algorithm)
         real squaredMass;
     else
         enum real squaredMass = 0;
@@ -1398,7 +1396,7 @@ private auto accumulateCumulativeQuantileMasses(WeightInterpretation interpretat
     WeightedQuantileState!(interpretation, algorithm) state;
     static if (interpretation == WeightInterpretation.relative)
     {
-        static if (isWeightedInverseCDF!algorithm || algorithm == QuantileAlgo.trimmedHarrellDavis)
+        static if (isWeightedInverseCDF!algorithm || isTrimmedHarrellDavis!algorithm)
         {
             import std.math: frexp;
             int exponent;
@@ -1472,7 +1470,7 @@ private auto accumulateCumulativeQuantileMasses(WeightInterpretation interpretat
     }
     static if (weightedQuantileUsesEffectiveSize!(interpretation, algorithm))
     {
-        static if (algorithm == QuantileAlgo.trimmedHarrellDavis)
+        static if (isTrimmedHarrellDavis!algorithm)
             state.squaredMass = squares.sum;
         state.effectiveSize = cumulative.sum * cumulative.sum / squares.sum;
         if (state.effectiveSize < 1) state.effectiveSize = 1;

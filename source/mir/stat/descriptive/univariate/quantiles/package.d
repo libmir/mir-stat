@@ -226,7 +226,8 @@ version(mir_stat_test) unittest
     static foreach (a; [A.harrellDavisMidpoint, A.trimmedHarrellDavisMidpoint])
     {
         static assert(__traits(compiles, frequencyQuantile!a(data, weights, 0.5)));
-        static assert(!__traits(compiles, weightedQuantile!a(data, weights, 0.5)));
+        static assert(__traits(compiles, weightedQuantile!a(data, weights, 0.5)));
+        static assert(!__traits(compiles, weightedQuantile!(a, RelativeQuantileMethod.fractionalRank)(data, weights, 0.5)));
     }
 }
 
