@@ -217,6 +217,19 @@ version(mir_stat_test) @safe pure nothrow @nogc unittest
     static assert(!__traits(compiles, rcWeightedQuantile!(A.harrellDavis, M.fractionalRank)(clean, scaled, 0.5)));
 }
 
+version(mir_stat_test) unittest
+{
+    alias A = QuantileAlgo;
+    const int[3] data = [1, 2, 3], weights = [1, 4, 2];
+    static assert(__traits(compiles, frequencyQuantile!(A.harrellDavis)(data, weights, 0.5)));
+    static assert(__traits(compiles, weightedQuantile!(A.harrellDavis)(data, weights, 0.5)));
+    static foreach (a; [A.harrellDavisMidpoint, A.trimmedHarrellDavisMidpoint])
+    {
+        static assert(!__traits(compiles, frequencyQuantile!a(data, weights, 0.5)));
+        static assert(!__traits(compiles, weightedQuantile!a(data, weights, 0.5)));
+    }
+}
+
 version(mir_stat_test) @system unittest
 {
     import std.experimental.allocator.mallocator : Mallocator;

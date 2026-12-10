@@ -2992,7 +2992,9 @@ package void testQuantileAxes(alias create, alias copy, alias make, alias counts
     const uint[3] occurrences = [2, 3, 4];
     const double[9] expanded = [0, 0, 10, 10, 10, 20, 20, 20, 20];
     import std.traits : EnumMembers;
+    import mir.stat.descriptive.univariate.quantiles.paired : isFrequencyQuantileAlgo;
     static foreach (q; EnumMembers!Q)
+    static if (isFrequencyQuantileAlgo!q)
     {{
         import mir.math.common: approxEqual;
         auto axisFromRows = create!q(expanded, levels);

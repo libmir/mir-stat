@@ -35,8 +35,9 @@ package enum isWeightedInverseCDF(QuantileAlgo algorithm) =
 package enum selectsObservation(QuantileAlgo algorithm) =
     algorithm == QuantileAlgo.type1 || algorithm == QuantileAlgo.type3;
 
-package enum isFrequencyQuantileAlgo(QuantileAlgo algorithm) =
-    isHyndmanFanQuantile!algorithm || isHarrellDavis!algorithm;
+package(mir.stat) enum isFrequencyQuantileAlgo(QuantileAlgo algorithm) =
+    isHyndmanFanQuantile!algorithm || algorithm == QuantileAlgo.harrellDavis ||
+    algorithm == QuantileAlgo.trimmedHarrellDavis;
 
 package enum isWeightedUniformQuantile(QuantileAlgo algorithm) =
     algorithm >= QuantileAlgo.type4 && algorithm <= QuantileAlgo.type9;

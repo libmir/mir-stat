@@ -18,7 +18,8 @@ Algorithms used to calculate the quantile of an input `x` at probability `p`.
 
 Types 1 through 9 are the Hyndman-Fan estimators provided by R's `quantile` function.
 
-Ordinary quantiles support all eleven estimators and default to type7.
+Ordinary quantiles support all eleven estimators, with optional midpoint integration
+for the two Harrell-Davis estimators, and default to type7.
 Frequency quantiles support all eleven estimators and default to type7.
 Relative quantiles support types 1 through 9 and both Harrell-Davis estimators,
 and default to type1. Choose the function according to what the weights represent.
@@ -347,10 +348,22 @@ enum QuantileAlgo {
         $(LINK2 https://arxiv.org/abs/2304.07265, Akinshin (2023), Weighted quantile estimators).
     +/
     trimmedHarrellDavis,
+    /// Ordinary Harrell-Davis with sixth-order corrected midpoint integration
+    /// on smooth beta intervals and direct beta probabilities elsewhere.
+    harrellDavisMidpoint,
+    /// The same midpoint calculation on the retained intervals of ordinary
+    /// trimmed Harrell-Davis. Uses the same trimming window as trimmedHarrellDavis.
+    trimmedHarrellDavisMidpoint,
 }
 
-package enum isHarrellDavis(QuantileAlgo algorithm) =
-    algorithm == QuantileAlgo.harrellDavis || algorithm == QuantileAlgo.trimmedHarrellDavis;
+package enum usesHDMidpoint(QuantileAlgo algorithm) =
+    algorithm == QuantileAlgo.harrellDavisMidpoint || algorithm == QuantileAlgo.trimmedHarrellDavisMidpoint;
+
+package enum isTrimmedHarrellDavis(QuantileAlgo algorithm) =
+    algorithm == QuantileAlgo.trimmedHarrellDavis || algorithm == QuantileAlgo.trimmedHarrellDavisMidpoint;
+
+package(mir.stat) enum isHarrellDavis(QuantileAlgo algorithm) =
+    algorithm == QuantileAlgo.harrellDavis || isTrimmedHarrellDavis!algorithm || usesHDMidpoint!algorithm;
 
 package(mir.stat) enum isHyndmanFanQuantile(QuantileAlgo algorithm) =
     algorithm >= QuantileAlgo.type1 && algorithm <= QuantileAlgo.type9;

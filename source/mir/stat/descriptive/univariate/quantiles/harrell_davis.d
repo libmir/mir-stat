@@ -138,6 +138,89 @@ private real weightedBetaBoundary(real mass, real complement, real a, real b)
     return mass > 0.5L ? betaCCDF(complement, b, a) : betaCDF(mass, a, b);
 }
 
+// Ordinary observations have a common maximum interval width of 1/n.
+// The beta log-density slope decreases on the eligible (a,b > 1) support.
+// Two roots therefore bound all intervals with |slope|/n <= 1/4.
+private struct HDMidpointWeights
+{
+    private real a, b, mode, reflectedMode, peak;
+    private real lower, upperTail;
+    private real previousRight = -1, previousProbability;
+    private bool previousUpper;
+
+    this(real a, real b, real n) @safe pure nothrow @nogc
+    {
+        import mir.stat.distribution.beta : betaPDF;
+        import std.math : sqrt;
+
+        real edge(real u, real v)
+        {
+            // Smaller root of t*x*(1-x) = u-(u+v)*x, rationalized.
+            enum t = 0.25L;
+            return 2 * u / (t + u + v + sqrt((t - u - v) ^^ 2 + 4 * t * v));
+        }
+        this.a = a;
+        this.b = b;
+        mode = (a - 1) / (a + b - 2);
+        reflectedMode = (b - 1) / (a + b - 2);
+        peak = a <= b ? betaPDF(mode, a, b) : betaPDF(reflectedMode, b, a);
+        lower = edge((a - 1) / n, (b - 1) / n);
+        upperTail = edge((b - 1) / n, (a - 1) / n);
+    }
+
+    real interval(real left, real right, real leftTail, real rightTail)
+        @safe pure nothrow @nogc
+    {
+        if (left >= lower && rightTail >= upperTail)
+        {
+            previousRight = -1;
+            return left < 0.5L ? corrected(left, right, a, b, mode, reflectedMode)
+                : corrected(rightTail, leftTail, b, a, reflectedMode, mode);
+        }
+
+        const upper = left >= mode;
+        const start = left == previousRight && upper == previousUpper ? previousProbability :
+            (upper ? weightedBetaBoundary(leftTail, left, b, a) : weightedBetaBoundary(left, leftTail, a, b));
+        const end = upper ? weightedBetaBoundary(rightTail, right, b, a) :
+            weightedBetaBoundary(right, rightTail, a, b);
+        previousRight = right;
+        previousProbability = end;
+        previousUpper = upper;
+        const mass = upper ? start - end : end - start;
+        return mass < 0 ? 0 : mass;
+    }
+
+    private real corrected(real left, real right, real a, real b, real mode, real complementMode)
+        const @safe pure nothrow @nogc
+    {
+        import mir.stat.distribution.internal.beta_large_shape : betaLog1pmx;
+        import std.math : exp;
+
+        const width = right - left;
+        const x = left + width / 2;
+        const delta = x - mode;
+        // The linear terms cancel at the mode. Both calculation paths
+        // use normalized beta mass, including partly trimmed intervals.
+        const logRatio = (a - 1) * betaLog1pmx(delta / mode)
+                       + (b - 1) * betaLog1pmx(-delta / complementMode);
+        const u = width / x, v = width / (1 - x);
+        const slope = (a - 1) * u - (b - 1) * v;
+        real previous = 1, current = slope, correction = 1;
+        // Match powers in x(1-x)g' = [(a-1)-(a+b-2)x]g. Integrating
+        // g(x+width*z)/g(x) over [-1/2,1/2] retains only even powers.
+        static foreach (k; 1 .. 6)
+        {{
+            const next = ((slope - k * (u - v)) * current +
+                ((k - 1) - (a + b - 2)) * u * v * previous) / (k + 1);
+            static if ((k + 1) % 2 == 0)
+                correction += next / ((k + 2) * (1 << (k + 1)));
+            previous = current;
+            current = next;
+        }}
+        return width * peak * exp(logRatio) * correction;
+    }
+}
+
 package F harrellDavisSpread(F, QuantileAlgo algorithm, bool frequency, Workspace, P, Q)(
     scope Workspace rows, P lo, Q hi)
 {
@@ -151,14 +234,14 @@ package F harrellDavisSpread(F, QuantileAlgo algorithm, bool frequency, Workspac
     import std.traits : Unqual;
     assert(lo >= 0 && lo <= 1 && hi >= 0 && hi <= 1, "IQR probabilities must be in [0, 1]");
     alias T = Unqual!(typeof(rows[0].value));
-    static if (algorithm == QuantileAlgo.trimmedHarrellDavis)
+    static if (isTrimmedHarrellDavis!algorithm)
     {
         alias Location = QuantileLocation!T;
         Location at(real p)
         {
             if (p == 0 || p == 1)
                 return Location(rows[p == 0 ? 0 : rows.length - 1].value);
-            return weightedHarrellDavisAt!(Location, true, frequency)(rows, p, sampleSize, squares);
+            return weightedHarrellDavisAt!(Location, true, frequency, usesHDMidpoint!algorithm)(rows, p, sampleSize, squares);
         }
         const lower = at(lo);
         return cast(F)at(hi).difference(lower);
@@ -170,7 +253,7 @@ package F harrellDavisSpread(F, QuantileAlgo algorithm, bool frequency, Workspac
         {
             if (p == 0) return origin(rows[0].value);
             if (p == 1) return origin(rows[$ - 1].value);
-            return weightedHarrellDavisAt!(real, false, frequency)(rows, p, sampleSize, squares, origin);
+            return weightedHarrellDavisAt!(real, false, frequency, usesHDMidpoint!algorithm)(rows, p, sampleSize, squares, origin);
         }
         const lower = at(lo);
         return cast(F)(at(hi) - lower);
@@ -180,7 +263,7 @@ package F harrellDavisSpread(F, QuantileAlgo algorithm, bool frequency, Workspac
 // Choose both the mass coordinate and the probability tail carefully. The
 // smaller coordinate avoids endpoint rounding; subtracting lower or upper
 // beta probabilities avoids cancellation when forming interval coefficients.
-package auto weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, Workspace, Origin = typeof(null))(scope Workspace workspace,
+package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool midpointWeights = false, Workspace, Origin = typeof(null))(scope Workspace workspace,
     real probability, real effectiveSize, real squares, Origin origin = Origin.init)
 {
     import std.math: fabs;
@@ -220,6 +303,16 @@ package auto weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, Wor
     real scale = 0;
     const a = (effectiveSize + 1) * probability;
     const b = (effectiveSize + 1) * (1 - probability);
+    static if (midpointWeights)
+    {
+        static assert(ordinary);
+        // The widest row is 1/n. Compare its squared width with 0.15^2
+        // times the beta variance, before preparing any midpoint state.
+        // Passing this bound also puts both beta shapes above 1/0.15^2.
+        if (effectiveSize + 2 > (0.15L * effectiveSize) ^^ 2 * probability * (1 - probability))
+            return weightedHarrellDavisAt!(F, trimmed, frequency)(workspace,
+                probability, effectiveSize, squares, origin);
+    }
     const mass = workspace[$ - 1].cumulative;
     const real total = mass;
     real upperMass(size_t i)
@@ -318,6 +411,8 @@ package auto weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, Wor
         static if (ordinary)
             if (scale == real.infinity) return finish(lowValue + highValue);
     }
+    static if (midpointWeights)
+        auto weights = HDMidpointWeights(a, b, effectiveSize);
     real lowerCDF = 0;
     real previousTail = 0;
     bool hasPreviousTail = false;
@@ -355,56 +450,70 @@ package auto weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, Wor
                 (i + 1 == workspace.length ? 0.0L : upperCoordinate(i + 1)) : window.upperTail;
             // Equal rounded prefixes may still enclose a nonzero upper mass.
             if (clippedRight <= clippedLeft && rightTail >= leftTail) continue;
-            lowerCDF = weightedBetaBoundary(clippedLeft, leftTail, a, b);
-            const upperCDF = weightedBetaBoundary(clippedRight, rightTail, a, b);
+            static if (midpointWeights)
+                auto coefficient = weights.interval(clippedLeft, clippedRight, leftTail, rightTail);
+            else
+            {
+                lowerCDF = weightedBetaBoundary(clippedLeft, leftTail, a, b);
+                const upperCDF = weightedBetaBoundary(clippedRight, rightTail, a, b);
+            }
+        }
+        else static if (midpointWeights)
+        {
+            const left = i == 0 ? 0.0L : workspace[i - 1].cumulative / total;
+            auto coefficient = weights.interval(left, workspace[i].cumulative / total,
+                upperCoordinate(i), i + 1 == end ? 0.0L : upperCoordinate(i + 1));
         }
         else
             const upperCDF = i + 1 == workspace.length ? 1.0L :
                 weightedBetaBoundary(workspace[i].cumulative / total,
                     upperCoordinate(i + 1), a, b);
-        real coefficient;
-        if (upperCDF <= 0.5L)
+        static if (!midpointWeights)
         {
-            coefficient = upperCDF - lowerCDF;
-            hasPreviousTail = false;
-        }
-        else
-        {
-            static if (trimmed)
-                const upperTail = weightedBetaBoundary(rightTail, clippedRight, b, a);
-            else
-                const upperTail = i + 1 == workspace.length ? 0.0L :
-                    weightedBetaBoundary(upperCoordinate(i + 1),
-                        workspace[i].cumulative / total, b, a);
-            if (lowerCDF >= 0.5L)
+            real coefficient;
+            if (upperCDF <= 0.5L)
             {
-                // Adjacent retained intervals share this boundary. Reuse its
-                // upper probability instead of evaluating the beta tail twice.
-                // Skipped interior intervals have zero mass in both coordinates;
-                // intervals skipped before the trimmed window leave the flag unset.
-                if (hasPreviousTail)
-                    coefficient = previousTail - upperTail;
-                else
-                {
-                    static if (trimmed)
-                        coefficient = weightedBetaBoundary(leftTail, clippedLeft, b, a) - upperTail;
-                    else
-                        coefficient = weightedBetaBoundary(upperCoordinate(i),
-                            i == 0 ? 0.0L : workspace[i - 1].cumulative / total, b, a) - upperTail;
-                }
+                coefficient = upperCDF - lowerCDF;
+                hasPreviousTail = false;
             }
             else
-                coefficient = 1 - lowerCDF - upperTail;
-            previousTail = upperTail;
-            hasPreviousTail = true;
+            {
+                static if (trimmed)
+                    const upperTail = weightedBetaBoundary(rightTail, clippedRight, b, a);
+                else
+                    const upperTail = i + 1 == workspace.length ? 0.0L :
+                        weightedBetaBoundary(upperCoordinate(i + 1),
+                            workspace[i].cumulative / total, b, a);
+                if (lowerCDF >= 0.5L)
+                {
+                    // Adjacent retained intervals share this boundary. Reuse its
+                    // upper probability instead of evaluating the beta tail twice.
+                    // Skipped interior intervals have zero mass in both coordinates;
+                    // intervals skipped before the trimmed window leave the flag unset.
+                    if (hasPreviousTail)
+                        coefficient = previousTail - upperTail;
+                    else
+                    {
+                        static if (trimmed)
+                            coefficient = weightedBetaBoundary(leftTail, clippedLeft, b, a) - upperTail;
+                        else
+                            coefficient = weightedBetaBoundary(upperCoordinate(i),
+                                i == 0 ? 0.0L : workspace[i - 1].cumulative / total, b, a) - upperTail;
+                    }
+                }
+                else
+                    coefficient = 1 - lowerCDF - upperTail;
+                previousTail = upperTail;
+                hasPreviousTail = true;
+            }
+            // Roundoff in nearly identical beta evaluations must not create a
+            // negative averaging weight. Renormalize the resulting coefficients.
+            if (coefficient < 0)
+                coefficient = 0;
+            lowerCDF = upperCDF;
         }
-        // Roundoff in nearly identical beta evaluations must not create a
-        // negative averaging weight. Renormalize the resulting coefficients.
-        if (coefficient < 0)
-            coefficient = 0;
         coefficients.put(coefficient);
         estimate.put(coefficient * (valueAt(i) / scale));
-        lowerCDF = upperCDF;
     }
     assert(coefficients.sum > 0, "weightedQuantile: invalid Harrell-Davis coefficients");
     auto normalized = estimate.sum / coefficients.sum;
