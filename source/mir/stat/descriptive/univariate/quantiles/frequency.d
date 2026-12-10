@@ -352,6 +352,11 @@ version(mir_stat_test)
         assert(fabs(split - table.quantile!algo(0.5)) < 2e-14);
         assert(frequencyQuantile!algo([7], [1], 0.25) == 7);
     }}
+    static foreach (algo; [A.harrellDavisMidpoint, A.trimmedHarrellDavisMidpoint])
+    {{
+        static assert(!__traits(compiles, partitions.quantile!algo(0.5)));
+        static assert(!__traits(compiles, partitions.interquartileRange!algo()));
+    }}
     // With N=2^53-1 and p=N/(N+1), the beta(N,1) CDF is x^N.
     // Only the last occurrence has value one. The discarded lower mass
     // in the trimmed version is below the floating-point range here.
@@ -385,6 +390,43 @@ version(mir_stat_test)
         // The upper quartile lies entirely on the unit plateau to this precision.
         assert(fabs(frequencyInterquartileRange!algo(values, counts) - (1 - expected)) < 8e-16L);
         assert(fabs(table.interquartileRange!algo() - (1 - expected)) < 8e-16L);
+    }}
+}
+
+version(mir_stat_test)
+@safe unittest
+{
+    import std.math : fabs;
+    alias A = QuantileAlgo;
+    // A whole-count interval ends just inside the trimming edge. At this
+    // scale both absolute beta coordinates could round to the same value.
+    enum ulong n = 1UL << 52, cut = n / 2 + (1UL << 25);
+    const int[2] step = [0, 1];
+    assert(fabs(frequencyQuantile!(real, A.trimmedHarrellDavisMidpoint)(
+        step, [cut - 1, n - cut + 1], 0.5L) - 1.05630593864659375069e-8L) < 3e-22L);
+    assert(frequencyQuantile!(A.trimmedHarrellDavisMidpoint)(step, [cut, n - cut], 0.5) == 0);
+
+    const int[5] values = [-10, 0, 4, 10, 40], counts = [0, 120, 411, 390, 100];
+    int[] expanded;
+    foreach (i, count; counts)
+        foreach (_; 0 .. count) expanded ~= values[i];
+    const double[5] levels = [0.99, 0.01, 0.5, 0.75, 0.25];
+    auto table = frequencyQuantileTableSortFirst(values, counts);
+    static foreach (algo; [A.harrellDavisMidpoint, A.trimmedHarrellDavisMidpoint])
+    {{
+        auto expected = quantileAssumeSorted!algo(expanded, levels);
+        auto actual = frequencyQuantile!algo(values, counts, levels);
+        ulong[frequencyQuantileScratchLength!algo(values.length)] scratch;
+        double[levels.length] output;
+        frequencyQuantileAssumeSortedInto!algo(values, counts, levels, output, scratch[]);
+        foreach (i, p; levels)
+        {
+            assert(fabs(actual[i] - expected[i]) < 2e-11);
+            assert(table.quantile!algo(p) == actual[i]);
+            assert(output[i] == actual[i]);
+        }
+        assert(fabs(table.interquartileRange!algo() -
+            (expected[3] - expected[4])) < 3e-11);
     }}
 }
 
@@ -1595,7 +1637,8 @@ version(mir_stat_test) @system unittest
     alias A = QuantileAlgo;
     const int[5] values = [30, 2, 500, 7, 0], counts = [1, 2, 0, 1, 2];
     const int[6] expanded = [0, 0, 2, 2, 7, 30];
-    static foreach (a; [A.harrellDavis, A.trimmedHarrellDavis])
+    static foreach (a; [A.harrellDavis, A.trimmedHarrellDavis,
+                        A.harrellDavisMidpoint, A.trimmedHarrellDavisMidpoint])
     {{
         auto q = quantileAssumeSorted!a(expanded, [0.25, 0.5, 0.75]);
         const spread = q[2] - q[0];

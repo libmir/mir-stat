@@ -18,9 +18,8 @@ Algorithms used to calculate the quantile of an input `x` at probability `p`.
 
 Types 1 through 9 are the Hyndman-Fan estimators provided by R's `quantile` function.
 
-Ordinary quantiles support all eleven estimators, with optional midpoint integration
-for the two Harrell-Davis estimators, and default to type7.
-Frequency quantiles support all eleven estimators and default to type7.
+Ordinary and frequency quantiles support all eleven estimators, with optional
+midpoint integration for the two Harrell-Davis estimators, and default to type7.
 Relative quantiles support types 1 through 9 and both Harrell-Davis estimators,
 and default to type1. Choose the function according to what the weights represent.
 
@@ -348,10 +347,10 @@ enum QuantileAlgo {
         $(LINK2 https://arxiv.org/abs/2304.07265, Akinshin (2023), Weighted quantile estimators).
     +/
     trimmedHarrellDavis,
-    /// Ordinary Harrell-Davis with sixth-order corrected midpoint integration
+    /// Ordinary or frequency Harrell-Davis with sixth-order corrected midpoint integration
     /// on smooth beta intervals and direct beta probabilities elsewhere.
     harrellDavisMidpoint,
-    /// The same midpoint calculation on the retained intervals of ordinary
+    /// The same midpoint calculation on the retained intervals of ordinary or frequency
     /// trimmed Harrell-Davis. Uses the same trimming window as trimmedHarrellDavis.
     trimmedHarrellDavisMidpoint,
 }
