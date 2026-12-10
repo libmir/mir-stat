@@ -172,11 +172,13 @@ private struct HDMidpointWeights(bool variableWidth)
     private real a, b, mode, reflectedMode, peak;
     static if (variableWidth)
     {
-        private real rankWidth, maxWidth, modeOffset, nMinusOne, previousSuffix;
+        private real rankWidth, maxWidth, modeOffset, nMinusOne;
     }
-    else private real lower, upperTail;
-    private real previousRight = -1, previousProbability;
-    static if (!variableWidth) private bool previousUpper;
+    else
+    {
+        private real lower, upperTail, previousRight = -1, previousProbability;
+        private bool previousUpper;
+    }
 
     this(real a, real b, real n, real p) @safe pure nothrow @nogc
     {
@@ -264,7 +266,6 @@ private struct HDMidpointWeights(bool variableWidth)
                 const step = width / parts;
                 if (step > maxWidth || step * leftSlope > 0.25L || -step * rightSlope > 0.25L)
                     continue;
-                previousRight = real.nan;
                 const start = reflected ? -toMode : fromMode;
                 real mass = 0;
                 foreach (j; 0 .. parts)
@@ -628,27 +629,54 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
     }
     static if (midpointWeights)
         auto weights = HDMidpointWeights!(!ordinary)(a, b, effectiveSize, probability);
-    static if (!ordinary && midpointWeights)
-    real weightedInterval(real left, real right, real leftTail, real rightTail)
+    // Relative direct queries and variable-width midpoint fallbacks both
+    // consume adjacent intervals from independently accumulated mass tails.
+    enum useWeightedInterval = !ordinary && (!frequency || midpointWeights);
+    static if (useWeightedInterval)
     {
-        const integrated = weights.variableWidthMidpoint(left, right, leftTail, rightTail, probability, useOffsets);
-        if (integrated >= 0) return integrated;
-        // Use the small tail at each boundary. Consecutive direct intervals
-        // share an evaluation even when the two ends straddle the mean.
-        const leftUpper = useOffsets ? left > 0 : left > probability;
-        const rightUpper = useOffsets ? right > 0 : right > probability;
-        const start = left == weights.previousRight && leftTail == weights.previousSuffix ? weights.previousProbability :
-            (leftUpper ? tail!true(left, leftTail) : tail!false(left, leftTail));
-        const end = rightUpper ? tail!true(right, rightTail) : tail!false(right, rightTail);
-        weights.previousRight = right;
-        weights.previousSuffix = rightTail;
-        weights.previousProbability = end;
-        const mass = !rightUpper ? end - start : leftUpper ? start - end : 1 - start - end;
-        return mass < 0 ? 0 : mass;
+        struct Boundary { real probability; bool upper; }
+        real previousRight = real.nan, previousSuffix;
+        Boundary previous;
+        Boundary boundary(real x, real suffix, bool alreadyUpper)
+        {
+            static if (midpointWeights)
+            {
+                if (useOffsets ? x <= 0 : x <= probability)
+                    return Boundary(tail!false(x, suffix), false);
+            }
+            else if (!alreadyUpper)
+            {
+                // Select the tail by beta probability even for singular
+                // shapes, where the mean can be far from the median.
+                const lower = tail!false(x, suffix);
+                if (lower <= 0.5L) return Boundary(lower, false);
+            }
+            return Boundary(tail!true(x, suffix), true);
+        }
+        real weightedInterval(real left, real right, real leftTail, real rightTail)
+        {
+            static if (midpointWeights)
+            {
+                const integrated = weights.variableWidthMidpoint(left, right, leftTail, rightTail, probability, useOffsets);
+                if (integrated >= 0) return integrated;
+            }
+            const start = left == previousRight && leftTail == previousSuffix ?
+                previous : boundary(left, leftTail, false);
+            const end = boundary(right, rightTail, start.upper);
+            previousRight = right;
+            previousSuffix = rightTail;
+            previous = end;
+            const mass = !end.upper ? end.probability - start.probability :
+                start.upper ? start.probability - end.probability : 1 - start.probability - end.probability;
+            return mass < 0 ? 0 : mass;
+        }
     }
-    real lowerCDF = 0;
-    real previousTail = 0;
-    bool hasPreviousTail = false;
+    enum useDirectRankIntervals = !midpointWeights && !useWeightedInterval;
+    static if (useDirectRankIntervals)
+    {
+        real lowerCDF = 0, previousTail = 0;
+        bool hasPreviousTail = false;
+    }
     foreach (i; first .. end)
     {
         static if (trimmed)
@@ -672,7 +700,7 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
                         coefficients.put(coefficient);
                         estimate.put(coefficient * (valueAt(i) / scale));
                     }
-                    hasPreviousTail = false;
+                    static if (useDirectRankIntervals) hasPreviousTail = false;
                     continue;
                 }
             }
@@ -683,7 +711,7 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
                 upperCoordinate(i + 1) : window.upperTail;
             // Equal rounded prefixes may still enclose a nonzero upper mass.
             if (clippedRight <= clippedLeft && rightTail >= leftTail) continue;
-            static if (midpointWeights && !ordinary)
+            static if (useWeightedInterval)
                 auto coefficient = weightedInterval(clippedLeft, clippedRight,
                     leftTail, rightTail);
             else static if (midpointWeights)
@@ -694,7 +722,7 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
                 const upperCDF = tail!false(clippedRight, rightTail);
             }
         }
-        else static if (midpointWeights && !ordinary)
+        else static if (useWeightedInterval)
             auto coefficient = weightedInterval(lowerCoordinate(i), lowerCoordinate(i + 1),
                 upperCoordinate(i), upperCoordinate(i + 1));
         else static if (midpointWeights)
@@ -706,7 +734,7 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
         else
             const upperCDF = i + 1 == workspace.length ? 1.0L :
                 tail!false(lowerCoordinate(i + 1), upperCoordinate(i + 1));
-        static if (!midpointWeights)
+        static if (useDirectRankIntervals)
         {
             real coefficient;
             if (upperCDF <= 0.5L)

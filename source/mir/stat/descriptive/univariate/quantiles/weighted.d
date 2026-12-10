@@ -2257,6 +2257,24 @@ unittest
     testWeightedHDTinyBoundaries!real();
 }
 
+// The first boundary is below the beta mean but already past its median.
+// Its small upper probability determines the entire step estimate. In the
+// trimmed case the final interval also ends at the clipping boundary.
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.math : fabs;
+    const double[3] values = [0, 1, 1], weights = [1e-21, 1, 1];
+    static foreach (a; [QuantileAlgo.harrellDavis, QuantileAlgo.trimmedHarrellDavis])
+    {{
+        // Normalized beta integral from weights[0]/sum(weights) to the
+        // right edge (one or 1/sqrt(nEff)), evaluated at 90 decimal digits.
+        enum expected = a == QuantileAlgo.harrellDavis ?
+            1.4264230240030471434e-16 : 1.4260994094234551123e-16;
+        assert(fabs(rcWeightedQuantile!a(values, weights, 1e-18) / expected - 1) < 2e-13);
+    }}
+}
+
 // A step sample makes the estimate equal the beta mass above the step.
 version(mir_stat_test)
 @safe unittest
