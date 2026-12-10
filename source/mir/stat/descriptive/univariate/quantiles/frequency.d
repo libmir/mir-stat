@@ -366,6 +366,53 @@ version(mir_stat_test)
     assert(frequencyQuantile!(A.trimmedHarrellDavis)([0.0, 1.0, double.max], [3, 3, 3], 0.5) == 1);
 }
 
+version(mir_stat_test)
+@safe unittest
+{
+    import std.math : fabs;
+    // Integrate the beta density on either side of the count boundary,
+    // clipping to the equal-density window for the trimmed estimator.
+    enum ulong n = 1UL << 52, k = n / 4 - 1;
+    const ulong[2] counts = [k, n - k];
+    const int[2] values = [0, 1];
+    auto table = frequencyQuantileTableSortFirst(values, counts);
+    static foreach (algo; [QuantileAlgo.harrellDavis, QuantileAlgo.trimmedHarrellDavis])
+    {{
+        enum expected = algo == QuantileAlgo.harrellDavis ?
+            0.5000000114405866951192596959L : 0.5000000120926145648882796691L;
+        assert(fabs(frequencyQuantile!algo(values, counts, 0.25) - expected) < 8e-16L);
+        assert(fabs(table.quantile!algo(0.25) - expected) < 8e-16L);
+        // The upper quartile lies entirely on the unit plateau to this precision.
+        assert(fabs(frequencyInterquartileRange!algo(values, counts) - (1 - expected)) < 8e-16L);
+        assert(fabs(table.interquartileRange!algo() - (1 - expected)) < 8e-16L);
+    }}
+}
+
+version(mir_stat_test)
+@safe unittest
+{
+    import std.math : fabs, nextDown, nextUp;
+    // At the middle probability the first beta shape reaches 65,536.
+    // Integrate over the equal-density window at each represented input.
+    const p = 65536.0 / 200004;
+    const levels = [nextDown(p), p, nextUp(p)];
+    const expected = [0.97946648351990009629L, 0.97946648351991799365L,
+        0.97946648351993589100L];
+    const result = frequencyQuantile!(QuantileAlgo.trimmedHarrellDavis)(
+        [0, 1], [65325, 134678], levels);
+    foreach (i, reference; expected)
+        assert(fabs(result[i] - reference) < 1e-14L);
+    assert(result[0] < result[1] && result[1] < result[2]);
+
+    // At the window-width cutoff, converting an interior row to an offset
+    // and back would perturb the coordinate used by mixed-tail interpolation.
+    import std.math : sqrt;
+    const cutoff = 4 / sqrt(100003.0);
+    const nearCutoff = frequencyQuantile!(QuantileAlgo.trimmedHarrellDavis)(
+        [0, 1], [1300, 98703], [nextDown(cutoff), cutoff, nextUp(cutoff)]);
+    assert(nearCutoff[0] <= nearCutoff[1] && nearCutoff[1] <= nearCutoff[2]);
+}
+
 /++ Copy and order positive-count rows before evaluating expanded-sample quantiles.
 Params:
     F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double

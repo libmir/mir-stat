@@ -5,6 +5,32 @@ import mir.stat.descriptive.univariate.quantiles.common;
 
 import mir.math.sum: Summation, Summator;
 
+// Offsets from p avoid rounding a narrow frequency window to absolute
+// probabilities. At p the log-density slope simplifies to (2*p-1)/(p*q).
+private TrimmedHDWindow frequencyHDOffsetWindow(real p, real n, real a, real b, real width)
+    @safe pure nothrow @nogc
+{
+    import mir.stat.distribution.internal.beta_large_shape : betaLog1pmx;
+    const q = 1 - p;
+    const slope = (2 * p - 1) / (p * q);
+    real logDensityRatio(real offset)
+    {
+        return slope * offset + (a - 1) * betaLog1pmx(offset / p)
+            + (b - 1) * betaLog1pmx(-offset / q);
+    }
+    const modeOffset = (2 * p - 1) / (n - 1);
+    real low = modeOffset - width, high = modeOffset;
+    for (;;)
+    {
+        const mid = low + (high - low) / 2;
+        if (mid == low || mid == high) break;
+        if (logDensityRatio(mid) < logDensityRatio(mid + width)) low = mid;
+        else high = mid;
+    }
+    const left = low + (high - low) / 2, right = left + width;
+    return TrimmedHDWindow(left, right, -left, -right);
+}
+
 // An asymmetric interior highest-density interval has equal endpoint densities.
 private real trimmedHDInteriorLower(real a, real b, real width)
     @safe pure nothrow @nogc
@@ -323,16 +349,81 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
         else
             return workspace[i].upper;
     }
-    real upperCoordinate(size_t i) { return upperMass(i) / total; }
+    static if (trimmed)
+        const edge = TrimmedHDMedianEdge.prepare(probability, effectiveSize, total, squares);
+    static if (frequency)
+    {
+        import mir.stat.distribution.internal.beta_large_shape : useLargeShapeBeta;
+        const bothShapesLarge = useLargeShapeBeta(a, b);
+        static if (trimmed)
+        {
+            import mir.stat.distribution.internal.beta_large_shape : useLargeShapeBetaTail;
+            import std.algorithm : min;
+            import std.math : sqrt;
+            const width = 1 / sqrt(total);
+            // Keep the dedicated median-edge calculation. For windows far
+            // wider than the smaller tail, use the general logarithmic solver.
+            const offsetWindow = useLargeShapeBetaTail(a, b) && edge.radius == 0 &&
+                width <= min(probability, 1 - probability) / 4;
+            const useOffsets = offsetWindow && bothShapesLarge;
+        }
+        else const useOffsets = bothShapesLarge;
+        WeightedQuantileExpansion target;
+        if (useOffsets)
+            target = WeightedQuantileExpansion(total) * WeightedQuantileExpansion(probability);
+    }
+    else enum useOffsets = false;
+
+    real lowerCoordinate(size_t i)
+    {
+        const count = i == 0 ? 0 : workspace[i - 1].cumulative;
+        static if (frequency)
+            if (useOffsets) return ((cast(real)count - target.hi) - target.lo) / total;
+        return count / total;
+    }
+    real upperCoordinate(size_t i)
+    {
+        static if (frequency)
+            if (useOffsets) return -lowerCoordinate(i);
+        return i == workspace.length ? 0 : upperMass(i) / total;
+    }
+    real tail(bool upper)(real lower, real suffix)
+    {
+        static if (frequency)
+            if (useOffsets)
+            {
+                import mir.stat.distribution.internal.beta_large_shape : betaTailAtDisplacement;
+                if (lower <= -probability) return upper ? 1 : 0;
+                if (lower >= 1 - probability) return upper ? 0 : 1;
+                return betaTailAtDisplacement!upper(probability + lower, a, b,
+                    -(effectiveSize + 1) * lower);
+            }
+        static if (upper) return weightedBetaBoundary(suffix, lower, b, a);
+        else return weightedBetaBoundary(lower, suffix, a, b);
+    }
     Summator!(real, Summation.kahan) coefficients, estimate;
     size_t first = 0, end = workspace.length;
     static if (trimmed)
     {
         import std.algorithm: min, max;
-        const edge = TrimmedHDMedianEdge.prepare(probability, effectiveSize, total, squares);
-        const window = edge.radius == 0 ? trimmedHDWindow(a, b, effectiveSize) :
-            TrimmedHDWindow(edge.lower + edge.shift, (1 - edge.lower) + edge.shift,
-                (1 - edge.lower) - edge.shift, edge.lower - edge.shift);
+        TrimmedHDWindow queryWindow()
+        {
+            static if (frequency)
+                if (offsetWindow)
+                {
+                    const window = frequencyHDOffsetWindow(probability, total, a, b, width);
+                    if (useOffsets) return window;
+                    // Mixed-shape tails interpolate at absolute mass coordinates.
+                    // Convert only the window edges and keep the original row masses.
+                    const q = 1 - probability;
+                    return TrimmedHDWindow(probability + window.lower, probability + window.upper,
+                        q + window.lowerTail, q + window.upperTail);
+                }
+            return edge.radius == 0 ? trimmedHDWindow(a, b, effectiveSize) :
+                TrimmedHDWindow(edge.lower + edge.shift, (1 - edge.lower) + edge.shift,
+                    (1 - edge.lower) - edge.shift, edge.lower - edge.shift);
+        }
+        const window = queryWindow();
         const lower = window.lower, upper = window.upper;
         // The near-median edge check is needed only within the window or
         // its rounding margin. Search each tail in its own mass coordinate.
@@ -375,11 +466,11 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
         static if (centered) lowIndex = end;
         foreach (i; first .. end)
         {
-            const left = i == 0 ? 0.0L : workspace[i - 1].cumulative / total;
-            const right = i + 1 == workspace.length ? 1.0L : workspace[i].cumulative / total;
+            const left = lowerCoordinate(i);
+            const right = lowerCoordinate(i + 1);
             const leftTail = left >= lower ? upperCoordinate(i) : window.lowerTail;
             const rightTail = right <= upper ?
-                (i + 1 == workspace.length ? 0.0L : upperCoordinate(i + 1)) : window.upperTail;
+                upperCoordinate(i + 1) : window.upperTail;
             const overlap = edge.radius == 0 ? -1.0L : edgeOverlap(i, right);
             if (overlap >= 0 ? overlap == 0 :
                 min(right, upper) <= max(left, lower) && rightTail >= leftTail) continue;
@@ -420,8 +511,8 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
     {
         static if (trimmed)
         {
-            const left = i == 0 ? 0.0L : workspace[i - 1].cumulative / total;
-            const right = i + 1 == workspace.length ? 1.0L : workspace[i].cumulative / total;
+            const left = lowerCoordinate(i);
+            const right = lowerCoordinate(i + 1);
             if (edge.radius != 0)
             {
                 const overlap = edgeOverlap(i, right);
@@ -447,27 +538,26 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
             // Preserve independently accumulated suffixes for unclipped edges.
             const leftTail = left >= lower ? upperCoordinate(i) : window.lowerTail;
             const rightTail = right <= upper ?
-                (i + 1 == workspace.length ? 0.0L : upperCoordinate(i + 1)) : window.upperTail;
+                upperCoordinate(i + 1) : window.upperTail;
             // Equal rounded prefixes may still enclose a nonzero upper mass.
             if (clippedRight <= clippedLeft && rightTail >= leftTail) continue;
             static if (midpointWeights)
                 auto coefficient = weights.interval(clippedLeft, clippedRight, leftTail, rightTail);
             else
             {
-                lowerCDF = weightedBetaBoundary(clippedLeft, leftTail, a, b);
-                const upperCDF = weightedBetaBoundary(clippedRight, rightTail, a, b);
+                lowerCDF = tail!false(clippedLeft, leftTail);
+                const upperCDF = tail!false(clippedRight, rightTail);
             }
         }
         else static if (midpointWeights)
         {
-            const left = i == 0 ? 0.0L : workspace[i - 1].cumulative / total;
+            const left = lowerCoordinate(i);
             auto coefficient = weights.interval(left, workspace[i].cumulative / total,
                 upperCoordinate(i), i + 1 == end ? 0.0L : upperCoordinate(i + 1));
         }
         else
             const upperCDF = i + 1 == workspace.length ? 1.0L :
-                weightedBetaBoundary(workspace[i].cumulative / total,
-                    upperCoordinate(i + 1), a, b);
+                tail!false(lowerCoordinate(i + 1), upperCoordinate(i + 1));
         static if (!midpointWeights)
         {
             real coefficient;
@@ -479,11 +569,10 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
             else
             {
                 static if (trimmed)
-                    const upperTail = weightedBetaBoundary(rightTail, clippedRight, b, a);
+                    const upperTail = tail!true(clippedRight, rightTail);
                 else
                     const upperTail = i + 1 == workspace.length ? 0.0L :
-                        weightedBetaBoundary(upperCoordinate(i + 1),
-                            workspace[i].cumulative / total, b, a);
+                        tail!true(lowerCoordinate(i + 1), upperCoordinate(i + 1));
                 if (lowerCDF >= 0.5L)
                 {
                     // Adjacent retained intervals share this boundary. Reuse its
@@ -495,10 +584,9 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
                     else
                     {
                         static if (trimmed)
-                            coefficient = weightedBetaBoundary(leftTail, clippedLeft, b, a) - upperTail;
+                            coefficient = tail!true(clippedLeft, leftTail) - upperTail;
                         else
-                            coefficient = weightedBetaBoundary(upperCoordinate(i),
-                                i == 0 ? 0.0L : workspace[i - 1].cumulative / total, b, a) - upperTail;
+                            coefficient = tail!true(lowerCoordinate(i), upperCoordinate(i)) - upperTail;
                     }
                 }
                 else

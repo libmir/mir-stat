@@ -214,7 +214,7 @@ version(mir_stat_test)
 
 private enum betaLargeShapeMinimum = 65_536;
 
-private bool useLargeShapeBeta(T)(T a, T b)
+package(mir.stat) bool useLargeShapeBeta(T)(T a, T b)
     @safe pure nothrow @nogc
 {
     return a >= betaLargeShapeMinimum && b >= betaLargeShapeMinimum &&
@@ -225,7 +225,7 @@ private bool useLargeShapeBeta(T)(T a, T b)
 // term at 128 is below binary128 precision as well.
 private enum betaMixedShapeMinimum(T) = T.mant_dig <= 64 ? 16 : 128;
 
-package(mir.stat.distribution) bool useLargeShapeBetaTail(T)(T a, T b)
+package(mir.stat) bool useLargeShapeBetaTail(T)(T a, T b)
     @safe pure nothrow @nogc
 {
     return (a >= betaLargeShapeMinimum || b >= betaLargeShapeMinimum) &&
@@ -289,17 +289,26 @@ version (mir_stat_test)
 private real betaLargeShapeTailAt(bool upper)(real x, real a, real b)
     @safe pure nothrow @nogc
 {
-    import std.math : frexp, ldexp, sqrt;
+    import std.math : frexp, ldexp;
     if (x == 0) return upper ? 1 : 0;
     if (x == 1) return upper ? 0 : 1;
 
     const large = a > b ? a : b;
-    const small = a > b ? b : a;
     int exponent;
     frexp(large, exponent);
     const scaled = betaScaledDisplacement(x, ldexp(a, -exponent), ldexp(b, -exponent));
     // LDC 1.43 can turn an exact zero into a nonzero value in ldexp (ldc-developers/ldc#5302).
     const displacement = scaled == 0 ? 0.0L : ldexp(scaled, exponent);
+    return betaTailAtDisplacement!upper(x, a, b, displacement);
+}
+
+// The caller can supply a more accurate a - (a+b)*x from count coordinates.
+package(mir.stat) real betaTailAtDisplacement(bool upper)(real x, real a, real b, real displacement)
+    @safe pure nothrow @nogc
+{
+    import std.math : sqrt;
+    const large = a > b ? a : b;
+    const small = a > b ? b : a;
     const reflect = displacement < 0;
     if (reflect)
     {
