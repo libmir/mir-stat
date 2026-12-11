@@ -344,6 +344,29 @@ version(mir_stat_test)
 }
 
 version(mir_stat_test)
+@safe pure nothrow unittest
+{
+    // Both observations survive the shift exactly, but their HD center
+    // lies between them. A zero-weight outlier must not affect the origin.
+    double[513] values, weights;
+    values[0 .. 250] = 0;
+    values[250 .. 512] = 2;
+    values[512] = 0;
+    weights[0 .. 512] = 1;
+    weights[512] = 0;
+    static foreach (algo; [QuantileAlgo.harrellDavis, QuantileAlgo.harrellDavisMidpoint])
+    {{
+        const expected = weightedMedianAbsoluteDeviation!algo(values, weights);
+        foreach (shift; [1e16, -1e16])
+        {
+            auto shifted = values;
+            shifted[0 .. 512] += shift;
+            assert(weightedMedianAbsoluteDeviation!algo(shifted, weights) == expected);
+        }
+    }}
+}
+
+version(mir_stat_test)
 @safe pure nothrow @nogc unittest
 {
     import std.math: ldexp, nextUp;

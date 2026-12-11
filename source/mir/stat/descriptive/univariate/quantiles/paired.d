@@ -2487,8 +2487,7 @@ package meanType!F allocatedWeightedMAD(F, WeightInterpretation interpretation, 
     }
     else
     {
-        static if (interpretation == WeightInterpretation.frequency &&
-            isHarrellDavis!algorithm && !isTrimmedHarrellDavis!algorithm)
+        static if (isHarrellDavis!algorithm && !isTrimmedHarrellDavis!algorithm)
         {
             import mir.ndslice.topology : vmap;
             import std.algorithm : min, max;
