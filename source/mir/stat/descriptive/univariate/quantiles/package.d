@@ -217,6 +217,31 @@ version(mir_stat_test) @safe pure nothrow @nogc unittest
     static assert(!__traits(compiles, rcWeightedQuantile!(A.harrellDavis, M.fractionalRank)(clean, scaled, 0.5)));
 }
 
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.math : fabs;
+    alias A = QuantileAlgo;
+    const double[5] values = [0, 0, 0, 1, 1e40];
+    const int[5] counts = [1, 1, 2, 26, 1];
+    double[31] expanded;
+    expanded[0 .. 4] = 0;
+    expanded[4 .. 30] = 1;
+    expanded[30] = 1e40;
+
+    // Beta(2, 30) has upper tail (1-x)^^30 * (1+30*x). The last
+    // observation makes its tiny remaining probability visible.
+    // For Beta(1, 31), clip (1-x)^^31 at 1/sqrt(31) and renormalize.
+    static foreach (a; [A.harrellDavis, A.trimmedHarrellDavis])
+    {{
+        enum p = a == A.harrellDavis ? 1.0 / 16 : 1.0 / 32;
+        enum expected = a == A.harrellDavis ?
+            0.077756105164591730898 : 0.011669838490998329842;
+        assert(fabs(quantileAssumeSorted!a(expanded, p) / expected - 1) < 2e-13);
+        assert(fabs(rcFrequencyQuantile!a(values, counts, p) / expected - 1) < 2e-13);
+    }}
+}
+
 version(mir_stat_test) unittest
 {
     alias A = QuantileAlgo;
@@ -226,7 +251,8 @@ version(mir_stat_test) unittest
     static foreach (a; [A.harrellDavisMidpoint, A.trimmedHarrellDavisMidpoint])
     {
         static assert(__traits(compiles, frequencyQuantile!a(data, weights, 0.5)));
-        static assert(!__traits(compiles, weightedQuantile!a(data, weights, 0.5)));
+        static assert(__traits(compiles, weightedQuantile!a(data, weights, 0.5)));
+        static assert(!__traits(compiles, weightedQuantile!(a, RelativeQuantileMethod.fractionalRank)(data, weights, 0.5)));
     }
 }
 
