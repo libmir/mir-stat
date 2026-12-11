@@ -629,14 +629,22 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
     }
     static if (midpointWeights)
         auto weights = HDMidpointWeights!(!ordinary)(a, b, effectiveSize, probability);
-    // Relative direct queries and variable-width midpoint fallbacks both
-    // consume adjacent intervals from independently accumulated mass tails.
-    enum useWeightedInterval = !ordinary && (!frequency || midpointWeights);
-    static if (useWeightedInterval)
+    static if (!midpointWeights || !ordinary)
     {
-        struct Boundary { real probability; bool upper; }
-        real previousRight = real.nan, previousSuffix;
-        Boundary previous;
+        static struct Boundary
+        {
+            real probability;
+            bool upper;
+
+            real massTo(Boundary next) const
+            {
+                const mass = !next.upper ? next.probability - probability :
+                    upper ? probability - next.probability : 1 - probability - next.probability;
+                // Roundoff in nearly equal probabilities can produce a negative weight.
+                return mass < 0 ? 0 : mass;
+            }
+        }
+        Boundary previous = Boundary(0, false);
         Boundary boundary(real x, real suffix, bool alreadyUpper)
         {
             static if (midpointWeights)
@@ -653,29 +661,27 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
             }
             return Boundary(tail!true(x, suffix), true);
         }
-        real weightedInterval(real left, real right, real leftTail, real rightTail)
+        static if (trimmed || midpointWeights)
         {
-            static if (midpointWeights)
+            // Clipping and midpoint integration can interrupt a run of direct
+            // intervals. Verify both coordinates before reusing a boundary.
+            real previousRight = real.nan, previousSuffix;
+            real interval(real left, real right, real leftTail, real rightTail)
             {
-                const integrated = weights.variableWidthMidpoint(left, right, leftTail, rightTail, probability, useOffsets);
-                if (integrated >= 0) return integrated;
+                static if (midpointWeights)
+                {
+                    const integrated = weights.variableWidthMidpoint(left, right,
+                        leftTail, rightTail, probability, useOffsets);
+                    if (integrated >= 0) return integrated;
+                }
+                const start = left == previousRight && leftTail == previousSuffix ?
+                    previous : boundary(left, leftTail, false);
+                previous = boundary(right, rightTail, start.upper);
+                previousRight = right;
+                previousSuffix = rightTail;
+                return start.massTo(previous);
             }
-            const start = left == previousRight && leftTail == previousSuffix ?
-                previous : boundary(left, leftTail, false);
-            const end = boundary(right, rightTail, start.upper);
-            previousRight = right;
-            previousSuffix = rightTail;
-            previous = end;
-            const mass = !end.upper ? end.probability - start.probability :
-                start.upper ? start.probability - end.probability : 1 - start.probability - end.probability;
-            return mass < 0 ? 0 : mass;
         }
-    }
-    enum useDirectRankIntervals = !midpointWeights && !useWeightedInterval;
-    static if (useDirectRankIntervals)
-    {
-        real lowerCDF = 0, previousTail = 0;
-        bool hasPreviousTail = false;
     }
     foreach (i; first .. end)
     {
@@ -700,7 +706,6 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
                         coefficients.put(coefficient);
                         estimate.put(coefficient * (valueAt(i) / scale));
                     }
-                    static if (useDirectRankIntervals) hasPreviousTail = false;
                     continue;
                 }
             }
@@ -711,71 +716,29 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
                 upperCoordinate(i + 1) : window.upperTail;
             // Equal rounded prefixes may still enclose a nonzero upper mass.
             if (clippedRight <= clippedLeft && rightTail >= leftTail) continue;
-            static if (useWeightedInterval)
-                auto coefficient = weightedInterval(clippedLeft, clippedRight,
-                    leftTail, rightTail);
-            else static if (midpointWeights)
+            static if (ordinary && midpointWeights)
                 auto coefficient = weights.interval(clippedLeft, clippedRight, leftTail, rightTail);
             else
-            {
-                lowerCDF = tail!false(clippedLeft, leftTail);
-                const upperCDF = tail!false(clippedRight, rightTail);
-            }
+                auto coefficient = interval(clippedLeft, clippedRight, leftTail, rightTail);
         }
-        else static if (useWeightedInterval)
-            auto coefficient = weightedInterval(lowerCoordinate(i), lowerCoordinate(i + 1),
-                upperCoordinate(i), upperCoordinate(i + 1));
-        else static if (midpointWeights)
+        else static if (!midpointWeights)
+        {
+            // Untrimmed rows share every boundary. The first lower tail
+            // and the last upper tail are both exactly zero.
+            const next = i + 1 == end ? Boundary(0, true) :
+                boundary(lowerCoordinate(i + 1), upperCoordinate(i + 1), previous.upper);
+            auto coefficient = previous.massTo(next);
+            previous = next;
+        }
+        else static if (ordinary)
         {
             const left = lowerCoordinate(i);
             auto coefficient = weights.interval(left, workspace[i].cumulative / total,
                 upperCoordinate(i), i + 1 == end ? 0.0L : upperCoordinate(i + 1));
         }
         else
-            const upperCDF = i + 1 == workspace.length ? 1.0L :
-                tail!false(lowerCoordinate(i + 1), upperCoordinate(i + 1));
-        static if (useDirectRankIntervals)
-        {
-            real coefficient;
-            if (upperCDF <= 0.5L)
-            {
-                coefficient = upperCDF - lowerCDF;
-                hasPreviousTail = false;
-            }
-            else
-            {
-                static if (trimmed)
-                    const upperTail = tail!true(clippedRight, rightTail);
-                else
-                    const upperTail = i + 1 == workspace.length ? 0.0L :
-                        tail!true(lowerCoordinate(i + 1), upperCoordinate(i + 1));
-                if (lowerCDF >= 0.5L)
-                {
-                    // Adjacent retained intervals share this boundary. Reuse its
-                    // upper probability instead of evaluating the beta tail twice.
-                    // Skipped interior intervals have zero mass in both coordinates;
-                    // intervals skipped before the trimmed window leave the flag unset.
-                    if (hasPreviousTail)
-                        coefficient = previousTail - upperTail;
-                    else
-                    {
-                        static if (trimmed)
-                            coefficient = tail!true(clippedLeft, leftTail) - upperTail;
-                        else
-                            coefficient = tail!true(lowerCoordinate(i), upperCoordinate(i)) - upperTail;
-                    }
-                }
-                else
-                    coefficient = 1 - lowerCDF - upperTail;
-                previousTail = upperTail;
-                hasPreviousTail = true;
-            }
-            // Roundoff in nearly identical beta evaluations must not create a
-            // negative averaging weight. Renormalize the resulting coefficients.
-            if (coefficient < 0)
-                coefficient = 0;
-            lowerCDF = upperCDF;
-        }
+            auto coefficient = interval(lowerCoordinate(i), lowerCoordinate(i + 1),
+                upperCoordinate(i), upperCoordinate(i + 1));
         coefficients.put(coefficient);
         estimate.put(coefficient * (valueAt(i) / scale));
     }
