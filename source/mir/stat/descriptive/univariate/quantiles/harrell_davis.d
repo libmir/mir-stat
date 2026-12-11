@@ -169,15 +169,14 @@ private real weightedBetaBoundary(real mass, real complement, real a, real b)
 // Two roots therefore bound all intervals with |slope|/n <= 1/4.
 private struct HDMidpointWeights(bool variableWidth)
 {
-    private real a, b, mode, reflectedMode, peak;
+    private real a, b, mode, reflectedMode, peak, nMinusOne;
     static if (variableWidth)
     {
-        private real rankWidth, maxWidth, modeOffset, nMinusOne;
+        private real rankWidth, maxWidth, modeOffset;
     }
     else
     {
-        private real lower, upperTail, previousRight = -1, previousProbability;
-        private bool previousUpper;
+        private real lower, upperTail;
     }
 
     this(real a, real b, real n, real p) @safe pure nothrow @nogc
@@ -193,13 +192,13 @@ private struct HDMidpointWeights(bool variableWidth)
         }
         this.a = a;
         this.b = b;
+        nMinusOne = n - 1;
         mode = (a - 1) / (a + b - 2);
         reflectedMode = (b - 1) / (a + b - 2);
         peak = a <= b ? betaPDF(mode, a, b) : betaPDF(reflectedMode, b, a);
         static if (variableWidth)
         {
             rankWidth = 1 / n;
-            nMinusOne = n - 1;
             modeOffset = (2 * p - 1) / nMinusOne;
             maxWidth = 0.15L * sqrt(p * (1 - p) / (n + 2));
         }
@@ -210,36 +209,27 @@ private struct HDMidpointWeights(bool variableWidth)
         }
     }
 
+    // Both midpoint paths return a negative sentinel for direct beta evaluation.
     static if (!variableWidth)
-    real interval(real left, real right, real leftTail, real rightTail)
-        @safe pure nothrow @nogc
+    real fixedWidthMidpoint(real left, real right, real leftTail, real rightTail)
+        const @safe pure nothrow @nogc
     {
-        if (left >= lower && rightTail >= upperTail)
+        if (left < lower || rightTail < upperTail) return -1;
+        if (left < 0.5L)
         {
-            previousRight = -1;
-            return left < 0.5L ? corrected(left, right, a, b, mode, reflectedMode)
-                : corrected(rightTail, leftTail, b, a, reflectedMode, mode);
+            const width = right - left;
+            return correctedAt(width, (left - mode) + width / 2, a, b, mode, reflectedMode);
         }
-
-        const upper = left >= mode;
-        const start = left == previousRight && upper == previousUpper ? previousProbability :
-            (upper ? weightedBetaBoundary(leftTail, left, b, a) : weightedBetaBoundary(left, leftTail, a, b));
-        const end = upper ? weightedBetaBoundary(rightTail, right, b, a) :
-            weightedBetaBoundary(right, rightTail, a, b);
-        previousRight = right;
-        previousProbability = end;
-        previousUpper = upper;
-        const mass = upper ? start - end : end - start;
-        return mass < 0 ? 0 : mass;
+        const width = leftTail - rightTail;
+        return correctedAt(width, (rightTail - reflectedMode) + width / 2, b, a, reflectedMode, mode);
     }
 
-    // Return a negative sentinel when the direct beta tails are required.
     // In offset coordinates left and right are measured from p and the
     // suffixes from 1-p. In absolute coordinates use the smaller tail to
     // retain the width of a row near one. Trimmed callers pass clipped edges.
     static if (variableWidth)
     real variableWidthMidpoint(real left, real right, real leftTail,
-        real rightTail, real p, bool offsets) @safe pure nothrow @nogc
+        real rightTail, real p, bool offsets) const @safe pure nothrow @nogc
     {
         const reflected = offsets ? left >= 0 : left >= 0.5L;
         const width = reflected ? leftTail - rightTail : right - left;
@@ -271,9 +261,9 @@ private struct HDMidpointWeights(bool variableWidth)
                 foreach (j; 0 .. parts)
                 {
                     const delta = start + (j + 0.5L) * step;
-                    mass += reflected ? correctedAt(step, reflectedMode + delta, delta,
+                    mass += reflected ? correctedAt(step, delta,
                         b, a, reflectedMode, mode) :
-                        correctedAt(step, mode + delta, delta, a, b, mode, reflectedMode);
+                        correctedAt(step, delta, a, b, mode, reflectedMode);
                 }
                 return mass;
             }
@@ -282,16 +272,7 @@ private struct HDMidpointWeights(bool variableWidth)
         return -1;
     }
 
-    static if (!variableWidth)
-    private real corrected(real left, real right, real a, real b, real mode, real complementMode)
-        const @safe pure nothrow @nogc
-    {
-        const width = right - left;
-        const x = left + width / 2;
-        return correctedAt(width, x, x - mode, a, b, mode, complementMode);
-    }
-
-    private real correctedAt(real width, real x, real delta,
+    private real correctedAt(real width, real delta,
         real a, real b, real mode, real complementMode) const @safe pure nothrow @nogc
     {
         import mir.stat.distribution.internal.beta_large_shape : betaLog1pmx;
@@ -301,14 +282,10 @@ private struct HDMidpointWeights(bool variableWidth)
         // use normalized beta mass, including partly trimmed intervals.
         const logRatio = (a - 1) * betaLog1pmx(delta / mode)
                        + (b - 1) * betaLog1pmx(-delta / complementMode);
-        // Variable-width rows retain the displacement from the mode even when
-        // rounding x near one would discard digits from its complement.
-        static if (variableWidth) const complement = complementMode - delta;
-        else const complement = 1 - x;
+        // Form both coordinates from the displacement to preserve small tails.
+        const x = mode + delta, complement = complementMode - delta;
         const u = width / x, v = width / complement;
-        static if (variableWidth)
-            const slope = -nMinusOne * delta * u / complement;
-        else const slope = (a - 1) * u - (b - 1) * v;
+        const slope = -nMinusOne * delta * u / complement;
         real previous = 1, current = slope, correction = 1;
         // Match powers in x(1-x)g' = [(a-1)-(a+b-2)x]g. Integrating
         // g(x+width*z)/g(x) over [-1/2,1/2] retains only even powers.
@@ -629,58 +606,58 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
     }
     static if (midpointWeights)
         auto weights = HDMidpointWeights!(!ordinary)(a, b, effectiveSize, probability);
-    static if (!midpointWeights || !ordinary)
+    static struct Boundary
     {
-        static struct Boundary
-        {
-            real probability;
-            bool upper;
+        real probability;
+        bool upper;
 
-            real massTo(Boundary next) const
-            {
-                const mass = !next.upper ? next.probability - probability :
-                    upper ? probability - next.probability : 1 - probability - next.probability;
-                // Roundoff in nearly equal probabilities can produce a negative weight.
-                return mass < 0 ? 0 : mass;
-            }
+        real massTo(Boundary next) const
+        {
+            const mass = !next.upper ? next.probability - probability :
+                upper ? probability - next.probability : 1 - probability - next.probability;
+            // Roundoff in nearly equal probabilities can produce a negative weight.
+            return mass < 0 ? 0 : mass;
         }
-        Boundary previous = Boundary(0, false);
-        Boundary boundary(real x, real suffix, bool alreadyUpper)
+    }
+    Boundary previous = Boundary(0, false);
+    Boundary boundary(real x, real suffix, bool alreadyUpper)
+    {
+        static if (midpointWeights)
+        {
+            if (useOffsets ? x <= 0 : x <= probability)
+                return Boundary(tail!false(x, suffix), false);
+        }
+        else if (!alreadyUpper)
+        {
+            // Select the tail by beta probability even for singular
+            // shapes, where the mean can be far from the median.
+            const lower = tail!false(x, suffix);
+            if (lower <= 0.5L) return Boundary(lower, false);
+        }
+        return Boundary(tail!true(x, suffix), true);
+    }
+    static if (trimmed || midpointWeights)
+    {
+        // Clipping and midpoint integration can interrupt a run of direct
+        // intervals. Verify both coordinates before reusing a boundary.
+        real previousRight = real.nan, previousSuffix;
+        real interval(real left, real right, real leftTail, real rightTail)
         {
             static if (midpointWeights)
             {
-                if (useOffsets ? x <= 0 : x <= probability)
-                    return Boundary(tail!false(x, suffix), false);
-            }
-            else if (!alreadyUpper)
-            {
-                // Select the tail by beta probability even for singular
-                // shapes, where the mean can be far from the median.
-                const lower = tail!false(x, suffix);
-                if (lower <= 0.5L) return Boundary(lower, false);
-            }
-            return Boundary(tail!true(x, suffix), true);
-        }
-        static if (trimmed || midpointWeights)
-        {
-            // Clipping and midpoint integration can interrupt a run of direct
-            // intervals. Verify both coordinates before reusing a boundary.
-            real previousRight = real.nan, previousSuffix;
-            real interval(real left, real right, real leftTail, real rightTail)
-            {
-                static if (midpointWeights)
-                {
+                static if (ordinary)
+                    const integrated = weights.fixedWidthMidpoint(left, right, leftTail, rightTail);
+                else
                     const integrated = weights.variableWidthMidpoint(left, right,
                         leftTail, rightTail, probability, useOffsets);
-                    if (integrated >= 0) return integrated;
-                }
-                const start = left == previousRight && leftTail == previousSuffix ?
-                    previous : boundary(left, leftTail, false);
-                previous = boundary(right, rightTail, start.upper);
-                previousRight = right;
-                previousSuffix = rightTail;
-                return start.massTo(previous);
+                if (integrated >= 0) return integrated;
             }
+            const start = left == previousRight && leftTail == previousSuffix ?
+                previous : boundary(left, leftTail, false);
+            previous = boundary(right, rightTail, start.upper);
+            previousRight = right;
+            previousSuffix = rightTail;
+            return start.massTo(previous);
         }
     }
     foreach (i; first .. end)
@@ -716,10 +693,7 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
                 upperCoordinate(i + 1) : window.upperTail;
             // Equal rounded prefixes may still enclose a nonzero upper mass.
             if (clippedRight <= clippedLeft && rightTail >= leftTail) continue;
-            static if (ordinary && midpointWeights)
-                auto coefficient = weights.interval(clippedLeft, clippedRight, leftTail, rightTail);
-            else
-                auto coefficient = interval(clippedLeft, clippedRight, leftTail, rightTail);
+            auto coefficient = interval(clippedLeft, clippedRight, leftTail, rightTail);
         }
         else static if (!midpointWeights)
         {
@@ -729,12 +703,6 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
                 boundary(lowerCoordinate(i + 1), upperCoordinate(i + 1), previous.upper);
             auto coefficient = previous.massTo(next);
             previous = next;
-        }
-        else static if (ordinary)
-        {
-            const left = lowerCoordinate(i);
-            auto coefficient = weights.interval(left, workspace[i].cumulative / total,
-                upperCoordinate(i), i + 1 == end ? 0.0L : upperCoordinate(i + 1));
         }
         else
             auto coefficient = interval(lowerCoordinate(i), lowerCoordinate(i + 1),

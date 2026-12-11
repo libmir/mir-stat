@@ -3455,6 +3455,30 @@ version(mir_stat_test)
         quantileAssumeSorted!(A.harrellDavis)(values[0 .. 9], 0.3));
 }
 
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.math : fabs;
+    alias A = QuantileAlgo;
+    // The first midpoint interval starts at 104/1023. Check the direct
+    // lower tail on either side of the switch and its reflected upper tail.
+    // Reference: binomial probabilities P(X >= 128) for n = 1023, p = k/n.
+    const real[3] expected = [0.006617703196051815L, 0.008887133060336762L, 0.011792480599850804L];
+    real[1023] values;
+    foreach (j, target; expected)
+    {
+        const k = 103 + j;
+        values[0 .. k] = -1;
+        values[k .. $] = 0;
+        const lower = quantileAssumeSorted!(real, A.harrellDavisMidpoint)(values, 0.125L);
+        values[0 .. $ - k] = 0;
+        values[$ - k .. $] = 1;
+        const upper = quantileAssumeSorted!(real, A.harrellDavisMidpoint)(values, 0.875L);
+        assert(fabs(lower / target + 1) < 2e-11L);
+        assert(fabs(upper / target - 1) < 2e-11L);
+    }
+}
+
 version(mir_stat_test) @safe unittest
 {
     import std.math : fabs;
