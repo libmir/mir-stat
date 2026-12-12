@@ -3,6 +3,7 @@ This module contains algorithms for multivariate descriptive statistics.
 
 $(LREF covarianceMatrix) and $(LREF correlationMatrix) treat columns as
 observations. Their Into forms compute scalar pairs directly in caller storage.
+The WithWorkspace forms reuse a centered or standardized matrix and can use BLAS.
 
 Weighted paired observations use $(LREF weightedCovariance),
 $(LREF weightedCorrelation), $(LREF WCovarianceAccumulator), and
@@ -5332,11 +5333,49 @@ private void pairMatrixInto(bool pearson, Summation summation, X, D)(X x, D dst,
         }
 }
 
+private void fastMatrixInto(bool pearson, X, D, W)(X x, D dst, W work, bool population)
+{
+    import mir.math.common: sqrt;
+    import mir.stat.descriptive.univariate: mean, VarianceAccumulator, VarianceAlgo;
+    import mir.stat.internal.linearAlgebra.crossproducts: tcrossprodInto;
+    import mir.stat.internal.linearAlgebra.types: TrianglePolicy;
+
+    checkMatrixShape(x, dst, population ? 1 : 2);
+    assert(work.shape == x.shape, "Workspace must have the input shape");
+    alias T = Element!X;
+    foreach (i; 0 .. x.length!0)
+    {
+        static if (pearson)
+        {
+            auto moments = VarianceAccumulator!(T, VarianceAlgo.hybrid, Summation.fast)(x[i]);
+            const center = moments.mean;
+            const deviation = sqrt(moments.variance(false));
+            assert(deviation > 0, "Correlation requires positive variance");
+        }
+        else
+            const center = mean!(T, Summation.fast)(x[i]);
+
+        foreach (k; 0 .. x.length!1)
+        {
+            static if (pearson)
+                work[i, k] = (x[i, k] - center) / deviation;
+            else
+                work[i, k] = x[i, k] - center;
+        }
+    }
+    tcrossprodInto!(TrianglePolicy.upper)(work, dst);
+    const divisor = T(x.length!1 - (population ? 0 : 1));
+    foreach (i; 0 .. x.length!0)
+        foreach (j; i .. x.length!0)
+            dst[j, i] = dst[i, j] = dst[i, j] / divisor;
+}
+
 /++
 Compute a dense covariance matrix. Sample covariance requires at least two observations, population covariance at least one.
 
 Params:
-    summation = Scalar reduction policy, appropriate by default.
+    summation = Scalar reduction policy, appropriate by default. Fast mode also allocates
+        an input-shaped workspace for the optional BLAS cross-product.
     x = Real floating-point matrix with variables in rows and observations in columns.
     isPopulation = Use population normalization. The default uses sample normalization.
 
@@ -5350,7 +5389,13 @@ auto covarianceMatrix(Summation summation = Summation.appropriate, X)(scope auto
     auto input = x.asView;
     int allocator;
     auto dst = allocate!(Allocation.gc, Element!X, 2)(allocator, [input.length!0, input.length!0]);
-    covarianceMatrixInto!summation(input, dst, isPopulation);
+    static if (summation == Summation.fast)
+    {
+        auto work = allocate!(Allocation.gc, Element!X, 2)(allocator, input.shape);
+        covarianceMatrixWithWorkspace(input, dst, work, isPopulation);
+    }
+    else
+        covarianceMatrixInto!summation(input, dst, isPopulation);
     return dst;
 }
 
@@ -5387,10 +5432,34 @@ void covarianceMatrixInto(Summation summation = Summation.appropriate, X, D)(
 }
 
 /++
+Compute covariance with fast summation and caller-owned workspace.
+Eligible floating-point layouts use BLAS when available. Reduction order may vary.
+Sample covariance requires at least two observations, population covariance at least one.
+
+Params:
+    x = Real floating-point matrix with variables in rows and observations in columns.
+    dst = Writable square matrix of the input element type with one row per variable.
+        Both triangles are overwritten.
+    work = Writable scratch matrix matching the shape and element type of x.
+        All writable entries must be mutually disjoint and disjoint from x.
+    isPopulation = Use population normalization. The default uses sample normalization.
+
+Returns:
+    void. The result is written to dst using work for centered observations.
++/
+void covarianceMatrixWithWorkspace(X, D, W)(
+    scope auto ref X x, scope auto ref D dst, scope auto ref W work, bool isPopulation = false)
+    if (matrixOutput!(X, D) && matrixOutput!(X, W))
+{
+    fastMatrixInto!false(x.asView, dst.asView, work.asView, isPopulation);
+}
+
+/++
 Compute a dense Pearson correlation matrix. At least two observations and positive variance in every row are required.
 
 Params:
-    summation = Scalar reduction policy, appropriate by default.
+    summation = Scalar reduction policy, appropriate by default. Fast mode also allocates
+        an input-shaped workspace for the optional BLAS cross-product.
     x = Real floating-point matrix with variables in rows and observations in columns.
 
 Returns:
@@ -5403,7 +5472,13 @@ auto correlationMatrix(Summation summation = Summation.appropriate, X)(scope aut
     auto input = x.asView;
     int allocator;
     auto dst = allocate!(Allocation.gc, Element!X, 2)(allocator, [input.length!0, input.length!0]);
-    correlationMatrixInto!summation(input, dst);
+    static if (summation == Summation.fast)
+    {
+        auto work = allocate!(Allocation.gc, Element!X, 2)(allocator, input.shape);
+        correlationMatrixWithWorkspace(input, dst, work);
+    }
+    else
+        correlationMatrixInto!summation(input, dst);
     return dst;
 }
 
@@ -5438,7 +5513,30 @@ void correlationMatrixInto(Summation summation = Summation.appropriate, X, D)(
     pairMatrixInto!(true, summation)(x.asView, dst.asView, false);
 }
 
+/++
+Compute Pearson correlation with fast summation and caller-owned workspace.
+Eligible floating-point layouts use BLAS when available. Reduction order may vary.
+At least two observations and positive variance in every row are required.
+
+Params:
+    x = Real floating-point matrix with variables in rows and observations in columns.
+    dst = Writable square matrix of the input element type with one row per variable.
+        Both triangles are overwritten.
+    work = Writable scratch matrix matching the shape and element type of x.
+        All writable entries must be mutually disjoint and disjoint from x.
+
+Returns:
+    void. The result is written to dst using work for standardized observations.
++/
+void correlationMatrixWithWorkspace(X, D, W)(
+    scope auto ref X x, scope auto ref D dst, scope auto ref W work)
+    if (matrixOutput!(X, D) && matrixOutput!(X, W))
+{
+    fastMatrixInto!true(x.asView, dst.asView, work.asView, false);
+}
+
 version(mir_stat_test) version = mir_stat_test_moment_matrices;
+version(mir_stat_test_blas) version = mir_stat_test_moment_matrices;
 
 version(mir_stat_test_moment_matrices)
 @safe @nogc unittest
@@ -5454,16 +5552,18 @@ version(mir_stat_test_moment_matrices)
     auto x = data[].sliced(4, 3).universal.transposed;
     double[9] result;
     auto dst = result[].sliced(3, 3).universal.transposed;
+    double[12] scratch;
+    auto work = scratch[].sliced(3, 4);
     foreach (population; [false, true])
     {
-        covarianceMatrixInto(x, dst, population);
+        covarianceMatrixWithWorkspace(x, dst, work, population);
         foreach (i; 0 .. 3) foreach (j; 0 .. 3)
         {
             assert(approxEqual(dst[i, j], covariance(x[i], x[j], population)));
             assert(dst[i, j] == dst[j, i]);
         }
     }
-    correlationMatrixInto(x, dst);
+    correlationMatrixWithWorkspace(x, dst, work);
     foreach (i; 0 .. 3) foreach (j; 0 .. 3)
         assert(approxEqual(dst[i, j], correlation(x[i], x[j])));
     correlationMatrixInto!(Summation.kbn)(x, dst);
@@ -5475,7 +5575,7 @@ version(mir_stat_test_moment_matrices)
     covarianceMatrixInto(one, output);
     assert(output[0, 0] == 0);
     auto single = constant[0 .. 1].sliced(1, 1);
-    covarianceMatrixInto(single, output, true);
+    covarianceMatrixWithWorkspace(single, output, scratch[0 .. 1].sliced(1, 1), true);
     assert(output[0, 0] == 0);
 }
 
