@@ -3,7 +3,11 @@ This module contains algorithms for multivariate descriptive statistics.
 
 $(LREF covarianceMatrix) and $(LREF correlationMatrix) treat columns as
 observations. Their Into forms compute scalar pairs directly in caller storage.
-The WithWorkspace forms reuse a centered or standardized matrix and can use BLAS.
+The WithWorkspace forms center each row in scratch storage and can use BLAS.
+For correlation they also scale each centered row to unit length.
+The correlation matrix functions rescale and shift individual rows when
+their squared deviations risk underflow or overflow, or when a large
+offset limits the precision of the mean.
 
 Weighted paired observations use $(LREF weightedCovariance),
 $(LREF weightedCorrelation), $(LREF WCovarianceAccumulator), and
@@ -5319,6 +5323,59 @@ private void checkMatrixShape(X, D)(X x, D dst, size_t minimum)
         "Output must be square with one row per variable");
 }
 
+private bool needsCorrelationScaling(T)(T center, T squares, size_t n)
+{
+    import mir.math.common: sqrt;
+    import std.math: abs;
+
+    // Zero can mean underflowed squares. Overflow can also produce NaN.
+    if (!(squares >= T.min_normal * n && squares <= T.max))
+        return true;
+    // A rounding error in the mean contributes its square to the mean
+    // squared deviation. Shift the origin if that can cost more than
+    // one relative epsilon of the spread.
+    return abs(center) * sqrt(T.epsilon) > sqrt(squares / n);
+}
+
+// Scale before centering so even a subnormal mean can be recovered.
+// A power of two preserves the spacing of nearby observations.
+private auto scaledCorrelationRow(T, R)(return scope R row)
+{
+    import mir.ndslice.internal: LeftOp;
+    import mir.ndslice.topology: vmap;
+    import std.math: abs, frexp, ldexp;
+
+    T maximum = 0;
+    foreach (value; row)
+        if (abs(value) > maximum)
+            maximum = abs(value);
+    assert(maximum > 0 && maximum <= T.max, "Correlation requires positive finite spread");
+    int exponent;
+    frexp(maximum, exponent);
+    const scale = ldexp(T(0.5), exponent);
+    return row.vmap(LeftOp!("/", T)(scale)).vmap(LeftOp!("-", T)(row[0] / scale));
+}
+
+private T matrixCorrelation(T, Summation summation, R)(R x, R y)
+{
+    import mir.math.sum: ResolveSummationType;
+    enum mode = ResolveSummationType!(summation, R, T);
+    auto moments = CorrelationAccumulator!(T, CorrelationAlgo.hybrid, mode)(x, y);
+    const scaleX = needsCorrelationScaling(moments.meanLeft, moments.centeredSumOfSquaresLeft, x.length);
+    const scaleY = needsCorrelationScaling(moments.meanRight, moments.centeredSumOfSquaresRight, y.length);
+    alias retry = correlation!(T, CorrelationAlgo.hybrid, mode);
+    if (scaleX)
+    {
+        auto scaledX = scaledCorrelationRow!T(x);
+        if (scaleY)
+            return retry(scaledX, scaledCorrelationRow!T(y));
+        return retry(scaledX, y);
+    }
+    if (scaleY)
+        return retry(x, scaledCorrelationRow!T(y));
+    return moments.correlation;
+}
+
 private void pairMatrixInto(bool pearson, Summation summation, X, D)(X x, D dst, bool population)
 {
     checkMatrixShape(x, dst, population ? 1 : 2);
@@ -5326,17 +5383,33 @@ private void pairMatrixInto(bool pearson, Summation summation, X, D)(X x, D dst,
         foreach (j; i .. x.length!0)
         {
             static if (pearson)
-                auto value = correlation!(Element!X, CorrelationAlgo.hybrid, summation)(x[i], x[j]);
+                auto value = matrixCorrelation!(Element!X, summation)(x[i], x[j]);
             else
                 auto value = covariance!(Element!X, CovarianceAlgo.hybrid, summation)(x[i], x[j], population);
             dst[i, j] = dst[j, i] = value;
         }
 }
 
-private void fastMatrixInto(bool pearson, X, D, W)(X x, D dst, W work, bool population)
+private void normalizeCorrelationRow(T, bool retry = true, R, W)(R row, W work)
 {
     import mir.math.common: sqrt;
-    import mir.stat.descriptive.univariate: mean, VarianceAccumulator, VarianceAlgo;
+    import mir.stat.descriptive.univariate: VarianceAccumulator, VarianceAlgo;
+
+    auto moments = VarianceAccumulator!(T, VarianceAlgo.hybrid, Summation.fast)(row);
+    const squares = moments.centeredSumOfSquares;
+    const center = moments.mean;
+    static if (retry)
+        if (needsCorrelationScaling(center, squares, row.length))
+            return normalizeCorrelationRow!(T, false)(scaledCorrelationRow!T(row), work);
+    const norm = sqrt(squares);
+    assert(norm > 0, "Correlation requires positive variance");
+    foreach (k; 0 .. row.length)
+        work[k] = (row[k] - center) / norm;
+}
+
+private void fastMatrixInto(bool pearson, X, D, W)(X x, D dst, W work, bool population)
+{
+    import mir.stat.descriptive.univariate: mean;
     import mir.stat.internal.linearAlgebra.crossproducts: tcrossprodInto;
     import mir.stat.internal.linearAlgebra.types: TrianglePolicy;
 
@@ -5346,28 +5419,24 @@ private void fastMatrixInto(bool pearson, X, D, W)(X x, D dst, W work, bool popu
     foreach (i; 0 .. x.length!0)
     {
         static if (pearson)
-        {
-            auto moments = VarianceAccumulator!(T, VarianceAlgo.hybrid, Summation.fast)(x[i]);
-            const center = moments.mean;
-            const deviation = sqrt(moments.variance(false));
-            assert(deviation > 0, "Correlation requires positive variance");
-        }
+            normalizeCorrelationRow!T(x[i], work[i]);
         else
-            const center = mean!(T, Summation.fast)(x[i]);
-
-        foreach (k; 0 .. x.length!1)
         {
-            static if (pearson)
-                work[i, k] = (x[i, k] - center) / deviation;
-            else
+            const center = mean!(T, Summation.fast)(x[i]);
+            foreach (k; 0 .. x.length!1)
                 work[i, k] = x[i, k] - center;
         }
     }
-    tcrossprodInto!(TrianglePolicy.upper)(work, dst);
-    const divisor = T(x.length!1 - (population ? 0 : 1));
-    foreach (i; 0 .. x.length!0)
-        foreach (j; i .. x.length!0)
-            dst[j, i] = dst[i, j] = dst[i, j] / divisor;
+    static if (pearson)
+        tcrossprodInto(work, dst);
+    else
+    {
+        tcrossprodInto!(TrianglePolicy.upper)(work, dst);
+        const divisor = T(x.length!1 - (population ? 0 : 1));
+        foreach (i; 0 .. x.length!0)
+            foreach (j; i .. x.length!0)
+                dst[j, i] = dst[i, j] = dst[i, j] / divisor;
+    }
 }
 
 /++
@@ -5526,7 +5595,8 @@ Params:
         All writable entries must be mutually disjoint and disjoint from x.
 
 Returns:
-    void. The result is written to dst using work for standardized observations.
+    void. The result is written to dst. Each row in work is centered and
+    divided by the square root of its centered sum of squares.
 +/
 void correlationMatrixWithWorkspace(X, D, W)(
     scope auto ref X x, scope auto ref D dst, scope auto ref W work)
@@ -5537,6 +5607,57 @@ void correlationMatrixWithWorkspace(X, D, W)(
 
 version(mir_stat_test) version = mir_stat_test_moment_matrices;
 version(mir_stat_test_blas) version = mir_stat_test_moment_matrices;
+
+version(mir_stat_test_moment_matrices)
+@safe unittest
+{
+    import mir.math.common: approxEqual;
+    import mir.ndslice.slice: sliced;
+
+    // The first row's midpoint rounds to its first observation. Its
+    // centering must be independent of the scale of the other row.
+    immutable double[6] data = [0x1p53, 0x1p53 + 2, 0, 0x1p-600, 0, 1];
+    auto x = data[].sliced(3, 2);
+    auto scalar = correlationMatrix(x);
+    auto fast = correlationMatrix!(Summation.fast)(x);
+    double[9] result;
+    double[6] scratch;
+    auto dst = result[].sliced(3, 3);
+    auto work = scratch[].sliced(3, 2);
+    correlationMatrixWithWorkspace(x, dst, work);
+    foreach (m; [scalar, fast, dst])
+        foreach (i; 0 .. 3) foreach (j; 0 .. 3)
+            assert(approxEqual(m[i, j], 1.0, 1e-14, 1e-14));
+}
+
+version(mir_stat_test_moment_matrices)
+@safe unittest
+{
+    import mir.math.common: approxEqual;
+    import mir.ndslice.slice: sliced;
+
+    // Scaling the first row must not change its correlations, even when
+    // the original squares round to subnormal values, zero or infinity.
+    foreach (a; [0x1p-537, 0x1.2p-537, 0x1.4p-537, 0x1p-600, 0x1p600])
+    {
+        const double[12] data = [-a, a, 0, 0, -1, 1, 0, 0, 1, 0, -1, 0];
+        auto x = data[].sliced(3, 4);
+        auto scalar = correlationMatrix(x);
+        auto fast = correlationMatrix!(Summation.fast)(x);
+        double[9] result;
+        double[12] scratch;
+        auto dst = result[].sliced(3, 3);
+        auto work = scratch[].sliced(3, 4);
+        correlationMatrixWithWorkspace(x, dst, work);
+        foreach (m; [scalar, fast, dst])
+        {
+            assert(approxEqual(m[0, 0], 1.0, 1e-14, 1e-14));
+            assert(approxEqual(m[0, 1], 1.0, 1e-14, 1e-14));
+            assert(approxEqual(m[0, 2], -0.5, 1e-14, 1e-14));
+            assert(m[1, 0] == m[0, 1] && m[2, 0] == m[0, 2]);
+        }
+    }
+}
 
 version(mir_stat_test_moment_matrices)
 @safe @nogc unittest
