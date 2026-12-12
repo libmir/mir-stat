@@ -3,7 +3,8 @@ module mir.stat.descriptive.univariate.quantiles.weighted;
 
 public import mir.stat.descriptive.univariate.quantiles.common : QuantileAlgo;
 public import mir.stat.descriptive.univariate.quantiles.paired : RelativeQuantileMethod, SortedWeightedObservations, assumeWeightedSorted;
-public import mir.stat.descriptive.univariate.quantiles.tables : AkinshinQuantileTable, WeightedQuantileTable, PartitionedWeightedQuantileTable;
+public import mir.stat.descriptive.univariate.quantiles.tables : ContinuousWeightedQuantileTable,
+    WeightedQuantileTable, PartitionedWeightedQuantileTable;
 
 import mir.stat.descriptive.univariate.quantiles.common;
 
@@ -2748,13 +2749,15 @@ auto weightedQuantileTableSortFirst(Data, Weights)(scope auto ref Data data, sco
     return allocatedWeightedQuantileTable!(QuantileAllocation.gc, WeightInterpretation.relative)(context, data, weights);
 }
 
-/++ Prepare owned positive-weight rows for repeated Akinshin quantiles.
+/++ Prepare owned positive-weight rows for repeated relative quantiles.
 Params:
     algorithm = default scalar estimator, type 4 through 9
+    method = automatic (default) or akinshin for Akinshin windows, fractionalRank for adjacent ranks
     data = one-dimensional observations, finite wherever the paired weight is positive
     weights = aligned finite nonnegative relative masses with at least one positive weight
 Returns:
-    A GC-managed $(REF AkinshinQuantileTable, mir, stat, descriptive, univariate, quantiles, tables).
+    A GC-managed $(REF ContinuousWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)
+    for the selected method.
     Copies share storage. Queries at zero and one select the positive-weight extrema.
 +/
 auto weightedQuantileTableSortFirst(QuantileAlgo algorithm, Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
@@ -2762,6 +2765,15 @@ auto weightedQuantileTableSortFirst(QuantileAlgo algorithm, Data, Weights)(scope
 {
     QuantileContext context;
     return allocatedWeightedQuantileTable!(QuantileAllocation.gc, WeightInterpretation.relative, algorithm)(context, data, weights);
+}
+
+/// ditto
+auto weightedQuantileTableSortFirst(QuantileAlgo algorithm, RelativeQuantileMethod method, Data, Weights)(
+    scope auto ref Data data, scope auto ref Weights weights)
+    if (isWeightedUniformQuantile!algorithm && validRelativeQuantileMethod!(algorithm, method))
+{
+    QuantileContext context;
+    return allocatedWeightedQuantileTable!(QuantileAllocation.gc, WeightInterpretation.relative, algorithm, method)(context, data, weights);
 }
 
 /// Choose a default at construction and reuse the same rows for another estimator.
@@ -2772,6 +2784,16 @@ auto weightedQuantileTableSortFirst(QuantileAlgo algorithm, Data, Weights)(scope
     const table = weightedQuantileTableSortFirst!(A.type7)(x, w);
     assert(table.quantile(0.25) == 5);
     assert(table.quantile!(A.type4)(0.25) == 0);
+}
+
+/// Reuse the same fractional ranks with different offsets.
+@safe pure nothrow unittest
+{
+    alias A = QuantileAlgo;
+    int[3] x = [20, 0, 10], w = [1, 1, 2];
+    const table = weightedQuantileTableSortFirst!(A.type7, RelativeQuantileMethod.fractionalRank)(x, w);
+    assert(table.quantile(0.5) == 10);
+    assert(table.quantile!(A.type4)(0.5) == 5);
 }
 
 /++ Like $(LREF weightedQuantileTable), using reference-counted storage.
@@ -2801,13 +2823,15 @@ auto rcWeightedQuantileTableSortFirst(Data, Weights)(scope auto ref Data data, s
     assert(table.quantile(0.75) == 2);
 }
 
-/++ Prepare owned positive-weight rows for repeated Akinshin quantiles.
+/++ Prepare owned positive-weight rows for repeated relative quantiles.
 Params:
     algorithm = default scalar estimator, type 4 through 9
+    method = automatic (default) or akinshin for Akinshin windows, fractionalRank for adjacent ranks
     data = one-dimensional observations, finite wherever the paired weight is positive
     weights = aligned finite nonnegative relative masses with at least one positive weight
 Returns:
-    A reference-counted $(REF AkinshinQuantileTable, mir, stat, descriptive, univariate, quantiles, tables).
+    A reference-counted $(REF ContinuousWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)
+    for the selected method.
     Copies share storage. Queries at zero and one select the positive-weight extrema.
 +/
 auto rcWeightedQuantileTableSortFirst(QuantileAlgo algorithm, Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
@@ -2815,6 +2839,15 @@ auto rcWeightedQuantileTableSortFirst(QuantileAlgo algorithm, Data, Weights)(sco
 {
     QuantileContext context;
     return allocatedWeightedQuantileTable!(QuantileAllocation.rc, WeightInterpretation.relative, algorithm)(context, data, weights);
+}
+
+/// ditto
+auto rcWeightedQuantileTableSortFirst(QuantileAlgo algorithm, RelativeQuantileMethod method, Data, Weights)(
+    scope auto ref Data data, scope auto ref Weights weights)
+    if (isWeightedUniformQuantile!algorithm && validRelativeQuantileMethod!(algorithm, method))
+{
+    QuantileContext context;
+    return allocatedWeightedQuantileTable!(QuantileAllocation.rc, WeightInterpretation.relative, algorithm, method)(context, data, weights);
 }
 
 /++ Like $(LREF weightedQuantileTable), using a custom allocator.
@@ -2855,14 +2888,16 @@ auto makeWeightedQuantileTableSortFirst(Allocator, Data, Weights)(auto ref Alloc
     return allocatedWeightedQuantileTable!(QuantileAllocation.custom, WeightInterpretation.relative)(allocator, data, weights);
 }
 
-/++ Prepare owned positive-weight rows for repeated Akinshin quantiles.
+/++ Prepare owned positive-weight rows for repeated relative quantiles.
 Params:
     algorithm = default scalar estimator, type 4 through 9
+    method = automatic (default) or akinshin for Akinshin windows, fractionalRank for adjacent ranks
     allocator = allocator retained by the caller for disposal
     data = one-dimensional observations, finite wherever the paired weight is positive
     weights = aligned finite nonnegative relative masses with at least one positive weight
 Returns:
-    A custom-allocated $(REF AkinshinQuantileTable, mir, stat, descriptive, univariate, quantiles, tables).
+    A custom-allocated $(REF ContinuousWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)
+    for the selected method.
     Copies share storage. Queries at zero and one select the positive-weight extrema.
     Dispose once with the original allocator after all copies are finished.
 +/
@@ -2871,6 +2906,14 @@ auto makeWeightedQuantileTableSortFirst(QuantileAlgo algorithm, Allocator, Data,
     if (isWeightedUniformQuantile!algorithm)
 {
     return allocatedWeightedQuantileTable!(QuantileAllocation.custom, WeightInterpretation.relative, algorithm)(allocator, data, weights);
+}
+
+/// ditto
+auto makeWeightedQuantileTableSortFirst(QuantileAlgo algorithm, RelativeQuantileMethod method, Allocator, Data, Weights)(
+    auto ref Allocator allocator, scope auto ref Data data, scope auto ref Weights weights)
+    if (isWeightedUniformQuantile!algorithm && validRelativeQuantileMethod!(algorithm, method))
+{
+    return allocatedWeightedQuantileTable!(QuantileAllocation.custom, WeightInterpretation.relative, algorithm, method)(allocator, data, weights);
 }
 
 /++ Attempt to prepare a relative-weight table for inverse CDF and averaged inverse CDF.
