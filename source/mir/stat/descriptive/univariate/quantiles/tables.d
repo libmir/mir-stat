@@ -22,11 +22,13 @@ Later changes to the inputs do not affect the table. Each scalar query takes
 O(log n) time and allocates no memory.
 
 Use $(REF weightedQuantileTable, mir, stat, descriptive, univariate, quantiles, weighted) for probabilities or relative emphasis and choose the estimator at each query: scaling all weights by the same positive factor leaves the
-mathematical definition unchanged. Relative tables support `type1` and
+mathematical definition unchanged. The default relative table supports `type1` and
 `type2`. With observations [0, 10] and equal weights, the first
 selects 0 at probability 0.5. The second averages at the exact split and gives
-5. Relative tables use type1 for quantiles and IQR, and type2
-for the median.
+5. This table uses type1 for quantiles and IQR, and type2
+for the median. For Akinshin types 4 through 9, pass the desired estimator to
+$(REF weightedQuantileTableSortFirst, mir, stat, descriptive, univariate, quantiles, weighted)
+to construct an $(LREF AkinshinQuantileTable).
 
 Use $(REF frequencyQuantileTable, mir, stat, descriptive, univariate, quantiles, frequency) for counts of repeated observations. With values
 [0, 10] and counts [1, 3], the represented sample is [0, 10, 10, 10].
@@ -114,6 +116,118 @@ struct WeightedQuantileTable(Iterator, bool customAllocated = false)
             state.dispose(allocator);
         }
     }
+}
+
+/++ An owning sorted table for scalar Akinshin relative-weight quantiles.
+Construct with an explicit type 4 through 9 on a weightedQuantileTableSortFirst
+factory. Each query reuses the prepared weights and effective-size information.
+Queries allocate no storage. Equal weights use ordinary quantile ranks; extreme
+weight ratios can require a linear scan. Copies share the positive-weight rows.
+Params:
+    Iterator = iterator over owned prepared rows
+    defaultAlgorithm = estimator selected at construction (type 4 through 9)
+    customAllocated = whether the caller disposes the storage with its allocator
++/
+struct AkinshinQuantileTable(Iterator, QuantileAlgo defaultAlgorithm, bool customAllocated = false)
+    if (isWeightedUniformQuantile!defaultAlgorithm)
+{
+    private Slice!Iterator entries;
+    private AkinshinTableState state;
+
+    /// Returns: The number of positive-weight rows, including ties.
+    @property size_t length() const @safe pure nothrow @nogc { return entries.length; }
+
+    /++ Params:
+        F = floating-point result type, inferred as for weightedQuantile when omitted
+        algorithm = type 4 through 9, defaulting to the estimator selected at construction
+        probability = floating-point probability in [0, 1]
+    Returns:
+        The scalar Akinshin estimate. Zero and one select the positive-weight extrema.
+    +/
+    F quantile(F, QuantileAlgo algorithm = defaultAlgorithm, P)(P probability) const
+        if (isFloatingPoint!F && isWeightedUniformQuantile!algorithm && isFloatingPoint!P)
+    {
+        assert(length, "AkinshinQuantileTable: table must not be empty");
+        return preparedWeightedQuantileAt!(F, WeightInterpretation.relative, algorithm)(
+            entries.lightScope, probability, state);
+    }
+
+    /// ditto
+    auto quantile(QuantileAlgo algorithm = defaultAlgorithm, P)(P probability) const
+        if (isWeightedUniformQuantile!algorithm && isFloatingPoint!P)
+    {
+        alias F = quantileType!(typeof(entries[0].value), algorithm);
+        return quantile!(F, algorithm)(probability);
+    }
+
+    static if (customAllocated)
+    {
+        /++ Release the shared storage once, after all copies are finished.
+        Params:
+            allocator = allocator used to construct the table
+        +/
+        void dispose(Allocator)(auto ref Allocator allocator)
+        {
+            if (length)
+                releaseQuantiles(allocator, entries);
+            entries = typeof(entries).init;
+        }
+    }
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.weighted :
+        rcWeightedQuantile, rcWeightedQuantileTableSortFirst;
+    import std.math : nextDown, nextUp;
+    alias A = QuantileAlgo;
+    alias U = UniformQuantileStorage;
+    const double[5] x = [2, 1, 4, 3, double.nan];
+    // With sorted masses [1, 1, 1, 3], the limiting window width is
+    // sum(w*w)/sum(w) = 2, exactly the mass of the first two rows.
+    const double[5][4] cases = [[1., 1., 1., 1., 0.], [3., 1., 7., 2., 0.],
+        [1., 1., 3., 1., 0.], [1e-25, 1., 2., 3., 0.]];
+    const U[4] layouts = [U.equalMass, U.cumulative, U.expandedPrefixes, U.masses];
+    foreach (i, ref w; cases)
+    {
+        const table = rcWeightedQuantileTableSortFirst!(A.type8)(x, w);
+        assert(table.length == 4 && table.state.uniform == layouts[i]);
+        static foreach (a; [A.type4, A.type5, A.type6, A.type7, A.type8, A.type9])
+            foreach (p; [0., nextUp(0.), 0.25, nextDown(0.5), nextUp(0.5), 0.9, 1.])
+                assert(table.quantile!(real, a)(p) == rcWeightedQuantile!(real, a)(x, w, p));
+        assert(table.quantile(0.75) == rcWeightedQuantile!(A.type8)(x, w, 0.75));
+        static assert(!__traits(compiles, table.quantile!(A.type2)(0.5)));
+        static assert(!__traits(compiles, table.quantile!(A.harrellDavis)(0.5)));
+        static assert(!__traits(compiles, table.quantile!int(0.5)));
+    }
+    // A copy owns its rows after both the first RC handle and the inputs expire.
+    auto retained()
+    {
+        int[3] values = [1, 1, 9], weights = [2, 1, 4];
+        auto owner = rcWeightedQuantileTableSortFirst!(A.type7)(values, weights);
+        auto copy = owner;
+        values[] = 0;
+        weights[] = 0;
+        return copy;
+    }
+    const copy = retained();
+    assert(copy.quantile(1.0) == 9 && copy.length == 3);
+}
+
+version (mir_stat_test)
+@system pure nothrow @nogc unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.weighted : makeWeightedQuantileTableSortFirst;
+    QuantileTestAllocator!() allocator;
+    alias A = QuantileAlgo;
+    const float[2] values = [4, 12], weights = [1, 1];
+    auto table = makeWeightedQuantileTableSortFirst!(A.type5)(allocator, values, weights);
+    assert(table.quantile(0.5) == 8 && table.quantile!(A.type9)(1.) == 12);
+    static assert(is(typeof(table.quantile(0.5)) == float));
+    assert(allocator.allocations == 1 && allocator.releases == 0);
+    table.dispose(allocator);
+    assert(!table.length && allocator.releases == 1);
 }
 
 /// Owning table for repeated queries over occurrence counts.
@@ -931,13 +1045,18 @@ package auto allocatePartitionTable(QuantileAllocation allocation,
 }
 
 package auto allocatedWeightedQuantileTable(QuantileAllocation allocation, WeightInterpretation interpretation,
+    QuantileAlgo defaultAlgorithm = weightedTableDefault!interpretation,
     Context, Data, Weights)(
     ref Context context, scope auto ref Data data, scope auto ref Weights weights)
 {
     import std.traits: Unqual, isNumeric;
     import mir.ndslice.slice: IteratorOf;
     import core.lifetime: move;
-    scope auto values = quantileSlice(data);
+    enum akinshin = interpretation == WeightInterpretation.relative && isWeightedUniformQuantile!defaultAlgorithm;
+    static if (akinshin)
+        scope auto values = weightedObservationSlice(data);
+    else
+        scope auto values = quantileSlice(data);
     scope auto masses = quantileSlice(weights);
     static assert(typeof(values).N == 1 && typeof(masses).N == 1,
         "Weighted quantiles require one-dimensional observations and weights");
@@ -945,18 +1064,24 @@ package auto allocatedWeightedQuantileTable(QuantileAllocation allocation, Weigh
     alias Weight = Unqual!(typeof(masses).DeepElement);
     static assert(isNumeric!Element && isNumeric!Weight,
         "Weighted quantiles require numeric observations and weights");
-    enum algorithm = weightedTableDefault!interpretation;
+    enum algorithm = akinshin ? QuantileAlgo.type7 : weightedTableDefault!interpretation;
     alias Entry = WeightedQuantileEntry!(Element, interpretation, algorithm);
     const input = validateWeightedQuantileInput!(interpretation, algorithm)(values.lightScope, masses.lightScope);
     auto storage = allocateQuantiles!(Entry, allocation)(context, input.count);
     static if (allocation == QuantileAllocation.custom)
         scope(failure) releaseQuantiles(context, storage);
-    prepareWeightedQuantileWorkspace!(interpretation, algorithm)(
+    auto prepared = prepareWeightedQuantileWorkspace!(interpretation, algorithm)(
         storage.lightScope, values.lightScope, masses.lightScope, input.maximum);
     alias Iterator = IteratorOf!(typeof(storage));
-    static if (interpretation == WeightInterpretation.frequency)
-        alias Table = FrequencyQuantileTable!(Iterator, allocation == QuantileAllocation.custom);
+    static if (akinshin)
+        return AkinshinQuantileTable!(Iterator, defaultAlgorithm, allocation == QuantileAllocation.custom)(
+            storage.move, prepared);
     else
-        alias Table = WeightedQuantileTable!(Iterator, allocation == QuantileAllocation.custom);
-    return Table(Table.State(storage.move));
+    {
+        static if (interpretation == WeightInterpretation.frequency)
+            alias Table = FrequencyQuantileTable!(Iterator, allocation == QuantileAllocation.custom);
+        else
+            alias Table = WeightedQuantileTable!(Iterator, allocation == QuantileAllocation.custom);
+        return Table(Table.State(storage.move));
+    }
 }
