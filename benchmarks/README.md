@@ -307,3 +307,7 @@ generation, allocation, and reference checks are excluded from timings.
 ## Weighted quantiles
 
 [Compare scalar calls, a batch, and reusable weighted tables](weighted-quantiles/README.md) for clustered, random, or evenly spaced queries with frequency or relative weights.
+
+## Harrell–Davis quantiles
+
+[Compare direct and corrected midpoint integration](harrell-davis/README.md) for ordinary, frequency and relative quantiles, with and without trimming, on presorted and shuffled observations.

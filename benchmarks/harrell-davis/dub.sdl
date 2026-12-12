@@ -1,0 +1,7 @@
+name "harrell-davis-benchmark"
+description "Compare direct and midpoint Harrell-Davis quantiles"
+license "Apache-2.0"
+targetType "executable"
+targetPath "../../build/benchmarks"
+dependency "mir-stat" path="../.."
+subConfiguration "mir-stat" "library"
