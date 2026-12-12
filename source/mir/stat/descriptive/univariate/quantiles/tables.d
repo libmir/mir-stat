@@ -26,9 +26,11 @@ mathematical definition unchanged. The default relative table supports `type1` a
 `type2`. With observations [0, 10] and equal weights, the first
 selects 0 at probability 0.5. The second averages at the exact split and gives
 5. This table uses type1 for quantiles and IQR, and type2
-for the median. For Akinshin types 4 through 9, pass the desired estimator to
+for the median. For types 4 through 9, pass the desired estimator to
 $(REF weightedQuantileTableSortFirst, mir, stat, descriptive, univariate, quantiles, weighted)
-to construct an $(LREF AkinshinQuantileTable).
+to construct a $(LREF ContinuousWeightedQuantileTable). The default method is
+Akinshin. Pass $(D RelativeQuantileMethod.fractionalRank) after the estimator
+for fractional ranks.
 
 Use $(REF frequencyQuantileTable, mir, stat, descriptive, univariate, quantiles, frequency) for counts of repeated observations. With values
 [0, 10] and counts [1, 3], the represented sample is [0, 10, 10, 10].
@@ -118,21 +120,28 @@ struct WeightedQuantileTable(Iterator, bool customAllocated = false)
     }
 }
 
-/++ An owning sorted table for scalar Akinshin relative-weight quantiles.
-Construct with an explicit type 4 through 9 on a weightedQuantileTableSortFirst
-factory. Each query reuses the prepared weights and effective-size information.
-Queries allocate no storage. Equal weights use ordinary quantile ranks; extreme
-weight ratios can require a linear scan. Copies share the positive-weight rows.
+/++ An owning sorted table for scalar relative-weight quantiles of types 4 through 9.
+The weightedQuantileTableSortFirst factories select the method at construction.
+Queries can change the estimator within that method. Copies share the sorted
+positive-weight rows. Equal weights use ordinary ranks. Queries allocate no
+scratch. Broad Akinshin windows and ambiguous fractional ranks with tiny
+weights can require a linear scan.
 Params:
     Iterator = iterator over owned prepared rows
     defaultAlgorithm = estimator selected at construction (type 4 through 9)
+    method = akinshin (the factory default) or fractionalRank
     customAllocated = whether the caller disposes the storage with its allocator
 +/
-struct AkinshinQuantileTable(Iterator, QuantileAlgo defaultAlgorithm, bool customAllocated = false)
-    if (isWeightedUniformQuantile!defaultAlgorithm)
+struct ContinuousWeightedQuantileTable(Iterator, QuantileAlgo defaultAlgorithm,
+    RelativeQuantileMethod method, bool customAllocated = false)
+    if (isWeightedUniformQuantile!defaultAlgorithm &&
+        (method == RelativeQuantileMethod.akinshin || method == RelativeQuantileMethod.fractionalRank))
 {
     private Slice!Iterator entries;
-    private AkinshinTableState state;
+    static if (method == RelativeQuantileMethod.fractionalRank)
+        private FractionalRankState state;
+    else
+        private AkinshinTableState state;
 
     /// Returns: The number of positive-weight rows, including ties.
     @property size_t length() const @safe pure nothrow @nogc { return entries.length; }
@@ -142,12 +151,12 @@ struct AkinshinQuantileTable(Iterator, QuantileAlgo defaultAlgorithm, bool custo
         algorithm = type 4 through 9, defaulting to the estimator selected at construction
         probability = floating-point probability in [0, 1]
     Returns:
-        The scalar Akinshin estimate. Zero and one select the positive-weight extrema.
+        The scalar estimate for the table's method. Zero and one select the positive-weight extrema.
     +/
     F quantile(F, QuantileAlgo algorithm = defaultAlgorithm, P)(P probability) const
         if (isFloatingPoint!F && isWeightedUniformQuantile!algorithm && isFloatingPoint!P)
     {
-        assert(length, "AkinshinQuantileTable: table must not be empty");
+        assert(length, "ContinuousWeightedQuantileTable: table must not be empty");
         return preparedWeightedQuantileAt!(F, WeightInterpretation.relative, algorithm)(
             entries.lightScope, probability, state);
     }
@@ -225,6 +234,88 @@ version (mir_stat_test)
     auto table = makeWeightedQuantileTableSortFirst!(A.type5)(allocator, values, weights);
     assert(table.quantile(0.5) == 8 && table.quantile!(A.type9)(1.) == 12);
     static assert(is(typeof(table.quantile(0.5)) == float));
+    assert(allocator.allocations == 1 && allocator.releases == 0);
+    table.dispose(allocator);
+    assert(!table.length && allocator.releases == 1);
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.weighted : rcWeightedQuantileTableSortFirst;
+    alias A = QuantileAlgo;
+    enum method = RelativeQuantileMethod.fractionalRank;
+
+    // At p = 5/16 the target mass is 5/4, one eighth of the way
+    // through the second row. Adding the six offsets to rank 1 + 1/8
+    // gives distinct, exactly representable fractions of the first gap.
+    const int[3] x = [0, 64, 128], w = [1, 2, 1];
+    const table = rcWeightedQuantileTableSortFirst!(A.type7, method)(x, w);
+    enum p = 5.0 / 16;
+    assert(table.quantile!(A.type4)(p) == 8);
+    assert(table.quantile!(A.type5)(p) == 40);
+    assert(table.quantile!(A.type6)(p) == 28);
+    assert(table.quantile(p) == 52);
+    assert(table.quantile!(A.type8)(p) == 36);
+    assert(table.quantile!(A.type9)(p) == 37);
+
+    // The median lies halfway through the tiny middle mass even though
+    // both of its cumulative boundaries round to 2. Its rank is 2.5.
+    const int[5] values = [0, 10, 20, 30, 40];
+    const real[5] weights = [1, 1, 0x1p-200L, 1, 1];
+    const tiny = rcWeightedQuantileTableSortFirst!(A.type4, method)(values, weights);
+    assert(tiny.quantile(0.5) == 15);
+    assert(tiny.quantile!(A.type7)(0.5) == 20);
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.weighted :
+        rcWeightedQuantile, rcWeightedQuantileTableSortFirst;
+    import std.math : nextDown, nextUp;
+    alias A = QuantileAlgo;
+    alias M = RelativeQuantileMethod;
+    const double[6] x = [2, 1, 4, 3, 2, double.nan];
+    const double[6][3] cases = [[1., 1., 1., 1., 1., 0.], [7., 1., 3., 2., 1., 0.],
+        [1., 1., 1., 1., 0x1p-200, 0.]];
+    foreach (i, ref w; cases)
+    {
+        const table = rcWeightedQuantileTableSortFirst!(A.type8, M.fractionalRank)(x, w);
+        assert(table.length == 5);
+        assert(table.state.equalMass == (i == 0) && table.state.rawMasses == (i == 2));
+        static foreach (a; [A.type4, A.type5, A.type6, A.type7, A.type8, A.type9])
+            foreach (p; [0., nextUp(0.), 0.25, nextDown(0.5), 0.5, nextUp(0.5), 0.9, 1.])
+                assert(table.quantile!(real, a)(p) == rcWeightedQuantile!(real, a, M.fractionalRank)(x, w, p));
+        assert(table.quantile(0.75) == rcWeightedQuantile!(A.type8, M.fractionalRank)(x, w, 0.75));
+        static assert(!__traits(compiles, table.quantile!(A.type3)(0.5)));
+        static assert(!__traits(compiles, table.quantile!(A.harrellDavis)(0.5)));
+        static assert(!__traits(compiles, table.quantile!int(0.5)));
+        static assert(!__traits(compiles, rcWeightedQuantileTableSortFirst!(A.type3, M.fractionalRank)(x, w)));
+    }
+
+    // For binary64 real, forcing the raw-mass path changes this result by one ulp.
+    double[4] values = [0, 1, 2, 3], weights = [1, 3, 5, 8];
+    const p = 0.059694030596940305;
+    const expected = rcWeightedQuantile!(A.type7, M.fractionalRank)(values, weights, p);
+    auto owner = rcWeightedQuantileTableSortFirst!(A.type7, M.fractionalRank)(values, weights);
+    const copy = owner;
+    owner = typeof(owner).init;
+    values[] = weights[] = 0;
+    assert(copy.quantile(p) == expected);
+}
+
+version (mir_stat_test)
+@system pure nothrow @nogc unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.weighted : makeWeightedQuantileTableSortFirst;
+    QuantileTestAllocator!() allocator;
+    alias A = QuantileAlgo;
+    const float[3] values = [20, 0, 10], weights = [1, 1, 2];
+    auto table = makeWeightedQuantileTableSortFirst!(A.type4, RelativeQuantileMethod.fractionalRank)(
+        allocator, values, weights);
+    static assert(is(typeof(table.quantile(0.5)) == float));
+    assert(table.quantile(0.5) == 5 && table.quantile!(A.type7)(0.5) == 10);
     assert(allocator.allocations == 1 && allocator.releases == 0);
     table.dispose(allocator);
     assert(!table.length && allocator.releases == 1);
@@ -1046,14 +1137,15 @@ package auto allocatePartitionTable(QuantileAllocation allocation,
 
 package auto allocatedWeightedQuantileTable(QuantileAllocation allocation, WeightInterpretation interpretation,
     QuantileAlgo defaultAlgorithm = weightedTableDefault!interpretation,
+    RelativeQuantileMethod method = RelativeQuantileMethod.automatic,
     Context, Data, Weights)(
     ref Context context, scope auto ref Data data, scope auto ref Weights weights)
 {
     import std.traits: Unqual, isNumeric;
     import mir.ndslice.slice: IteratorOf;
     import core.lifetime: move;
-    enum akinshin = interpretation == WeightInterpretation.relative && isWeightedUniformQuantile!defaultAlgorithm;
-    static if (akinshin)
+    enum continuous = interpretation == WeightInterpretation.relative && isWeightedUniformQuantile!defaultAlgorithm;
+    static if (continuous)
         scope auto values = weightedObservationSlice(data);
     else
         scope auto values = quantileSlice(data);
@@ -1064,18 +1156,21 @@ package auto allocatedWeightedQuantileTable(QuantileAllocation allocation, Weigh
     alias Weight = Unqual!(typeof(masses).DeepElement);
     static assert(isNumeric!Element && isNumeric!Weight,
         "Weighted quantiles require numeric observations and weights");
-    enum algorithm = akinshin ? QuantileAlgo.type7 : weightedTableDefault!interpretation;
+    enum algorithm = continuous ? QuantileAlgo.type7 : weightedTableDefault!interpretation;
     alias Entry = WeightedQuantileEntry!(Element, interpretation, algorithm);
     const input = validateWeightedQuantileInput!(interpretation, algorithm)(values.lightScope, masses.lightScope);
     auto storage = allocateQuantiles!(Entry, allocation)(context, input.count);
     static if (allocation == QuantileAllocation.custom)
         scope(failure) releaseQuantiles(context, storage);
-    auto prepared = prepareWeightedQuantileWorkspace!(interpretation, algorithm)(
+    auto prepared = prepareWeightedQuantileWorkspace!(interpretation, algorithm, method)(
         storage.lightScope, values.lightScope, masses.lightScope, input.maximum);
     alias Iterator = IteratorOf!(typeof(storage));
-    static if (akinshin)
-        return AkinshinQuantileTable!(Iterator, defaultAlgorithm, allocation == QuantileAllocation.custom)(
-            storage.move, prepared);
+    static if (continuous)
+    {
+        enum resolved = method == RelativeQuantileMethod.automatic ? RelativeQuantileMethod.akinshin : method;
+        return ContinuousWeightedQuantileTable!(Iterator, defaultAlgorithm, resolved,
+            allocation == QuantileAllocation.custom)(storage.move, prepared);
+    }
     else
     {
         static if (interpretation == WeightInterpretation.frequency)

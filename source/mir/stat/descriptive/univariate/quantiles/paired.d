@@ -11,14 +11,21 @@ import std.traits: isIntegral;
 import mir.stat.descriptive.univariate.internal.types: meanType;
 import mir.stat.descriptive.univariate.means: midpoint;
 
-/++ Method for extending quantile estimators to relative weights. +/
+/++ Method for extending quantile estimators to relative weights.
+For types 4 through 9, both methods recover the ordinary estimator with
+equal positive weights. See $(REF weightedQuantile, mir, stat, descriptive, univariate, quantiles, weighted)
+for a worked comparison with unequal weights.
++/
 enum RelativeQuantileMethod
 {
     /// Use the empirical CDF for types 1 and 2, fractional rank for type 3, and Akinshin for continuous estimators.
     automatic,
-    /// Use the rank within a cumulative weight interval to select or interpolate observations.
+    /// Locate the probability within a row's weight interval. Type 3 rounds the
+    /// rank to the nearest observation with ties to even. Types 4 through 9 add
+    /// the estimator's offset and interpolate between adjacent observations.
     fractionalRank,
-    /// Use Kish effective sample size for continuous estimators.
+    /// For types 4 through 9, average over a probability window of width
+    /// one divided by the Kish effective sample size. Several rows can contribute.
     akinshin,
 }
 
@@ -1301,7 +1308,7 @@ private bool clampNearMassBoundary(Upper)(scope Upper suffix, real total, real s
     return false;
 }
 
-private struct FractionalRankState
+package struct FractionalRankState
 {
     bool equalMass;
     // The exact scan uses integer units for integral masses and units of
