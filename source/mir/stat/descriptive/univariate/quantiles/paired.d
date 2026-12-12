@@ -893,6 +893,9 @@ private struct WeightedQuantileState(WeightInterpretation interpretation, Quanti
     }
 }
 
+// Types 4 through 9 share preparation for the Akinshin uniform window.
+package alias AkinshinTableState = WeightedQuantileState!(WeightInterpretation.relative, QuantileAlgo.type7);
+
 // Compare values in their original type, then use raw weights to order ties.
 private bool weightedEntryLess(Entry)(const ref Entry a, const ref Entry b)
 {
@@ -1811,7 +1814,7 @@ package F preparedWeightedQuantileAt(F, WeightInterpretation interpretation, Qua
 }
 
 // Preserve the observation type used for result inference and integral spread arithmetic.
-private auto weightedObservationSlice(Data)(return scope auto ref Data data)
+package auto weightedObservationSlice(Data)(return scope auto ref Data data)
 {
     import mir.primitives : DeepElementType;
     import std.traits : Unqual;
