@@ -173,19 +173,22 @@ enum QuantileAlgo {
     /++
     $(H4 Continuous sample quantile)
 
-    Linear interpolation of the empirical cdf. With relative weights use
+    Linear interpolation of the empirical cdf. With relative weights, Akinshin uses
     $(TT h = nEff*p) in the effective-size window of $(REF weightedQuantile, mir, stat, descriptive, univariate, quantiles, weighted).
+    Fractional rank uses $(TT h = r), where r is the rank within the cumulative weights.
     +/
     type4,
     /++
     A piece-wise linear function where the knots are the values midway through
     the steps of the empirical cdf. Popular amongst hydrologists. With relative
-    weights use $(TT h = nEff*p + 1/2) in the window of $(REF weightedQuantile, mir, stat, descriptive, univariate, quantiles, weighted).
+    weights, Akinshin uses $(TT h = nEff*p + 1/2) in the window of $(REF weightedQuantile, mir, stat, descriptive, univariate, quantiles, weighted).
+    Fractional rank uses $(TT h = r + 1/2), where r is the rank within the cumulative weights.
     +/
     type5,
     /++
-    Used by Minitab and by SPSS. With relative weights use
+    Used by Minitab and by SPSS. With relative weights, Akinshin uses
     $(TT h = (nEff + 1)*p) in the window of $(REF weightedQuantile, mir, stat, descriptive, univariate, quantiles, weighted).
+    Fractional rank uses $(TT h = r + p), where r is the rank within the cumulative weights.
     +/
     type6,
     /++
@@ -195,9 +198,12 @@ enum QuantileAlgo {
 
     Type 7 interpolation for relative weights or occurrence counts.
 
-    With relative weights, use Akinshin's effective-size uniform interval as follows.
+    With relative weights, the default is Akinshin's effective-size window.
+    The alternative $(D RelativeQuantileMethod.fractionalRank) uses
+    $(TT h = r + 1 - p), where r is the rank within the cumulative weights.
+    See $(REF weightedQuantile, mir, stat, descriptive, univariate, quantiles, weighted) for a worked comparison.
 
-    Use this for probability or importance weights when ordinary type 7 is the
+    Use the Akinshin method for probability or importance weights when ordinary type 7 is the
     desired equal-weight convention. For example, simulated outcomes can start
     with equal weights and later be reweighted to represent another scenario.
     This provides interpolation using arithmetic interval overlaps, without the
@@ -245,15 +251,18 @@ enum QuantileAlgo {
 
     Type 8 interpolation for relative weights or occurrence counts.
 
-    With relative weights, use Akinshin's effective-size uniform interval as follows.
+    With relative weights, the default is Akinshin's effective-size window.
+    The alternative $(D RelativeQuantileMethod.fractionalRank) uses
+    $(TT h = r + (1 + p)/3), where r is the rank within the cumulative weights.
+    See $(REF weightedQuantile, mir, stat, descriptive, univariate, quantiles, weighted) for a worked comparison.
 
-    Use this for probability or importance weights when ordinary type 8 is the
+    Use the Akinshin method for probability or importance weights when ordinary type 8 is the
     desired equal-weight convention. Like $(LREF type7), it offers arithmetic
     interpolation as weights change, without beta-function evaluations. For
     example, use it when reweighting simulated outcomes whose original quantiles
     were calculated with type 8. Use $(REF frequencyQuantile, mir, stat, descriptive, univariate, quantiles, frequency) with type8 for repeated observations.
 
-    Uses the same uniform-interval construction as $(LREF type7), with
+    Akinshin uses the same uniform-interval construction as $(LREF type7), with
     $(TT h = (nEff + 1/3)*p + 1/3), clamped to [1, nEff].
 
     Equal weights recover $(LINK2 #.QuantileAlgo.type8, $(D QuantileAlgo.type8)). The approximate
@@ -270,8 +279,9 @@ enum QuantileAlgo {
     type8,
     /++
     For ordinary normal samples the estimates are approximately unbiased for
-    the expected order statistics. With relative weights use
+    the expected order statistics. With relative weights, Akinshin uses
     $(TT h = (nEff + 1/4)*p + 3/8) in the window of $(REF weightedQuantile, mir, stat, descriptive, univariate, quantiles, weighted).
+    Fractional rank uses $(TT h = r + 3/8 + p/4), where r is the rank within the cumulative weights.
     +/
     type9,
     /++
