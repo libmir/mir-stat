@@ -1,6 +1,9 @@
 /++
 This module contains algorithms for multivariate descriptive statistics.
 
+$(LREF covarianceMatrix) and $(LREF correlationMatrix) treat columns as
+observations. Their Into forms compute scalar pairs directly in caller storage.
+
 Weighted paired observations use $(LREF weightedCovariance),
 $(LREF weightedCorrelation), $(LREF WCovarianceAccumulator), and
 $(LREF WCorrelationAccumulator). Pass the two observation inputs first, followed
@@ -5301,6 +5304,179 @@ unittest
     y[] = b;
 
     x.correlation(y).shouldApprox == -0.0623684;
+}
+
+private import mir.stat.internal.linearAlgebra.types: matrix, Element, asView;
+
+private enum matrixOutput(X, D) = matrix!X && matrix!D && is(Element!X == Element!D) &&
+    __traits(compiles, { D dst; dst.asView[0, 0] = Element!X(0); });
+
+private void checkMatrixShape(X, D)(X x, D dst, size_t minimum)
+{
+    assert(x.length!1 >= minimum, "Insufficient observations");
+    assert(dst.length!0 == x.length!0 && dst.length!1 == x.length!0,
+        "Output must be square with one row per variable");
+}
+
+private void pairMatrixInto(bool pearson, Summation summation, X, D)(X x, D dst, bool population)
+{
+    checkMatrixShape(x, dst, population ? 1 : 2);
+    foreach (i; 0 .. x.length!0)
+        foreach (j; i .. x.length!0)
+        {
+            static if (pearson)
+                auto value = correlation!(Element!X, CorrelationAlgo.hybrid, summation)(x[i], x[j]);
+            else
+                auto value = covariance!(Element!X, CovarianceAlgo.hybrid, summation)(x[i], x[j], population);
+            dst[i, j] = dst[j, i] = value;
+        }
+}
+
+/++
+Compute a dense covariance matrix. Sample covariance requires at least two observations, population covariance at least one.
+
+Params:
+    summation = Scalar reduction policy, appropriate by default.
+    x = Real floating-point matrix with variables in rows and observations in columns.
+    isPopulation = Use population normalization. The default uses sample normalization.
+
+Returns:
+    A GC-owned square ndslice with the input element type and one row and column per variable.
++/
+auto covarianceMatrix(Summation summation = Summation.appropriate, X)(scope auto ref X x, bool isPopulation = false)
+    if (matrix!X)
+{
+    import mir.stat.internal.linearAlgebra.allocation: Allocation, allocate;
+    auto input = x.asView;
+    int allocator;
+    auto dst = allocate!(Allocation.gc, Element!X, 2)(allocator, [input.length!0, input.length!0]);
+    covarianceMatrixInto!summation(input, dst, isPopulation);
+    return dst;
+}
+
+///
+version(mir_stat_test)
+@safe unittest
+{
+    import mir.ndslice.slice: sliced;
+    double[6] data = [1, 2, 3, 3, 2, 1];
+    auto result = covarianceMatrix(data[].sliced(2, 3));
+    assert(result.shape == [2, 2]);
+    assert(result[0, 1] < -0.999999 && result[1, 0] == result[0, 1]);
+}
+
+/++
+Write pairwise covariance into caller storage using scalar hybrid reductions.
+Sample covariance requires at least two observations, population covariance at least one.
+
+Params:
+    summation = Reduction policy for each pair, appropriate by default.
+    x = Real floating-point matrix with variables in rows and observations in columns.
+    dst = Writable square matrix of the input element type with one row per variable.
+        Both triangles are overwritten. Entries must be disjoint from each other and x.
+    isPopulation = Use population normalization. The default uses sample normalization.
+
+Returns:
+    void. The result is written to dst without allocating a matrix or workspace.
++/
+void covarianceMatrixInto(Summation summation = Summation.appropriate, X, D)(
+    scope auto ref X x, scope auto ref D dst, bool isPopulation = false)
+    if (matrixOutput!(X, D))
+{
+    pairMatrixInto!(false, summation)(x.asView, dst.asView, isPopulation);
+}
+
+/++
+Compute a dense Pearson correlation matrix. At least two observations and positive variance in every row are required.
+
+Params:
+    summation = Scalar reduction policy, appropriate by default.
+    x = Real floating-point matrix with variables in rows and observations in columns.
+
+Returns:
+    A GC-owned square ndslice with the input element type and one row and column per variable.
++/
+auto correlationMatrix(Summation summation = Summation.appropriate, X)(scope auto ref X x)
+    if (matrix!X)
+{
+    import mir.stat.internal.linearAlgebra.allocation: Allocation, allocate;
+    auto input = x.asView;
+    int allocator;
+    auto dst = allocate!(Allocation.gc, Element!X, 2)(allocator, [input.length!0, input.length!0]);
+    correlationMatrixInto!summation(input, dst);
+    return dst;
+}
+
+///
+version(mir_stat_test)
+@safe unittest
+{
+    import mir.ndslice.slice: sliced;
+    double[6] data = [1, 2, 3, 3, 2, 1];
+    auto result = correlationMatrix(data[].sliced(2, 3));
+    assert(result.shape == [2, 2]);
+    assert(result[0, 1] < -0.999999 && result[1, 0] == result[0, 1]);
+}
+
+/++
+Write pairwise Pearson correlation into caller storage using scalar hybrid reductions.
+At least two observations and positive variance in every row are required.
+
+Params:
+    summation = Reduction policy for each pair, appropriate by default.
+    x = Real floating-point matrix with variables in rows and observations in columns.
+    dst = Writable square matrix of the input element type with one row per variable.
+        Both triangles are overwritten. Entries must be disjoint from each other and x.
+
+Returns:
+    void. The result is written to dst without allocating a matrix or workspace.
++/
+void correlationMatrixInto(Summation summation = Summation.appropriate, X, D)(
+    scope auto ref X x, scope auto ref D dst)
+    if (matrixOutput!(X, D))
+{
+    pairMatrixInto!(true, summation)(x.asView, dst.asView, false);
+}
+
+version(mir_stat_test) version = mir_stat_test_moment_matrices;
+
+version(mir_stat_test_moment_matrices)
+@safe @nogc unittest
+{
+    import mir.math.common: approxEqual;
+    import mir.ndslice.dynamic: transposed;
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: universal;
+
+    enum offset = 0x1p40;
+    immutable double[12] data = [offset + 1, 8, 3, offset + 3, 4, 1,
+                                 offset + 5, 2, 5, offset + 7, 6, 7];
+    auto x = data[].sliced(4, 3).universal.transposed;
+    double[9] result;
+    auto dst = result[].sliced(3, 3).universal.transposed;
+    foreach (population; [false, true])
+    {
+        covarianceMatrixInto(x, dst, population);
+        foreach (i; 0 .. 3) foreach (j; 0 .. 3)
+        {
+            assert(approxEqual(dst[i, j], covariance(x[i], x[j], population)));
+            assert(dst[i, j] == dst[j, i]);
+        }
+    }
+    correlationMatrixInto(x, dst);
+    foreach (i; 0 .. 3) foreach (j; 0 .. 3)
+        assert(approxEqual(dst[i, j], correlation(x[i], x[j])));
+    correlationMatrixInto!(Summation.kbn)(x, dst);
+    assert(dst[0, 1] == correlation!(CorrelationAlgo.hybrid, Summation.kbn)(x[0], x[1]));
+
+    double[2] constant = [4, 4];
+    auto one = constant[].sliced(1, 2);
+    auto output = result[0 .. 1].sliced(1, 1);
+    covarianceMatrixInto(one, output);
+    assert(output[0, 0] == 0);
+    auto single = constant[0 .. 1].sliced(1, 1);
+    covarianceMatrixInto(single, output, true);
+    assert(output[0, 0] == 0);
 }
 
 // Re-export the weight interpretation used by weighted covariance.
