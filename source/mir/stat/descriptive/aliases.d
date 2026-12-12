@@ -117,3 +117,18 @@ unittest
     alias b = cor!double;
     alias c = cor!"naive";
 }
+
+version(mir_stat_test)
+@safe unittest
+{
+    import mir.math.common: approxEqual;
+    import mir.math.sum: Summation;
+    import mir.ndslice.slice: sliced;
+
+    immutable double[6] data = [1, 2, 3, 3, 2, 1];
+    auto x = data[].sliced(2, 3);
+    auto c = cov(x, true);
+    auto r = cor!(Summation.fast)(x);
+    assert(approxEqual(c[0, 1], cov(x[0], x[1], true)));
+    assert(approxEqual(r[0, 1], cor(x[0], x[1])));
+}

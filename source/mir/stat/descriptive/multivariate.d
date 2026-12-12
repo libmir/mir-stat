@@ -1,8 +1,9 @@
 /++
 This module contains algorithms for multivariate descriptive statistics.
 
-$(LREF covarianceMatrix) and $(LREF correlationMatrix) treat columns as
-observations. Their Into forms compute scalar pairs directly in caller storage.
+With one matrix, $(LREF covariance) and $(LREF correlation) treat rows as
+variables and columns as observations. Their Into forms compute scalar pairs
+directly in caller storage.
 The WithWorkspace forms center each row in scratch storage and can use BLAS.
 For correlation they also scale each centered row to unit length.
 The covariance matrix functions subtract the mean of the centered values
@@ -2491,7 +2492,13 @@ unittest
 }
 
 /++
-Calculates the covariance of the inputs.
+Compute the covariance of two ranges or the covariance matrix of the rows of `x`.
+
+For matrix input, each row is a variable and each column is an observation.
+Sample covariance requires at least two observations and population covariance at least one.
+The matrix overload accepts only the summation policy as a template argument.
+`Summation.fast` allocates an input-shaped workspace and can use BLAS.
+Use `covarianceInto` or `covarianceWithWorkspace` for caller-owned storage.
 
 If `x` and `y` are both slices or convertible to slices, then they must be
 one-dimensional.
@@ -2513,11 +2520,16 @@ original unscaled data. Inputs must have mean zero over the complete dataset;
 this assumption is not validated.
 
 Params:
-    F = controls type of output
-    covarianceAlgo = algorithm for calculating covariance (default: CovarianceAlgo.hybrid)
+    F = Output type for two ranges.
+    covarianceAlgo = Algorithm for two ranges (default: CovarianceAlgo.hybrid)
     summation = algorithm for calculating sums (default: Summation.appropriate)
+    x = First range or a real floating-point matrix.
+    y = Second range of the same length for scalar covariance.
+    isPopulation = Use population normalization. The default is sample normalization.
+
 Returns:
-    The covariance of the inputs
+    A scalar for two ranges. For a matrix, a GC-owned square ndslice with the
+    input element type and one row and column per variable.
 +/
 template covariance(F,
                     CovarianceAlgo covarianceAlgo = CovarianceAlgo.hybrid,
@@ -2578,6 +2590,35 @@ template covariance(F, string covarianceAlgo, string summation = "appropriate")
 template covariance(string covarianceAlgo, string summation = "appropriate")
 {
     mixin("alias covariance = .covariance!(CovarianceAlgo." ~ covarianceAlgo ~ ", Summation." ~ summation ~ ");");
+}
+
+/// ditto
+auto covariance(Summation summation = Summation.appropriate, X)(scope auto ref X x, bool isPopulation = false)
+    if (matrix!X)
+{
+    import mir.stat.internal.linearAlgebra.allocation: Allocation, allocate;
+    auto input = x.asView;
+    int allocator;
+    auto dst = allocate!(Allocation.gc, Element!X, 2)(allocator, [input.length!0, input.length!0]);
+    static if (summation == Summation.fast)
+    {
+        auto work = allocate!(Allocation.gc, Element!X, 2)(allocator, input.shape);
+        covarianceWithWorkspace(input, dst, work, isPopulation);
+    }
+    else
+        covarianceInto!summation(input, dst, isPopulation);
+    return dst;
+}
+
+/// Pass one matrix to compute the covariance of every pair of rows.
+version(mir_stat_test)
+@safe unittest
+{
+    import mir.ndslice.slice: sliced;
+    double[6] data = [1, 2, 3, 3, 2, 1];
+    auto result = covariance(data[].sliced(2, 3));
+    assert(result.shape == [2, 2]);
+    assert(result[0, 1] < -0.999999 && result[1, 0] == result[0, 1]);
 }
 
 /++
@@ -2788,6 +2829,51 @@ unittest
     x.covariance(y).shouldApprox == -5.5 / 11;
 }
 
+/++
+Write pairwise covariance into caller storage using scalar reductions.
+Row means and any centering corrections are cached in dst before the
+centered products are accumulated.
+Sample covariance requires at least two observations, population covariance at least one.
+
+Params:
+    summation = Reduction policy for each pair, appropriate by default.
+    x = Real floating-point matrix with variables in rows and observations in columns.
+    dst = Writable square matrix of the input element type with one row per variable.
+        Both triangles are overwritten. Entries must be disjoint from each other and x.
+    isPopulation = Use population normalization. The default uses sample normalization.
+
+Returns:
+    void. The result is written to dst without allocating a matrix or workspace.
++/
+void covarianceInto(Summation summation = Summation.appropriate, X, D)(
+    scope auto ref X x, scope auto ref D dst, bool isPopulation = false)
+    if (matrixOutput!(X, D))
+{
+    pairCovarianceInto!summation(x.asView, dst.asView, isPopulation);
+}
+
+/++
+Compute covariance with fast summation and caller-owned workspace.
+Eligible floating-point layouts use BLAS when available. Reduction order may vary.
+Sample covariance requires at least two observations, population covariance at least one.
+
+Params:
+    x = Real floating-point matrix with variables in rows and observations in columns.
+    dst = Writable square matrix of the input element type with one row per variable.
+        Both triangles are overwritten.
+    work = Writable scratch matrix matching the shape and element type of x.
+        All writable entries must be mutually disjoint and disjoint from x.
+    isPopulation = Use population normalization. The default uses sample normalization.
+
+Returns:
+    void. The result is written to dst using work for centered observations.
++/
+void covarianceWithWorkspace(X, D, W)(
+    scope auto ref X x, scope auto ref D dst, scope auto ref W work, bool isPopulation = false)
+    if (matrixOutput!(X, D) && matrixOutput!(X, W))
+{
+    fastMatrixInto!false(x.asView, dst.asView, work.asView, isPopulation);
+}
 
 /++
 Correlation algorithms.
@@ -5035,7 +5121,13 @@ unittest
 }
 
 /++
-Calculates the correlation of the inputs.
+Compute the Pearson correlation of two ranges or the correlation matrix of the rows of `x`.
+
+For matrix input, each row is a variable and each column is an observation.
+At least two observations and positive variance in every row are required.
+The matrix overload accepts only the summation policy as a template argument.
+`Summation.fast` allocates an input-shaped workspace and can use BLAS.
+Use `correlationInto` or `correlationWithWorkspace` for caller-owned storage.
 
 If `x` and `y` are both slices or convertible to slices, then they must be
 one-dimensional.
@@ -5052,13 +5144,17 @@ inputs must use the same convention, and at least two observations are required.
 The function does not standardize or validate the input values.
 
 Params:
-    F = controls type of output
-    correlationAlgo = algorithm for calculating correlation (default: CorrelationAlgo.hybrid)
+    F = Output type for two ranges.
+    correlationAlgo = Algorithm for two ranges (default: CorrelationAlgo.hybrid)
     summation = algorithm for calculating sums (default: Summation.appropriate)
     inputStandardization = sample or population z-scores for assumeStandardized;
         other algorithms use the default only
+    x = First range or a real floating-point matrix.
+    y = Second range of the same length for scalar correlation.
+
 Returns:
-    The correlation of the inputs
+    A scalar for two ranges. For a matrix, a GC-owned square ndslice with the
+    input element type and one row and column per variable.
 +/
 template correlation(F,
                      CorrelationAlgo correlationAlgo = CorrelationAlgo.hybrid,
@@ -5130,6 +5226,35 @@ template correlation(string correlationAlgo, string summation = "appropriate",
     InputStandardization inputStandardization = InputStandardization.sample)
 {
     mixin("alias correlation = .correlation!(CorrelationAlgo." ~ correlationAlgo ~ ", Summation." ~ summation ~ ", inputStandardization);");
+}
+
+/// ditto
+auto correlation(Summation summation = Summation.appropriate, X)(scope auto ref X x)
+    if (matrix!X)
+{
+    import mir.stat.internal.linearAlgebra.allocation: Allocation, allocate;
+    auto input = x.asView;
+    int allocator;
+    auto dst = allocate!(Allocation.gc, Element!X, 2)(allocator, [input.length!0, input.length!0]);
+    static if (summation == Summation.fast)
+    {
+        auto work = allocate!(Allocation.gc, Element!X, 2)(allocator, input.shape);
+        correlationWithWorkspace(input, dst, work);
+    }
+    else
+        correlationInto!summation(input, dst);
+    return dst;
+}
+
+/// Pass one matrix to compute the Pearson correlation of every pair of rows.
+version(mir_stat_test)
+@safe unittest
+{
+    import mir.ndslice.slice: sliced;
+    double[6] data = [1, 2, 3, 3, 2, 1];
+    auto result = correlation(data[].sliced(2, 3));
+    assert(result.shape == [2, 2]);
+    assert(result[0, 1] < -0.999999 && result[1, 0] == result[0, 1]);
 }
 
 /++
@@ -5313,6 +5438,54 @@ unittest
     x.correlation(y).shouldApprox == -0.0623684;
 }
 
+/++
+Write pairwise Pearson correlation into caller storage using scalar hybrid reductions.
+At least two observations and positive variance in every row are required.
+
+Params:
+    summation = Reduction policy for each pair, appropriate by default.
+    x = Real floating-point matrix with variables in rows and observations in columns.
+    dst = Writable square matrix of the input element type with one row per variable.
+        Both triangles are overwritten. Entries must be disjoint from each other and x.
+
+Returns:
+    void. The result is written to dst without allocating a matrix or workspace.
++/
+void correlationInto(Summation summation = Summation.appropriate, X, D)(
+    scope auto ref X x, scope auto ref D dst)
+    if (matrixOutput!(X, D))
+{
+    auto input = x.asView;
+    auto output = dst.asView;
+    checkMatrixShape(input, output, 2);
+    foreach (i; 0 .. input.length!0)
+        foreach (j; i .. input.length!0)
+            output[i, j] = output[j, i] = matrixCorrelation!(Element!X, summation)(input[i], input[j]);
+}
+
+/++
+Compute Pearson correlation with fast summation and caller-owned workspace.
+Eligible floating-point layouts use BLAS when available. Reduction order may vary.
+At least two observations and positive variance in every row are required.
+
+Params:
+    x = Real floating-point matrix with variables in rows and observations in columns.
+    dst = Writable square matrix of the input element type with one row per variable.
+        Both triangles are overwritten.
+    work = Writable scratch matrix matching the shape and element type of x.
+        All writable entries must be mutually disjoint and disjoint from x.
+
+Returns:
+    void. The result is written to dst. Each row in work is centered and
+    divided by the square root of its centered sum of squares.
++/
+void correlationWithWorkspace(X, D, W)(
+    scope auto ref X x, scope auto ref D dst, scope auto ref W work)
+    if (matrixOutput!(X, D) && matrixOutput!(X, W))
+{
+    fastMatrixInto!true(x.asView, dst.asView, work.asView, false);
+}
+
 private import mir.stat.internal.linearAlgebra.types: matrix, Element, asView;
 
 private enum matrixOutput(X, D) = matrix!X && matrix!D && is(Element!X == Element!D) &&
@@ -5484,179 +5657,6 @@ private void fastMatrixInto(bool pearson, X, D, W)(X x, D dst, W work, bool popu
     }
 }
 
-/++
-Compute a dense covariance matrix. Sample covariance requires at least two observations, population covariance at least one.
-
-Params:
-    summation = Scalar reduction policy, appropriate by default. Fast mode also allocates
-        an input-shaped workspace for the optional BLAS cross-product.
-    x = Real floating-point matrix with variables in rows and observations in columns.
-    isPopulation = Use population normalization. The default uses sample normalization.
-
-Returns:
-    A GC-owned square ndslice with the input element type and one row and column per variable.
-+/
-auto covarianceMatrix(Summation summation = Summation.appropriate, X)(scope auto ref X x, bool isPopulation = false)
-    if (matrix!X)
-{
-    import mir.stat.internal.linearAlgebra.allocation: Allocation, allocate;
-    auto input = x.asView;
-    int allocator;
-    auto dst = allocate!(Allocation.gc, Element!X, 2)(allocator, [input.length!0, input.length!0]);
-    static if (summation == Summation.fast)
-    {
-        auto work = allocate!(Allocation.gc, Element!X, 2)(allocator, input.shape);
-        covarianceMatrixWithWorkspace(input, dst, work, isPopulation);
-    }
-    else
-        covarianceMatrixInto!summation(input, dst, isPopulation);
-    return dst;
-}
-
-///
-version(mir_stat_test)
-@safe unittest
-{
-    import mir.ndslice.slice: sliced;
-    double[6] data = [1, 2, 3, 3, 2, 1];
-    auto result = covarianceMatrix(data[].sliced(2, 3));
-    assert(result.shape == [2, 2]);
-    assert(result[0, 1] < -0.999999 && result[1, 0] == result[0, 1]);
-}
-
-/++
-Write pairwise covariance into caller storage using scalar reductions.
-Row means and any centering corrections are cached in dst before the
-centered products are accumulated.
-Sample covariance requires at least two observations, population covariance at least one.
-
-Params:
-    summation = Reduction policy for each pair, appropriate by default.
-    x = Real floating-point matrix with variables in rows and observations in columns.
-    dst = Writable square matrix of the input element type with one row per variable.
-        Both triangles are overwritten. Entries must be disjoint from each other and x.
-    isPopulation = Use population normalization. The default uses sample normalization.
-
-Returns:
-    void. The result is written to dst without allocating a matrix or workspace.
-+/
-void covarianceMatrixInto(Summation summation = Summation.appropriate, X, D)(
-    scope auto ref X x, scope auto ref D dst, bool isPopulation = false)
-    if (matrixOutput!(X, D))
-{
-    pairCovarianceInto!summation(x.asView, dst.asView, isPopulation);
-}
-
-/++
-Compute covariance with fast summation and caller-owned workspace.
-Eligible floating-point layouts use BLAS when available. Reduction order may vary.
-Sample covariance requires at least two observations, population covariance at least one.
-
-Params:
-    x = Real floating-point matrix with variables in rows and observations in columns.
-    dst = Writable square matrix of the input element type with one row per variable.
-        Both triangles are overwritten.
-    work = Writable scratch matrix matching the shape and element type of x.
-        All writable entries must be mutually disjoint and disjoint from x.
-    isPopulation = Use population normalization. The default uses sample normalization.
-
-Returns:
-    void. The result is written to dst using work for centered observations.
-+/
-void covarianceMatrixWithWorkspace(X, D, W)(
-    scope auto ref X x, scope auto ref D dst, scope auto ref W work, bool isPopulation = false)
-    if (matrixOutput!(X, D) && matrixOutput!(X, W))
-{
-    fastMatrixInto!false(x.asView, dst.asView, work.asView, isPopulation);
-}
-
-/++
-Compute a dense Pearson correlation matrix. At least two observations and positive variance in every row are required.
-
-Params:
-    summation = Scalar reduction policy, appropriate by default. Fast mode also allocates
-        an input-shaped workspace for the optional BLAS cross-product.
-    x = Real floating-point matrix with variables in rows and observations in columns.
-
-Returns:
-    A GC-owned square ndslice with the input element type and one row and column per variable.
-+/
-auto correlationMatrix(Summation summation = Summation.appropriate, X)(scope auto ref X x)
-    if (matrix!X)
-{
-    import mir.stat.internal.linearAlgebra.allocation: Allocation, allocate;
-    auto input = x.asView;
-    int allocator;
-    auto dst = allocate!(Allocation.gc, Element!X, 2)(allocator, [input.length!0, input.length!0]);
-    static if (summation == Summation.fast)
-    {
-        auto work = allocate!(Allocation.gc, Element!X, 2)(allocator, input.shape);
-        correlationMatrixWithWorkspace(input, dst, work);
-    }
-    else
-        correlationMatrixInto!summation(input, dst);
-    return dst;
-}
-
-///
-version(mir_stat_test)
-@safe unittest
-{
-    import mir.ndslice.slice: sliced;
-    double[6] data = [1, 2, 3, 3, 2, 1];
-    auto result = correlationMatrix(data[].sliced(2, 3));
-    assert(result.shape == [2, 2]);
-    assert(result[0, 1] < -0.999999 && result[1, 0] == result[0, 1]);
-}
-
-/++
-Write pairwise Pearson correlation into caller storage using scalar hybrid reductions.
-At least two observations and positive variance in every row are required.
-
-Params:
-    summation = Reduction policy for each pair, appropriate by default.
-    x = Real floating-point matrix with variables in rows and observations in columns.
-    dst = Writable square matrix of the input element type with one row per variable.
-        Both triangles are overwritten. Entries must be disjoint from each other and x.
-
-Returns:
-    void. The result is written to dst without allocating a matrix or workspace.
-+/
-void correlationMatrixInto(Summation summation = Summation.appropriate, X, D)(
-    scope auto ref X x, scope auto ref D dst)
-    if (matrixOutput!(X, D))
-{
-    auto input = x.asView;
-    auto output = dst.asView;
-    checkMatrixShape(input, output, 2);
-    foreach (i; 0 .. input.length!0)
-        foreach (j; i .. input.length!0)
-            output[i, j] = output[j, i] = matrixCorrelation!(Element!X, summation)(input[i], input[j]);
-}
-
-/++
-Compute Pearson correlation with fast summation and caller-owned workspace.
-Eligible floating-point layouts use BLAS when available. Reduction order may vary.
-At least two observations and positive variance in every row are required.
-
-Params:
-    x = Real floating-point matrix with variables in rows and observations in columns.
-    dst = Writable square matrix of the input element type with one row per variable.
-        Both triangles are overwritten.
-    work = Writable scratch matrix matching the shape and element type of x.
-        All writable entries must be mutually disjoint and disjoint from x.
-
-Returns:
-    void. The result is written to dst. Each row in work is centered and
-    divided by the square root of its centered sum of squares.
-+/
-void correlationMatrixWithWorkspace(X, D, W)(
-    scope auto ref X x, scope auto ref D dst, scope auto ref W work)
-    if (matrixOutput!(X, D) && matrixOutput!(X, W))
-{
-    fastMatrixInto!true(x.asView, dst.asView, work.asView, false);
-}
-
 version(mir_stat_test) version = mir_stat_test_moment_matrices;
 version(mir_stat_test_blas) version = mir_stat_test_moment_matrices;
 
@@ -5675,9 +5675,9 @@ version(mir_stat_test_moment_matrices)
     auto work = scratch[].sliced(3, 2);
     foreach (population; [false, true])
     {
-        auto scalar = covarianceMatrix(x, population);
-        auto fast = covarianceMatrix!(Summation.fast)(x, population);
-        covarianceMatrixWithWorkspace(x, dst, work, population);
+        auto scalar = covariance(x, population);
+        auto fast = covariance!(Summation.fast)(x, population);
+        covarianceWithWorkspace(x, dst, work, population);
         const variance = population ? 1.0 : 2.0;
         foreach (m; [scalar, fast, dst])
             foreach (i; 0 .. 3) foreach (j; 0 .. 3)
@@ -5695,13 +5695,13 @@ version(mir_stat_test_moment_matrices)
     // centering must be independent of the scale of the other row.
     immutable double[6] data = [0x1p53, 0x1p53 + 2, 0, 0x1p-600, 0, 1];
     auto x = data[].sliced(3, 2);
-    auto scalar = correlationMatrix(x);
-    auto fast = correlationMatrix!(Summation.fast)(x);
+    auto scalar = correlation(x);
+    auto fast = correlation!(Summation.fast)(x);
     double[9] result;
     double[6] scratch;
     auto dst = result[].sliced(3, 3);
     auto work = scratch[].sliced(3, 2);
-    correlationMatrixWithWorkspace(x, dst, work);
+    correlationWithWorkspace(x, dst, work);
     foreach (m; [scalar, fast, dst])
         foreach (i; 0 .. 3) foreach (j; 0 .. 3)
             assert(approxEqual(m[i, j], 1.0, 1e-14, 1e-14));
@@ -5719,13 +5719,13 @@ version(mir_stat_test_moment_matrices)
     {
         const double[12] data = [-a, a, 0, 0, -1, 1, 0, 0, 1, 0, -1, 0];
         auto x = data[].sliced(3, 4);
-        auto scalar = correlationMatrix(x);
-        auto fast = correlationMatrix!(Summation.fast)(x);
+        auto scalar = correlation(x);
+        auto fast = correlation!(Summation.fast)(x);
         double[9] result;
         double[12] scratch;
         auto dst = result[].sliced(3, 3);
         auto work = scratch[].sliced(3, 4);
-        correlationMatrixWithWorkspace(x, dst, work);
+        correlationWithWorkspace(x, dst, work);
         foreach (m; [scalar, fast, dst])
         {
             assert(approxEqual(m[0, 0], 1.0, 1e-14, 1e-14));
@@ -5754,26 +5754,26 @@ version(mir_stat_test_moment_matrices)
     auto work = scratch[].sliced(3, 4);
     foreach (population; [false, true])
     {
-        covarianceMatrixWithWorkspace(x, dst, work, population);
+        covarianceWithWorkspace(x, dst, work, population);
         foreach (i; 0 .. 3) foreach (j; 0 .. 3)
         {
             assert(approxEqual(dst[i, j], covariance(x[i], x[j], population)));
             assert(dst[i, j] == dst[j, i]);
         }
     }
-    correlationMatrixWithWorkspace(x, dst, work);
+    correlationWithWorkspace(x, dst, work);
     foreach (i; 0 .. 3) foreach (j; 0 .. 3)
         assert(approxEqual(dst[i, j], correlation(x[i], x[j])));
-    correlationMatrixInto!(Summation.kbn)(x, dst);
+    correlationInto!(Summation.kbn)(x, dst);
     assert(dst[0, 1] == correlation!(CorrelationAlgo.hybrid, Summation.kbn)(x[0], x[1]));
 
     double[2] constant = [4, 4];
     auto one = constant[].sliced(1, 2);
     auto output = result[0 .. 1].sliced(1, 1);
-    covarianceMatrixInto(one, output);
+    covarianceInto(one, output);
     assert(output[0, 0] == 0);
     auto single = constant[0 .. 1].sliced(1, 1);
-    covarianceMatrixWithWorkspace(single, output, scratch[0 .. 1].sliced(1, 1), true);
+    covarianceWithWorkspace(single, output, scratch[0 .. 1].sliced(1, 1), true);
     assert(output[0, 0] == 0);
 }
 
