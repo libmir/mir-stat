@@ -5,6 +5,8 @@ $(LREF covarianceMatrix) and $(LREF correlationMatrix) treat columns as
 observations. Their Into forms compute scalar pairs directly in caller storage.
 The WithWorkspace forms center each row in scratch storage and can use BLAS.
 For correlation they also scale each centered row to unit length.
+The covariance matrix functions subtract the mean of the centered values
+when a large offset could hide part of the row mean.
 The correlation matrix functions rescale and shift individual rows when
 their squared deviations risk underflow or overflow, or when a large
 offset limits the precision of the mean.
@@ -5376,18 +5378,55 @@ private T matrixCorrelation(T, Summation summation, R)(R x, R y)
     return moments.correlation;
 }
 
-private void pairMatrixInto(bool pearson, Summation summation, X, D)(X x, D dst, bool population)
+// The first absolute deviation bounds the centered row norm from below.
+// Use the same offset test as correlation, conservatively substituting
+// that bound to avoid a separate sum of squares.
+private bool needsCovarianceShift(T)(T first, T center, size_t n)
 {
+    import mir.math.common: sqrt;
+    import std.math: abs;
+    return abs(first - center) < abs(center) * sqrt(T.epsilon * n);
+}
+
+private void pairCovarianceInto(Summation summation, X, D)(X x, D dst, bool population)
+{
+    import mir.math.sum: ResolveSummationType;
+    import mir.ndslice.internal: LeftOp;
+    import mir.ndslice.topology: map, vmap, zip;
+    import mir.stat.descriptive.univariate: mean;
+
     checkMatrixShape(x, dst, population ? 1 : 2);
+    alias T = Element!X;
+    alias Shift = LeftOp!("-", T);
+    enum mode = ResolveSummationType!(summation, typeof(x[0]), T);
+    const divisor = T(x.length!1 - (population ? 0 : 1));
+    // Cache each mean on the diagonal and its low part in the first
+    // column. Only row zero needs a separate slot where they intersect.
+    T firstResidual = 0;
     foreach (i; 0 .. x.length!0)
+    {
+        const center = mean!(T, summation)(x[i]);
+        const residual = needsCovarianceShift(x[i, 0], center, x.length!1)
+            ? mean!(T, summation)(x[i].vmap(Shift(center))) : T(0);
+        dst[i, i] = center;
+        if (i)
+            dst[i, 0] = residual;
+        else
+            firstResidual = residual;
+    }
+    foreach (i; 0 .. x.length!0)
+    {
+        auto left = x[i].vmap(Shift(dst[i, i])).vmap(Shift(i ? dst[i, 0] : firstResidual));
         foreach (j; i .. x.length!0)
         {
-            static if (pearson)
-                auto value = matrixCorrelation!(Element!X, summation)(x[i], x[j]);
-            else
-                auto value = covariance!(Element!X, CovarianceAlgo.hybrid, summation)(x[i], x[j], population);
-            dst[i, j] = dst[j, i] = value;
+            auto right = x[j].vmap(Shift(dst[j, j])).vmap(Shift(j ? dst[j, 0] : firstResidual));
+            Summator!(T, mode) products;
+            products.put(left.zip(right).map!"a * b");
+            dst[i, j] = products.sum / divisor;
         }
+        foreach (j; 0 .. i)
+            dst[i, j] = dst[j, i];
+    }
 }
 
 private void normalizeCorrelationRow(T, bool retry = true, R, W)(R row, W work)
@@ -5425,6 +5464,12 @@ private void fastMatrixInto(bool pearson, X, D, W)(X x, D dst, W work, bool popu
             const center = mean!(T, Summation.fast)(x[i]);
             foreach (k; 0 .. x.length!1)
                 work[i, k] = x[i, k] - center;
+            if (needsCovarianceShift(x[i, 0], center, x.length!1))
+            {
+                const residual = mean!(T, Summation.fast)(work[i]);
+                foreach (k; 0 .. x.length!1)
+                    work[i, k] -= residual;
+            }
         }
     }
     static if (pearson)
@@ -5480,7 +5525,9 @@ version(mir_stat_test)
 }
 
 /++
-Write pairwise covariance into caller storage using scalar hybrid reductions.
+Write pairwise covariance into caller storage using scalar reductions.
+Row means and any centering corrections are cached in dst before the
+centered products are accumulated.
 Sample covariance requires at least two observations, population covariance at least one.
 
 Params:
@@ -5497,7 +5544,7 @@ void covarianceMatrixInto(Summation summation = Summation.appropriate, X, D)(
     scope auto ref X x, scope auto ref D dst, bool isPopulation = false)
     if (matrixOutput!(X, D))
 {
-    pairMatrixInto!(false, summation)(x.asView, dst.asView, isPopulation);
+    pairCovarianceInto!summation(x.asView, dst.asView, isPopulation);
 }
 
 /++
@@ -5579,7 +5626,12 @@ void correlationMatrixInto(Summation summation = Summation.appropriate, X, D)(
     scope auto ref X x, scope auto ref D dst)
     if (matrixOutput!(X, D))
 {
-    pairMatrixInto!(true, summation)(x.asView, dst.asView, false);
+    auto input = x.asView;
+    auto output = dst.asView;
+    checkMatrixShape(input, output, 2);
+    foreach (i; 0 .. input.length!0)
+        foreach (j; i .. input.length!0)
+            output[i, j] = output[j, i] = matrixCorrelation!(Element!X, summation)(input[i], input[j]);
 }
 
 /++
@@ -5607,6 +5659,31 @@ void correlationMatrixWithWorkspace(X, D, W)(
 
 version(mir_stat_test) version = mir_stat_test_moment_matrices;
 version(mir_stat_test_blas) version = mir_stat_test_moment_matrices;
+
+version(mir_stat_test_moment_matrices)
+@safe unittest
+{
+    import mir.ndslice.slice: sliced;
+
+    // The exact means of the first and last rows lie between doubles.
+    enum a = 0x1p53;
+    immutable double[6] data = [a, a + 2, 0, 2, -a, -a - 2];
+    auto x = data[].sliced(3, 2);
+    double[9] result;
+    double[6] scratch;
+    auto dst = result[].sliced(3, 3);
+    auto work = scratch[].sliced(3, 2);
+    foreach (population; [false, true])
+    {
+        auto scalar = covarianceMatrix(x, population);
+        auto fast = covarianceMatrix!(Summation.fast)(x, population);
+        covarianceMatrixWithWorkspace(x, dst, work, population);
+        const variance = population ? 1.0 : 2.0;
+        foreach (m; [scalar, fast, dst])
+            foreach (i; 0 .. 3) foreach (j; 0 .. 3)
+                assert(m[i, j] == ((i == 2) == (j == 2) ? variance : -variance));
+    }
+}
 
 version(mir_stat_test_moment_matrices)
 @safe unittest
