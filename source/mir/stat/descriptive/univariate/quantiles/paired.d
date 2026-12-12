@@ -1301,7 +1301,7 @@ private bool clampNearMassBoundary(Upper)(scope Upper suffix, real total, real s
     return false;
 }
 
-private struct FractionalRankState
+package struct FractionalRankState
 {
     bool equalMass;
     // The exact scan uses integer units for integral masses and units of

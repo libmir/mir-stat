@@ -33,7 +33,7 @@ $(SCRIPT
     var page;
     if (name === 'QuantileAlgo' || name === 'quantileType')
         page = 'common';
-    else if (/^(Partitioned)?(Frequency|Weighted)QuantileTable$/.test(name))
+    else if (/^((Partitioned)?(Frequency|Weighted)|ContinuousWeighted)QuantileTable$/.test(name))
         page = 'tables';
     else if (/^(RelativeQuantileMethod|SortedWeightedObservations|assumeWeightedSorted)$/.test(name))
         page = 'paired';
@@ -94,7 +94,7 @@ $(TR $(TH Category) $(TH Declarations))
         $(REF weightedQuantileAssumeSortedInto, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
         $(REF weightedQuantileScratchLength, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
         $(REF WeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)$(NBSP)
-        $(REF AkinshinQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)$(NBSP)
+        $(REF ContinuousWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)$(NBSP)
         $(REF weightedQuantileTable, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
         $(REF rcWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
         $(REF makeWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
@@ -653,6 +653,26 @@ unittest
     {{
         assert(rcFrequencyQuantile!algorithm(mixedSigns, equal, 0.5L) == 0);
     }}
+}
+
+// Generic callers can infer the resolved method from the table type.
+version(mir_stat_test) @safe pure nothrow @nogc unittest
+{
+    alias A = QuantileAlgo;
+    alias M = RelativeQuantileMethod;
+    static M methodOf(I, A algorithm, M method, bool custom)(
+        ref const ContinuousWeightedQuantileTable!(I, algorithm, method, custom) table)
+    {
+        return method;
+    }
+
+    const int[3] x = [0, 64, 128], w = [1, 2, 1];
+    auto windows = rcWeightedQuantileTableSortFirst!(A.type7)(x, w);
+    auto ranks = rcWeightedQuantileTableSortFirst!(A.type7, M.fractionalRank)(x, w);
+    static foreach (m; [M.automatic, M.akinshin])
+        static assert(is(typeof(windows) == typeof(rcWeightedQuantileTableSortFirst!(A.type7, m)(x, w))));
+    assert(methodOf(windows) == M.akinshin);
+    assert(methodOf(ranks) == M.fractionalRank);
 }
 
 // Unit counts and equal relative weights reproduce the ordinary type 2 boundary.
