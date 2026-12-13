@@ -26,7 +26,9 @@ mathematical definition unchanged. The default relative table supports `type1` a
 `type2`. With observations [0, 10] and equal weights, the first
 selects 0 at probability 0.5. The second averages at the exact split and gives
 5. This table uses type1 for quantiles and IQR, and type2
-for the median. For types 4 through 9, pass the desired estimator to
+for the median. Pass type 3 to $(REF weightedQuantileTableSortFirst, mir, stat, descriptive, univariate, quantiles, weighted)
+to construct a $(LREF NearestEvenWeightedQuantileTable).
+For types 4 through 9, pass the desired estimator to
 $(REF weightedQuantileTableSortFirst, mir, stat, descriptive, univariate, quantiles, weighted)
 to construct a $(LREF ContinuousWeightedQuantileTable). The default method is
 Akinshin. Pass $(D RelativeQuantileMethod.fractionalRank) after the estimator
@@ -118,6 +120,138 @@ struct WeightedQuantileTable(Iterator, bool customAllocated = false)
             state.dispose(allocator);
         }
     }
+}
+
+/++ An owning sorted table for type 3 relative-weight quantiles.
+Construct with $(D QuantileAlgo.type3) on a weightedQuantileTableSortFirst
+factory. Copies share the sorted positive-weight rows. Equal weights use
+ordinary ranks. Unequal weights use a binary search with an exact linear
+scan for ambiguous transitions. Queries allocate no scratch.
+Params:
+    Iterator = iterator over owned prepared rows
+    customAllocated = whether the caller disposes the storage with its allocator
++/
+struct NearestEvenWeightedQuantileTable(Iterator, bool customAllocated = false)
+{
+    private Slice!Iterator entries;
+    private FractionalRankState state;
+
+    /// Returns: The number of positive-weight rows, including ties.
+    @property size_t length() const @safe pure nothrow @nogc { return entries.length; }
+
+    /++ Round the fractional rank to select an observation from a nonempty table.
+    Params:
+        F = integral or floating-point result type, defaulting to the observation type
+        probability = floating-point probability in [0, 1]
+    Returns:
+        The selected observation converted to F. Halfway ties select the even
+        one-based rank. Zero and one select the positive-weight extrema.
+    +/
+    F quantile(F = typeof(entries[0].value), P)(P probability) const
+        if (validRelativeQuantileResult!(F, QuantileAlgo.type3) && isFloatingPoint!P)
+    {
+        assert(length, "NearestEvenWeightedQuantileTable: table must not be empty");
+        return preparedWeightedQuantileAt!(F, WeightInterpretation.relative, QuantileAlgo.type3)(
+            entries.lightScope, probability, state);
+    }
+
+    static if (customAllocated)
+    {
+        /++ Release the shared storage once, after all copies are finished.
+        Params:
+            allocator = allocator used to construct the table
+        +/
+        void dispose(Allocator)(auto ref Allocator allocator)
+        {
+            if (length)
+                releaseQuantiles(allocator, entries);
+            entries = typeof(entries).init;
+        }
+    }
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.weighted :
+        rcWeightedQuantile, rcWeightedQuantileTableSortFirst;
+    import std.math : nextDown, nextUp;
+    alias A = QuantileAlgo;
+    alias M = RelativeQuantileMethod;
+    enum a = A.type3;
+    const long[4] x = [long.max, 0, long.max - 2, long.max - 1];
+    const int[4] w = [1, 0, 1, 2];
+    auto table = rcWeightedQuantileTableSortFirst!a(x, w);
+    static foreach (m; [M.automatic, M.fractionalRank])
+        static assert(is(typeof(table) == typeof(rcWeightedQuantileTableSortFirst!(a, m)(x, w))));
+    static assert(!__traits(compiles, rcWeightedQuantileTableSortFirst!(a, M.akinshin)(x, w)));
+    static assert(!__traits(compiles, table.quantile!(A.type7)(0.5)));
+    static assert(!__traits(compiles, table.quantile(1)));
+    static assert(is(typeof(table.quantile(0.5)) == long));
+    assert(table.length == 3);
+    const double[8] levels = [0, nextDown(0.5), 0.5, nextUp(0.5),
+        nextDown(0.875), 0.875, nextUp(0.875), 1];
+    const long[8] expected = [x[2], x[2], x[3], x[3], x[3], x[3], x[0], x[0]];
+    foreach (i, p; levels)
+        assert(table.quantile(p) == expected[i]);
+
+    const int[3] values = [0, 10, 20], equal = [3, 3, 3];
+    const int[3] single = [0, 1, 0];
+    const one = rcWeightedQuantileTableSortFirst!a(values, single);
+    assert(one.length == 1 && one.quantile(0.25) == 10);
+    const ordinary = rcWeightedQuantileTableSortFirst!a(values, equal);
+    const knot = 2.5 / 3;
+    foreach (p; [nextDown(knot), knot, nextUp(knot)])
+        assert(ordinary.quantile(p) == rcWeightedQuantile!a(values, equal, p));
+
+    // Both boundaries of the middle row round to the same cumulative mass.
+    const real[3] tiny = [1, 0x1p-200L, 1];
+    const middle = rcWeightedQuantileTableSortFirst!(a, M.fractionalRank)(values, tiny);
+    assert(middle.quantile(nextDown(0.5)) == 0);
+    assert(middle.quantile(0.5) == 10);
+    assert(middle.quantile(nextUp(0.5)) == 10);
+
+    // Sorting equal values by increasing mass puts the transition at 3/8.
+    const int[3] tied = [0, 10, 10], masses = [1, 2, 1];
+    assert(rcWeightedQuantileTableSortFirst!a(tied, masses).quantile(0.4375) == 10);
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.weighted : rcWeightedQuantileTableSortFirst;
+    enum a = QuantileAlgo.type3;
+    // Rounding both weights to binary64 would turn the first case into a tie.
+    enum large = 1UL << 53;
+    foreach (lowFirst; [false, true])
+    {
+        int[2] values = [10, 20];
+        ulong[2] weights = [large + !lowFirst, large + lowFirst];
+        auto owner = rcWeightedQuantileTableSortFirst!a(values, weights);
+        const copy = owner;
+        owner = typeof(owner).init;
+        values[] = 0;
+        weights[] = 0;
+        assert(copy.quantile(0.75) == (lowFirst ? 20 : 10));
+    }
+}
+
+version (mir_stat_test)
+@system pure nothrow @nogc unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.weighted : makeWeightedQuantileTableSortFirst;
+    QuantileTestAllocator!() allocator;
+    // The total exceeds ulong.max and the median is an exact tie.
+    enum edge = (1UL << 62) + 1;
+    const ulong[3] weights = [edge, 2 * edge + 1, edge];
+    const int[3] values = [10, 20, 30];
+    auto table = makeWeightedQuantileTableSortFirst!(QuantileAlgo.type3, RelativeQuantileMethod.fractionalRank)(
+        allocator, values, weights);
+    static assert(is(typeof(table.quantile!double(0.5)) == double));
+    assert(table.quantile!double(0.5) == 20);
+    assert(allocator.allocations == 1 && allocator.releases == 0);
+    table.dispose(allocator);
+    assert(!table.length && allocator.releases == 1);
 }
 
 /++ An owning sorted table for scalar relative-weight quantiles of types 4 through 9.
@@ -291,7 +425,6 @@ version (mir_stat_test)
         static assert(!__traits(compiles, table.quantile!(A.type3)(0.5)));
         static assert(!__traits(compiles, table.quantile!(A.harrellDavis)(0.5)));
         static assert(!__traits(compiles, table.quantile!int(0.5)));
-        static assert(!__traits(compiles, rcWeightedQuantileTableSortFirst!(A.type3, M.fractionalRank)(x, w)));
     }
 
     // For binary64 real, forcing the raw-mass path changes this result by one ulp.
@@ -1145,7 +1278,8 @@ package auto allocatedWeightedQuantileTable(QuantileAllocation allocation, Weigh
     import mir.ndslice.slice: IteratorOf;
     import core.lifetime: move;
     enum continuous = interpretation == WeightInterpretation.relative && isWeightedUniformQuantile!defaultAlgorithm;
-    static if (continuous)
+    enum nearestEven = interpretation == WeightInterpretation.relative && defaultAlgorithm == QuantileAlgo.type3;
+    static if (continuous || nearestEven)
         scope auto values = weightedObservationSlice(data);
     else
         scope auto values = quantileSlice(data);
@@ -1156,8 +1290,9 @@ package auto allocatedWeightedQuantileTable(QuantileAllocation allocation, Weigh
     alias Weight = Unqual!(typeof(masses).DeepElement);
     static assert(isNumeric!Element && isNumeric!Weight,
         "Weighted quantiles require numeric observations and weights");
-    enum algorithm = continuous ? QuantileAlgo.type7 : weightedTableDefault!interpretation;
-    alias Entry = WeightedQuantileEntry!(Element, interpretation, algorithm);
+    enum algorithm = continuous ? QuantileAlgo.type7 : defaultAlgorithm;
+    // Type 3 retains integer masses wider than the significand of real.
+    alias Entry = WeightedQuantileEntry!(Element, interpretation, algorithm, Weight);
     const input = validateWeightedQuantileInput!(interpretation, algorithm)(values.lightScope, masses.lightScope);
     auto storage = allocateQuantiles!(Entry, allocation)(context, input.count);
     static if (allocation == QuantileAllocation.custom)
@@ -1165,7 +1300,10 @@ package auto allocatedWeightedQuantileTable(QuantileAllocation allocation, Weigh
     auto prepared = prepareWeightedQuantileWorkspace!(interpretation, algorithm, method)(
         storage.lightScope, values.lightScope, masses.lightScope, input.maximum);
     alias Iterator = IteratorOf!(typeof(storage));
-    static if (continuous)
+    static if (nearestEven)
+        return NearestEvenWeightedQuantileTable!(Iterator, allocation == QuantileAllocation.custom)(
+            storage.move, prepared);
+    else static if (continuous)
     {
         enum resolved = method == RelativeQuantileMethod.automatic ? RelativeQuantileMethod.akinshin : method;
         return ContinuousWeightedQuantileTable!(Iterator, defaultAlgorithm, resolved,
