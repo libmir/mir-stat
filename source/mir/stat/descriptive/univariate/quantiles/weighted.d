@@ -4,7 +4,7 @@ module mir.stat.descriptive.univariate.quantiles.weighted;
 public import mir.stat.descriptive.univariate.quantiles.common : QuantileAlgo;
 public import mir.stat.descriptive.univariate.quantiles.paired : RelativeQuantileMethod, SortedWeightedObservations, assumeWeightedSorted;
 public import mir.stat.descriptive.univariate.quantiles.tables : ContinuousWeightedQuantileTable,
-    WeightedQuantileTable, PartitionedWeightedQuantileTable;
+    NearestEvenWeightedQuantileTable, WeightedQuantileTable, PartitionedWeightedQuantileTable;
 
 import mir.stat.descriptive.univariate.quantiles.common;
 
@@ -2846,19 +2846,26 @@ auto weightedQuantileTableSortFirst(Data, Weights)(scope auto ref Data data, sco
     return allocatedWeightedQuantileTable!(QuantileAllocation.gc, WeightInterpretation.relative)(context, data, weights);
 }
 
+private enum validRelativeTableEstimator(QuantileAlgo algorithm,
+    RelativeQuantileMethod method = RelativeQuantileMethod.automatic) =
+    (algorithm == QuantileAlgo.type3 || isWeightedUniformQuantile!algorithm) &&
+    validRelativeQuantileMethod!(algorithm, method);
+
 /++ Prepare owned positive-weight rows for repeated relative quantiles.
 Params:
-    algorithm = default scalar estimator, type 4 through 9
-    method = automatic (default) or akinshin for Akinshin windows, fractionalRank for adjacent ranks
+    algorithm = type 3 for nearest-even selection or type 4 through 9 for interpolation
+    method = automatic (default) selects fractionalRank for type 3 and akinshin for types 4 through 9.
+        Explicit fractionalRank supports all seven types. Type 3 does not accept akinshin.
     data = one-dimensional observations, finite wherever the paired weight is positive
     weights = aligned finite nonnegative relative masses with at least one positive weight
 Returns:
-    A GC-managed $(REF ContinuousWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)
-    for the selected method.
+    A GC-managed $(REF NearestEvenWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)
+    for type 3 or $(REF ContinuousWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)
+    for types 4 through 9.
     Copies share storage. Queries at zero and one select the positive-weight extrema.
 +/
 auto weightedQuantileTableSortFirst(QuantileAlgo algorithm, Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
-    if (isWeightedUniformQuantile!algorithm)
+    if (validRelativeTableEstimator!algorithm)
 {
     QuantileContext context;
     return allocatedWeightedQuantileTable!(QuantileAllocation.gc, WeightInterpretation.relative, algorithm)(context, data, weights);
@@ -2867,10 +2874,20 @@ auto weightedQuantileTableSortFirst(QuantileAlgo algorithm, Data, Weights)(scope
 /// ditto
 auto weightedQuantileTableSortFirst(QuantileAlgo algorithm, RelativeQuantileMethod method, Data, Weights)(
     scope auto ref Data data, scope auto ref Weights weights)
-    if (isWeightedUniformQuantile!algorithm && validRelativeQuantileMethod!(algorithm, method))
+    if (validRelativeTableEstimator!(algorithm, method))
 {
     QuantileContext context;
     return allocatedWeightedQuantileTable!(QuantileAllocation.gc, WeightInterpretation.relative, algorithm, method)(context, data, weights);
+}
+
+/// Both halfway transitions select the even one-based rank, 2.
+@safe pure nothrow unittest
+{
+    const int[3] values = [10, 20, 30], weights = [1, 2, 1];
+    const table = weightedQuantileTableSortFirst!(QuantileAlgo.type3)(values, weights);
+    static assert(is(typeof(table.quantile(0.5)) == int));
+    assert(table.quantile(0.5) == 20);
+    assert(table.quantile(0.875) == 20);
 }
 
 /// Choose a default at construction and reuse the same rows for another estimator.
@@ -2922,17 +2939,19 @@ auto rcWeightedQuantileTableSortFirst(Data, Weights)(scope auto ref Data data, s
 
 /++ Prepare owned positive-weight rows for repeated relative quantiles.
 Params:
-    algorithm = default scalar estimator, type 4 through 9
-    method = automatic (default) or akinshin for Akinshin windows, fractionalRank for adjacent ranks
+    algorithm = type 3 for nearest-even selection or type 4 through 9 for interpolation
+    method = automatic (default) selects fractionalRank for type 3 and akinshin for types 4 through 9.
+        Explicit fractionalRank supports all seven types. Type 3 does not accept akinshin.
     data = one-dimensional observations, finite wherever the paired weight is positive
     weights = aligned finite nonnegative relative masses with at least one positive weight
 Returns:
-    A reference-counted $(REF ContinuousWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)
-    for the selected method.
+    A reference-counted $(REF NearestEvenWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)
+    for type 3 or $(REF ContinuousWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)
+    for types 4 through 9.
     Copies share storage. Queries at zero and one select the positive-weight extrema.
 +/
 auto rcWeightedQuantileTableSortFirst(QuantileAlgo algorithm, Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
-    if (isWeightedUniformQuantile!algorithm)
+    if (validRelativeTableEstimator!algorithm)
 {
     QuantileContext context;
     return allocatedWeightedQuantileTable!(QuantileAllocation.rc, WeightInterpretation.relative, algorithm)(context, data, weights);
@@ -2941,7 +2960,7 @@ auto rcWeightedQuantileTableSortFirst(QuantileAlgo algorithm, Data, Weights)(sco
 /// ditto
 auto rcWeightedQuantileTableSortFirst(QuantileAlgo algorithm, RelativeQuantileMethod method, Data, Weights)(
     scope auto ref Data data, scope auto ref Weights weights)
-    if (isWeightedUniformQuantile!algorithm && validRelativeQuantileMethod!(algorithm, method))
+    if (validRelativeTableEstimator!(algorithm, method))
 {
     QuantileContext context;
     return allocatedWeightedQuantileTable!(QuantileAllocation.rc, WeightInterpretation.relative, algorithm, method)(context, data, weights);
@@ -2987,20 +3006,22 @@ auto makeWeightedQuantileTableSortFirst(Allocator, Data, Weights)(auto ref Alloc
 
 /++ Prepare owned positive-weight rows for repeated relative quantiles.
 Params:
-    algorithm = default scalar estimator, type 4 through 9
-    method = automatic (default) or akinshin for Akinshin windows, fractionalRank for adjacent ranks
+    algorithm = type 3 for nearest-even selection or type 4 through 9 for interpolation
+    method = automatic (default) selects fractionalRank for type 3 and akinshin for types 4 through 9.
+        Explicit fractionalRank supports all seven types. Type 3 does not accept akinshin.
     allocator = allocator retained by the caller for disposal
     data = one-dimensional observations, finite wherever the paired weight is positive
     weights = aligned finite nonnegative relative masses with at least one positive weight
 Returns:
-    A custom-allocated $(REF ContinuousWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)
-    for the selected method.
+    A custom-allocated $(REF NearestEvenWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)
+    for type 3 or $(REF ContinuousWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)
+    for types 4 through 9.
     Copies share storage. Queries at zero and one select the positive-weight extrema.
     Dispose once with the original allocator after all copies are finished.
 +/
 auto makeWeightedQuantileTableSortFirst(QuantileAlgo algorithm, Allocator, Data, Weights)(auto ref Allocator allocator,
     scope auto ref Data data, scope auto ref Weights weights)
-    if (isWeightedUniformQuantile!algorithm)
+    if (validRelativeTableEstimator!algorithm)
 {
     return allocatedWeightedQuantileTable!(QuantileAllocation.custom, WeightInterpretation.relative, algorithm)(allocator, data, weights);
 }
@@ -3008,7 +3029,7 @@ auto makeWeightedQuantileTableSortFirst(QuantileAlgo algorithm, Allocator, Data,
 /// ditto
 auto makeWeightedQuantileTableSortFirst(QuantileAlgo algorithm, RelativeQuantileMethod method, Allocator, Data, Weights)(
     auto ref Allocator allocator, scope auto ref Data data, scope auto ref Weights weights)
-    if (isWeightedUniformQuantile!algorithm && validRelativeQuantileMethod!(algorithm, method))
+    if (validRelativeTableEstimator!(algorithm, method))
 {
     return allocatedWeightedQuantileTable!(QuantileAllocation.custom, WeightInterpretation.relative, algorithm, method)(allocator, data, weights);
 }

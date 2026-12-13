@@ -33,7 +33,7 @@ $(SCRIPT
     var page;
     if (name === 'QuantileAlgo' || name === 'quantileType')
         page = 'common';
-    else if (/^((Partitioned)?(Frequency|Weighted)|ContinuousWeighted)QuantileTable$/.test(name))
+    else if (/^((Partitioned)?(Frequency|Weighted)|(Continuous|NearestEven)Weighted)QuantileTable$/.test(name))
         page = 'tables';
     else if (/^(RelativeQuantileMethod|SortedWeightedObservations|assumeWeightedSorted)$/.test(name))
         page = 'paired';
@@ -94,6 +94,7 @@ $(TR $(TH Category) $(TH Declarations))
         $(REF weightedQuantileAssumeSortedInto, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
         $(REF weightedQuantileScratchLength, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
         $(REF WeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)$(NBSP)
+        $(REF NearestEvenWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)$(NBSP)
         $(REF ContinuousWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)$(NBSP)
         $(REF weightedQuantileTable, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
         $(REF rcWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
