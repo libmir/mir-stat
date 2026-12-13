@@ -4,7 +4,9 @@ This module contains algorithms for multivariate descriptive statistics.
 With one matrix, $(LREF covariance) and $(LREF correlation) treat rows as
 variables and columns as observations. Their Into forms compute scalar pairs
 directly in caller storage.
-The WithWorkspace forms center each row in scratch storage and can use BLAS.
+Floating-point matrix inputs use pairwise summation by default. Select
+`Summation.fast` or call the WithWorkspace forms to enable optional BLAS
+acceleration. The WithWorkspace forms center each row in scratch storage.
 For correlation they also scale each centered row to unit length.
 The covariance matrix functions subtract the mean of the centered values
 when a large offset could hide part of the row mean.
@@ -2497,8 +2499,12 @@ Compute the covariance of two ranges or the covariance matrix of the rows of `x`
 For matrix input, each row is a variable and each column is an observation.
 Sample covariance requires at least two observations and population covariance at least one.
 The matrix overload accepts only the summation policy as a template argument.
-`Summation.fast` allocates an input-shaped workspace and can use BLAS.
-Use `covarianceInto` or `covarianceWithWorkspace` for caller-owned storage.
+The default, `Summation.appropriate`, selects pairwise summation for floating-point
+rows even when BLAS is available. Select `Summation.fast` to allocate an
+input-shaped workspace and use the symmetric cross-product kernel. It uses
+BLAS for eligible layouts when available and falls back to D otherwise.
+Use `covarianceInto` for scalar reductions or `covarianceWithWorkspace` to
+reuse caller-owned storage for the fast path.
 
 If `x` and `y` are both slices or convertible to slices, then they must be
 one-dimensional.
@@ -2598,15 +2604,16 @@ auto covariance(Summation summation = Summation.appropriate, X)(scope auto ref X
 {
     import mir.stat.internal.linearAlgebra.allocation: Allocation, allocate;
     auto input = x.asView;
+    enum mode = matrixSummation!(summation, typeof(input));
     int allocator;
     auto dst = allocate!(Allocation.gc, Element!X, 2)(allocator, [input.length!0, input.length!0]);
-    static if (summation == Summation.fast)
+    static if (mode == Summation.fast)
     {
         auto work = allocate!(Allocation.gc, Element!X, 2)(allocator, input.shape);
         covarianceWithWorkspace(input, dst, work, isPopulation);
     }
     else
-        covarianceInto!summation(input, dst, isPopulation);
+        covarianceInto!mode(input, dst, isPopulation);
     return dst;
 }
 
@@ -2614,11 +2621,17 @@ auto covariance(Summation summation = Summation.appropriate, X)(scope auto ref X
 version(mir_stat_test)
 @safe unittest
 {
+    import mir.math.common: approxEqual;
+    import mir.math.sum: Summation;
     import mir.ndslice.slice: sliced;
     double[6] data = [1, 2, 3, 3, 2, 1];
-    auto result = covariance(data[].sliced(2, 3));
+    auto x = data[].sliced(2, 3);
+    auto result = covariance(x); // Pairwise summation
     assert(result.shape == [2, 2]);
     assert(result[0, 1] < -0.999999 && result[1, 0] == result[0, 1]);
+
+    auto fast = covariance!(Summation.fast)(x); // Uses BLAS when available
+    assert(approxEqual(fast[0, 1], -1.0));
 }
 
 /++
@@ -2831,6 +2844,8 @@ unittest
 
 /++
 Write pairwise covariance into caller storage using scalar reductions.
+Even `Summation.fast` uses scalar reductions here. Use `covarianceWithWorkspace`
+for optional BLAS acceleration.
 Row means and any centering corrections are cached in dst before the
 centered products are accumulated.
 Sample covariance requires at least two observations, population covariance at least one.
@@ -5126,8 +5141,12 @@ Compute the Pearson correlation of two ranges or the correlation matrix of the r
 For matrix input, each row is a variable and each column is an observation.
 At least two observations and positive variance in every row are required.
 The matrix overload accepts only the summation policy as a template argument.
-`Summation.fast` allocates an input-shaped workspace and can use BLAS.
-Use `correlationInto` or `correlationWithWorkspace` for caller-owned storage.
+The default, `Summation.appropriate`, selects pairwise summation for floating-point
+rows even when BLAS is available. Select `Summation.fast` to allocate an
+input-shaped workspace and use the symmetric cross-product kernel. It uses
+BLAS for eligible layouts when available and falls back to D otherwise.
+Use `correlationInto` for scalar reductions or `correlationWithWorkspace` to
+reuse caller-owned storage for the fast path.
 
 If `x` and `y` are both slices or convertible to slices, then they must be
 one-dimensional.
@@ -5234,15 +5253,16 @@ auto correlation(Summation summation = Summation.appropriate, X)(scope auto ref 
 {
     import mir.stat.internal.linearAlgebra.allocation: Allocation, allocate;
     auto input = x.asView;
+    enum mode = matrixSummation!(summation, typeof(input));
     int allocator;
     auto dst = allocate!(Allocation.gc, Element!X, 2)(allocator, [input.length!0, input.length!0]);
-    static if (summation == Summation.fast)
+    static if (mode == Summation.fast)
     {
         auto work = allocate!(Allocation.gc, Element!X, 2)(allocator, input.shape);
         correlationWithWorkspace(input, dst, work);
     }
     else
-        correlationInto!summation(input, dst);
+        correlationInto!mode(input, dst);
     return dst;
 }
 
@@ -5250,11 +5270,17 @@ auto correlation(Summation summation = Summation.appropriate, X)(scope auto ref 
 version(mir_stat_test)
 @safe unittest
 {
+    import mir.math.common: approxEqual;
+    import mir.math.sum: Summation;
     import mir.ndslice.slice: sliced;
     double[6] data = [1, 2, 3, 3, 2, 1];
-    auto result = correlation(data[].sliced(2, 3));
+    auto x = data[].sliced(2, 3);
+    auto result = correlation(x); // Pairwise summation
     assert(result.shape == [2, 2]);
     assert(result[0, 1] < -0.999999 && result[1, 0] == result[0, 1]);
+
+    auto fast = correlation!(Summation.fast)(x); // Uses BLAS when available
+    assert(approxEqual(fast[0, 1], -1.0));
 }
 
 /++
@@ -5440,6 +5466,8 @@ unittest
 
 /++
 Write pairwise Pearson correlation into caller storage using scalar hybrid reductions.
+Even `Summation.fast` uses scalar reductions here. Use `correlationWithWorkspace`
+for optional BLAS acceleration.
 At least two observations and positive variance in every row are required.
 
 Params:
@@ -5457,10 +5485,11 @@ void correlationInto(Summation summation = Summation.appropriate, X, D)(
 {
     auto input = x.asView;
     auto output = dst.asView;
+    enum mode = matrixSummation!(summation, typeof(input));
     checkMatrixShape(input, output, 2);
     foreach (i; 0 .. input.length!0)
         foreach (j; i .. input.length!0)
-            output[i, j] = output[j, i] = matrixCorrelation!(Element!X, summation)(input[i], input[j]);
+            output[i, j] = output[j, i] = matrixCorrelation!(Element!X, mode)(input[i], input[j]);
 }
 
 /++
@@ -5487,6 +5516,12 @@ void correlationWithWorkspace(X, D, W)(
 }
 
 private import mir.stat.internal.linearAlgebra.types: matrix, Element, asView;
+
+private template matrixSummation(Summation summation, X)
+{
+    import mir.math.sum: ResolveSummationType;
+    enum matrixSummation = ResolveSummationType!(summation, typeof(X.init[0]), Element!X);
+}
 
 private enum matrixOutput(X, D) = matrix!X && matrix!D && is(Element!X == Element!D) &&
     __traits(compiles, { D dst; dst.asView[0, 0] = Element!X(0); });
@@ -5531,10 +5566,8 @@ private auto scaledCorrelationRow(T, R)(return scope R row)
     return row.vmap(LeftOp!("/", T)(scale)).vmap(LeftOp!("-", T)(row[0] / scale));
 }
 
-private T matrixCorrelation(T, Summation summation, R)(R x, R y)
+private T matrixCorrelation(T, Summation mode, R)(R x, R y)
 {
-    import mir.math.sum: ResolveSummationType;
-    enum mode = ResolveSummationType!(summation, R, T);
     auto moments = CorrelationAccumulator!(T, CorrelationAlgo.hybrid, mode)(x, y);
     const scaleX = needsCorrelationScaling(moments.meanLeft, moments.centeredSumOfSquaresLeft, x.length);
     const scaleY = needsCorrelationScaling(moments.meanRight, moments.centeredSumOfSquaresRight, y.length);
@@ -5563,7 +5596,6 @@ private bool needsCovarianceShift(T)(T first, T center, size_t n)
 
 private void pairCovarianceInto(Summation summation, X, D)(X x, D dst, bool population)
 {
-    import mir.math.sum: ResolveSummationType;
     import mir.ndslice.internal: LeftOp;
     import mir.ndslice.topology: map, vmap, zip;
     import mir.stat.descriptive.univariate: mean;
@@ -5571,16 +5603,16 @@ private void pairCovarianceInto(Summation summation, X, D)(X x, D dst, bool popu
     checkMatrixShape(x, dst, population ? 1 : 2);
     alias T = Element!X;
     alias Shift = LeftOp!("-", T);
-    enum mode = ResolveSummationType!(summation, typeof(x[0]), T);
+    enum mode = matrixSummation!(summation, X);
     const divisor = T(x.length!1 - (population ? 0 : 1));
     // Cache each mean on the diagonal and its low part in the first
     // column. Only row zero needs a separate slot where they intersect.
     T firstResidual = 0;
     foreach (i; 0 .. x.length!0)
     {
-        const center = mean!(T, summation)(x[i]);
+        const center = mean!(T, mode)(x[i]);
         const residual = needsCovarianceShift(x[i, 0], center, x.length!1)
-            ? mean!(T, summation)(x[i].vmap(Shift(center))) : T(0);
+            ? mean!(T, mode)(x[i].vmap(Shift(center))) : T(0);
         dst[i, i] = center;
         if (i)
             dst[i, 0] = residual;
@@ -5659,6 +5691,39 @@ private void fastMatrixInto(bool pearson, X, D, W)(X x, D dst, W work, bool popu
 
 version(mir_stat_test) version = mir_stat_test_moment_matrices;
 version(mir_stat_test_blas) version = mir_stat_test_moment_matrices;
+
+version(mir_stat_test_moment_matrices)
+@safe unittest
+{
+    import mir.ndslice.dynamic: transposed;
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: universal;
+    import std.meta: AliasSeq;
+
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        T[8] values;
+        auto rows = values[].sliced(2, 4);
+        auto columns = rows.universal.transposed;
+        static assert(matrixSummation!(Summation.appropriate, typeof(rows)) == Summation.pairwise);
+        static assert(matrixSummation!(Summation.appropriate, typeof(columns)) == Summation.pairwise);
+        static foreach (policy; [Summation.pairwise, Summation.kbn, Summation.fast])
+            static assert(matrixSummation!(policy, typeof(rows)) == policy);
+    }}
+
+    // Exact equality checks that both calls use the same reduction as
+    // the pairwise Into form, including in builds that provide BLAS.
+    immutable double[8] data = [1.2, 3, 7.3, 0.55, -0.3, 0.1, 5.5, 8.3];
+    auto x = data[].sliced(2, 4);
+    double[4] storage;
+    auto dst = storage[].sliced(2, 2);
+    covarianceInto!(Summation.pairwise)(x, dst);
+    assert(covariance(x) == dst);
+    assert(covariance!(Summation.pairwise)(x) == dst);
+    correlationInto!(Summation.pairwise)(x, dst);
+    assert(correlation(x) == dst);
+    assert(correlation!(Summation.pairwise)(x) == dst);
+}
 
 version(mir_stat_test_moment_matrices)
 @safe unittest
