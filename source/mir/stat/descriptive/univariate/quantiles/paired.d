@@ -903,6 +903,9 @@ private struct WeightedQuantileState(WeightInterpretation interpretation, Quanti
 // Types 4 through 9 share preparation for the Akinshin uniform window.
 package alias AkinshinTableState = WeightedQuantileState!(WeightInterpretation.relative, QuantileAlgo.type7);
 
+package alias HarrellDavisTableState(QuantileAlgo algorithm) =
+    WeightedQuantileState!(WeightInterpretation.relative, algorithm);
+
 // Compare values in their original type, then use raw weights to order ties.
 private bool weightedEntryLess(Entry)(const ref Entry a, const ref Entry b)
 {
