@@ -32,7 +32,8 @@ For types 4 through 9, pass the desired estimator to
 $(REF weightedQuantileTableSortFirst, mir, stat, descriptive, univariate, quantiles, weighted)
 to construct a $(LREF ContinuousWeightedQuantileTable). The default method is
 Akinshin. Pass $(D RelativeQuantileMethod.fractionalRank) after the estimator
-for fractional ranks.
+for fractional ranks. A Harrell-Davis estimator constructs a
+$(LREF HarrellDavisWeightedQuantileTable).
 
 Use $(REF frequencyQuantileTable, mir, stat, descriptive, univariate, quantiles, frequency) for counts of repeated observations. With values
 [0, 10] and counts [1, 3], the represented sample is [0, 10, 10, 10].
@@ -449,6 +450,119 @@ version (mir_stat_test)
         allocator, values, weights);
     static assert(is(typeof(table.quantile(0.5)) == float));
     assert(table.quantile(0.5) == 5 && table.quantile!(A.type7)(0.5) == 10);
+    assert(allocator.allocations == 1 && allocator.releases == 0);
+    table.dispose(allocator);
+    assert(!table.length && allocator.releases == 1);
+}
+
+/++ An owning sorted table for repeated relative-weight Harrell-Davis quantiles.
+Choose trimming at construction. Direct and corrected midpoint integration
+share the same preparation within each pair. Queries allocate no scratch.
+Untrimmed queries scan all rows. Trimmed queries locate the window by binary
+search and scan the overlapping rows.
+Params:
+    Iterator = iterator over owned prepared rows
+    defaultAlgorithm = direct or midpoint Harrell-Davis estimator, trimmed or untrimmed
+    customAllocated = whether the caller disposes the storage with its allocator
++/
+struct HarrellDavisWeightedQuantileTable(Iterator, QuantileAlgo defaultAlgorithm, bool customAllocated = false)
+    if (isHarrellDavis!defaultAlgorithm)
+{
+    private Slice!Iterator entries;
+    private HarrellDavisTableState!defaultAlgorithm state;
+
+    // Trimming requires power-of-two normalization to preserve exact window edges.
+    private enum supports(QuantileAlgo algorithm) = isHarrellDavis!algorithm &&
+        isTrimmedHarrellDavis!algorithm == isTrimmedHarrellDavis!defaultAlgorithm;
+
+    /// Returns: The number of positive-weight rows, including ties.
+    @property size_t length() const @safe pure nothrow @nogc { return entries.length; }
+
+    /++ Params:
+        F = floating-point result type, inferred as for weightedQuantile when omitted
+        algorithm = Harrell-Davis estimator with the same trimming rule, defaulting to the construction estimator
+        probability = floating-point probability in [0, 1]
+    Returns:
+        The scalar estimate. Zero and one select the positive-weight extrema.
+    +/
+    F quantile(F, QuantileAlgo algorithm = defaultAlgorithm, P)(P probability) const
+        if (isFloatingPoint!F && supports!algorithm && isFloatingPoint!P)
+    {
+        assert(length, "HarrellDavisWeightedQuantileTable: table must not be empty");
+        return preparedWeightedQuantileAt!(F, WeightInterpretation.relative, algorithm)(
+            entries.lightScope, probability, state);
+    }
+
+    /// ditto
+    auto quantile(QuantileAlgo algorithm = defaultAlgorithm, P)(P probability) const
+        if (supports!algorithm && isFloatingPoint!P)
+    {
+        alias F = quantileType!(typeof(entries[0].value), algorithm);
+        return quantile!(F, algorithm)(probability);
+    }
+
+    static if (customAllocated)
+    {
+        /++ Release the shared storage once, after all copies are finished.
+        Params:
+            allocator = allocator used to construct the table
+        +/
+        void dispose(Allocator)(auto ref Allocator allocator)
+        {
+            if (length)
+                releaseQuantiles(allocator, entries);
+            entries = typeof(entries).init;
+        }
+    }
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.weighted :
+        rcWeightedQuantile, rcWeightedQuantileTableSortFirst;
+    import std.math : nextDown, nextUp;
+    alias A = QuantileAlgo;
+    alias M = RelativeQuantileMethod;
+    const double[6] x = [2, 1, 4, 3, 2, double.nan], w = [7, 1, 3, 2, 1e-25, 0];
+    static foreach (direct; [A.harrellDavis, A.trimmedHarrellDavis])
+    {{
+        enum trimmed = direct == A.trimmedHarrellDavis;
+        enum midpoint = trimmed ? A.trimmedHarrellDavisMidpoint : A.harrellDavisMidpoint;
+        enum other = trimmed ? A.harrellDavis : A.trimmedHarrellDavis;
+        const table = rcWeightedQuantileTableSortFirst!direct(x, w);
+        assert(table.length == 5);
+        static assert(!__traits(compiles, table.quantile!other(0.5)));
+        static assert(!__traits(compiles, table.quantile!(real, A.type7)(0.5)));
+        static assert(!__traits(compiles, table.quantile!int(0.5)));
+        static assert(!__traits(compiles, rcWeightedQuantileTableSortFirst!(direct, M.fractionalRank)(x, w)));
+        foreach (p; [0., 0.01, nextDown(0.5), 0.5, nextUp(0.5), 0.9, 1.])
+        {
+            assert(table.quantile(p) == rcWeightedQuantile!direct(x, w, p));
+            assert(table.quantile!(real, midpoint)(p) == rcWeightedQuantile!(real, midpoint)(x, w, p));
+        }
+    }}
+
+    // The symmetric lower edge (11 - sqrt(49)) / 2 excludes the outlier exactly.
+    double[3] values = [1, -1e20, 0], weights = [6, 2, 3];
+    auto owner = rcWeightedQuantileTableSortFirst!(A.trimmedHarrellDavisMidpoint)(values, weights);
+    assert(values[0] == 1 && weights[0] == 6);
+    const copy = owner;
+    owner = typeof(owner).init;
+    values[] = weights[] = 0;
+    assert(copy.quantile(0.5) > 0 && copy.quantile(0.5) < 1);
+    assert(copy.quantile!(A.trimmedHarrellDavis)(0.5) == copy.quantile(0.5));
+}
+
+version (mir_stat_test)
+@system pure nothrow @nogc unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.weighted : makeWeightedQuantileTableSortFirst;
+    QuantileTestAllocator!() allocator;
+    const int[2] x = [3, 7], w = [0, 2];
+    auto table = makeWeightedQuantileTableSortFirst!(QuantileAlgo.harrellDavisMidpoint)(allocator, x, w);
+    static assert(is(typeof(table.quantile(0.5)) == double));
+    assert(table.length == 1 && table.quantile(0.5) == 7);
     assert(allocator.allocations == 1 && allocator.releases == 0);
     table.dispose(allocator);
     assert(!table.length && allocator.releases == 1);
@@ -1279,7 +1393,8 @@ package auto allocatedWeightedQuantileTable(QuantileAllocation allocation, Weigh
     import core.lifetime: move;
     enum continuous = interpretation == WeightInterpretation.relative && isWeightedUniformQuantile!defaultAlgorithm;
     enum nearestEven = interpretation == WeightInterpretation.relative && defaultAlgorithm == QuantileAlgo.type3;
-    static if (continuous || nearestEven)
+    enum harrellDavis = interpretation == WeightInterpretation.relative && isHarrellDavis!defaultAlgorithm;
+    static if (continuous || nearestEven || harrellDavis)
         scope auto values = weightedObservationSlice(data);
     else
         scope auto values = quantileSlice(data);
@@ -1302,6 +1417,9 @@ package auto allocatedWeightedQuantileTable(QuantileAllocation allocation, Weigh
     alias Iterator = IteratorOf!(typeof(storage));
     static if (nearestEven)
         return NearestEvenWeightedQuantileTable!(Iterator, allocation == QuantileAllocation.custom)(
+            storage.move, prepared);
+    else static if (harrellDavis)
+        return HarrellDavisWeightedQuantileTable!(Iterator, defaultAlgorithm, allocation == QuantileAllocation.custom)(
             storage.move, prepared);
     else static if (continuous)
     {

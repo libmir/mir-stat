@@ -4,7 +4,7 @@ module mir.stat.descriptive.univariate.quantiles.weighted;
 public import mir.stat.descriptive.univariate.quantiles.common : QuantileAlgo;
 public import mir.stat.descriptive.univariate.quantiles.paired : RelativeQuantileMethod, SortedWeightedObservations, assumeWeightedSorted;
 public import mir.stat.descriptive.univariate.quantiles.tables : ContinuousWeightedQuantileTable,
-    NearestEvenWeightedQuantileTable, WeightedQuantileTable, PartitionedWeightedQuantileTable;
+    HarrellDavisWeightedQuantileTable, NearestEvenWeightedQuantileTable, WeightedQuantileTable, PartitionedWeightedQuantileTable;
 
 import mir.stat.descriptive.univariate.quantiles.common;
 
@@ -2435,12 +2435,18 @@ version(mir_stat_test)
         assert(fabs(rcWeightedQuantile!(algo, RelativeQuantileMethod.akinshin)(
             values, weights, 0.5) - expected) < 1e-13);
 
+        const table = rcWeightedQuantileTableSortFirst!(algo, RelativeQuantileMethod.akinshin)(values, weights);
+        assert(table.quantile(0.5) == rcWeightedQuantile!algo(values, weights, 0.5));
+        enum direct = algo == A.harrellDavisMidpoint ? A.harrellDavis : A.trimmedHarrellDavis;
+        assert(table.quantile!direct(0.5) == rcWeightedQuantile!direct(values, weights, 0.5));
+        const directTable = rcWeightedQuantileTableSortFirst!direct(values, weights);
+        assert(directTable.quantile!algo(0.5) == table.quantile(0.5));
+
         weights[0 .. n] = 1;
         enum stepProbability = cast(double)cut / n;
         assert(fabs(weightedQuantile!algo(values, weights, stepProbability) -
             quantileAssumeSorted!algo(values[0 .. n], stepProbability)) < 1e-13);
         weights[n - 1] = n;
-        enum direct = algo == A.harrellDavisMidpoint ? A.harrellDavis : A.trimmedHarrellDavis;
         assert(weightedQuantile!algo(values, weights, 0.5) ==
             weightedQuantile!direct(values, weights, 0.5));
     }}
@@ -2848,20 +2854,22 @@ auto weightedQuantileTableSortFirst(Data, Weights)(scope auto ref Data data, sco
 
 private enum validRelativeTableEstimator(QuantileAlgo algorithm,
     RelativeQuantileMethod method = RelativeQuantileMethod.automatic) =
-    (algorithm == QuantileAlgo.type3 || isWeightedUniformQuantile!algorithm) &&
+    (algorithm == QuantileAlgo.type3 || isWeightedUniformQuantile!algorithm || isHarrellDavis!algorithm) &&
     validRelativeQuantileMethod!(algorithm, method);
 
 /++ Prepare owned positive-weight rows for repeated relative quantiles.
 Params:
-    algorithm = type 3 for nearest-even selection or type 4 through 9 for interpolation
+    algorithm = type 3 for nearest-even selection, type 4 through 9 for interpolation, or a Harrell-Davis estimator
     method = automatic (default) selects fractionalRank for type 3 and akinshin for types 4 through 9.
-        Explicit fractionalRank supports all seven types. Type 3 does not accept akinshin.
+        Explicit fractionalRank supports types 3 through 9. Type 3 does not accept akinshin.
+        Harrell-Davis accepts automatic and akinshin with identical results.
     data = one-dimensional observations, finite wherever the paired weight is positive
     weights = aligned finite nonnegative relative masses with at least one positive weight
 Returns:
     A GC-managed $(REF NearestEvenWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)
-    for type 3 or $(REF ContinuousWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)
-    for types 4 through 9.
+    for type 3, $(REF ContinuousWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)
+    for types 4 through 9, or $(REF HarrellDavisWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)
+    for direct and midpoint queries with the chosen trimming rule.
     Copies share storage. Queries at zero and one select the positive-weight extrema.
 +/
 auto weightedQuantileTableSortFirst(QuantileAlgo algorithm, Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
@@ -2910,6 +2918,18 @@ auto weightedQuantileTableSortFirst(QuantileAlgo algorithm, RelativeQuantileMeth
     assert(table.quantile!(A.type4)(0.5) == 5);
 }
 
+/// Choose trimming once and switch integration methods between queries.
+@safe pure nothrow unittest
+{
+    import mir.math.common: approxEqual;
+    alias A = QuantileAlgo;
+    int[3] x = [20, 0, 10], w = [1, 1, 2];
+    const table = weightedQuantileTableSortFirst!(A.trimmedHarrellDavis)(x, w);
+    assert(table.quantile(0.5).approxEqual(10.0));
+    assert(table.quantile!(A.trimmedHarrellDavisMidpoint)(0.75) ==
+        weightedQuantile!(A.trimmedHarrellDavisMidpoint)(x, w, 0.75));
+}
+
 /++ Like $(LREF weightedQuantileTable), using reference-counted storage.
 Use this variant for deterministic release without the garbage collector. +/
 auto rcWeightedQuantileTable(Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
@@ -2939,15 +2959,17 @@ auto rcWeightedQuantileTableSortFirst(Data, Weights)(scope auto ref Data data, s
 
 /++ Prepare owned positive-weight rows for repeated relative quantiles.
 Params:
-    algorithm = type 3 for nearest-even selection or type 4 through 9 for interpolation
+    algorithm = type 3 for nearest-even selection, type 4 through 9 for interpolation, or a Harrell-Davis estimator
     method = automatic (default) selects fractionalRank for type 3 and akinshin for types 4 through 9.
-        Explicit fractionalRank supports all seven types. Type 3 does not accept akinshin.
+        Explicit fractionalRank supports types 3 through 9. Type 3 does not accept akinshin.
+        Harrell-Davis accepts automatic and akinshin with identical results.
     data = one-dimensional observations, finite wherever the paired weight is positive
     weights = aligned finite nonnegative relative masses with at least one positive weight
 Returns:
     A reference-counted $(REF NearestEvenWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)
-    for type 3 or $(REF ContinuousWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)
-    for types 4 through 9.
+    for type 3, $(REF ContinuousWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)
+    for types 4 through 9, or $(REF HarrellDavisWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)
+    for direct and midpoint queries with the chosen trimming rule.
     Copies share storage. Queries at zero and one select the positive-weight extrema.
 +/
 auto rcWeightedQuantileTableSortFirst(QuantileAlgo algorithm, Data, Weights)(scope auto ref Data data, scope auto ref Weights weights)
@@ -3006,16 +3028,18 @@ auto makeWeightedQuantileTableSortFirst(Allocator, Data, Weights)(auto ref Alloc
 
 /++ Prepare owned positive-weight rows for repeated relative quantiles.
 Params:
-    algorithm = type 3 for nearest-even selection or type 4 through 9 for interpolation
+    algorithm = type 3 for nearest-even selection, type 4 through 9 for interpolation, or a Harrell-Davis estimator
     method = automatic (default) selects fractionalRank for type 3 and akinshin for types 4 through 9.
-        Explicit fractionalRank supports all seven types. Type 3 does not accept akinshin.
+        Explicit fractionalRank supports types 3 through 9. Type 3 does not accept akinshin.
+        Harrell-Davis accepts automatic and akinshin with identical results.
     allocator = allocator retained by the caller for disposal
     data = one-dimensional observations, finite wherever the paired weight is positive
     weights = aligned finite nonnegative relative masses with at least one positive weight
 Returns:
     A custom-allocated $(REF NearestEvenWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)
-    for type 3 or $(REF ContinuousWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)
-    for types 4 through 9.
+    for type 3, $(REF ContinuousWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)
+    for types 4 through 9, or $(REF HarrellDavisWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)
+    for direct and midpoint queries with the chosen trimming rule.
     Copies share storage. Queries at zero and one select the positive-weight extrema.
     Dispose once with the original allocator after all copies are finished.
 +/
