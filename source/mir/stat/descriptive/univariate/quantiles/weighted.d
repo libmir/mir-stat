@@ -4,7 +4,8 @@ module mir.stat.descriptive.univariate.quantiles.weighted;
 public import mir.stat.descriptive.univariate.quantiles.common : QuantileAlgo;
 public import mir.stat.descriptive.univariate.quantiles.paired : RelativeQuantileMethod, SortedWeightedObservations, assumeWeightedSorted;
 public import mir.stat.descriptive.univariate.quantiles.tables : ContinuousWeightedQuantileTable,
-    HarrellDavisWeightedQuantileTable, NearestEvenWeightedQuantileTable, WeightedQuantileTable, PartitionedWeightedQuantileTable;
+    HarrellDavisWeightedQuantileTable, NearestEvenWeightedQuantileTable, WeightedQuantileTable,
+    PartitionedWeightedQuantileTable, PartitionedFractionalRankQuantileTable;
 
 import mir.stat.descriptive.univariate.quantiles.common;
 
@@ -3058,6 +3059,11 @@ auto makeWeightedQuantileTableSortFirst(QuantileAlgo algorithm, RelativeQuantile
     return allocatedWeightedQuantileTable!(QuantileAllocation.custom, WeightInterpretation.relative, algorithm, method)(allocator, data, weights);
 }
 
+private enum validPartitionRankEstimator(QuantileAlgo algorithm, RelativeQuantileMethod method) =
+    (algorithm == QuantileAlgo.type3 && method == RelativeQuantileMethod.automatic) ||
+    ((algorithm == QuantileAlgo.type3 || isWeightedUniformQuantile!algorithm) &&
+        method == RelativeQuantileMethod.fractionalRank);
+
 /++ Attempt to prepare a relative-weight table for inverse CDF and averaged inverse CDF.
 The check runs during input validation, before allocating table storage.
 Params:
@@ -3088,6 +3094,41 @@ auto tryWeightedQuantileTableByPartition(Data, Weights)(scope auto ref Data data
     assert(median == 3.5);
 }
 
+/++ Attempt to prepare a fractional-rank table for separately arriving queries.
+Params:
+    algorithm = type 3 through 9, used by default at query time
+    method = fractionalRank. Type 3 also accepts automatic (default).
+    data = one-dimensional observations, finite wherever the paired weight is positive
+    weights = aligned finite nonnegative relative masses with at least one positive weight
+Returns:
+    A Nullable containing a GC-managed $(REF PartitionedFractionalRankQuantileTable, mir, stat, descriptive, univariate, quantiles, tables).
+    The result is null before allocation if partition sums cannot be certified exact
+    or positive-weight observations contain both signs of zero. A single positive row
+    always qualifies. Copies share mutable storage. Serialize queries through all copies.
++/
+auto tryWeightedQuantileTableByPartition(QuantileAlgo algorithm,
+    RelativeQuantileMethod method = RelativeQuantileMethod.automatic, Data, Weights)(
+    scope auto ref Data data, scope auto ref Weights weights)
+    if (validPartitionRankEstimator!(algorithm, method))
+{
+    QuantileContext context;
+    return allocatePartitionTable!(QuantileAllocation.gc, WeightInterpretation.relative, algorithm)(
+        context, data, weights);
+}
+
+/// Use the same partitions for nearest-even selection and interpolation.
+@safe pure nothrow unittest
+{
+    alias A = QuantileAlgo;
+    int[3] values = [20, 0, 10], weights = [1, 1, 2];
+    auto table = tryWeightedQuantileTableByPartition!(A.type7, RelativeQuantileMethod.fractionalRank)(
+        values, weights);
+    assert(!table.isNull);
+    assert(table.get.quantile(0.5) == 10);
+    assert(table.get.quantile!(A.type3)(0.5) == 10);
+    assert(table.get.quantile!(A.type4)(0.5) == 5);
+}
+
 /++ Attempt to prepare a relative-weight table for inverse CDF and averaged inverse CDF.
 The check runs during input validation, before allocating table storage.
 Params:
@@ -3103,6 +3144,28 @@ auto tryRcWeightedQuantileTableByPartition(Data, Weights)(scope auto ref Data da
 {
     QuantileContext context;
     return allocatePartitionTable!(QuantileAllocation.rc, WeightInterpretation.relative)(
+        context, data, weights);
+}
+
+/++ Attempt to prepare a fractional-rank table for separately arriving queries.
+Params:
+    algorithm = type 3 through 9, used by default at query time
+    method = fractionalRank. Type 3 also accepts automatic (default).
+    data = one-dimensional observations, finite wherever the paired weight is positive
+    weights = aligned finite nonnegative relative masses with at least one positive weight
+Returns:
+    A Nullable containing a reference-counted $(REF PartitionedFractionalRankQuantileTable, mir, stat, descriptive, univariate, quantiles, tables).
+    The result is null before allocation if partition sums cannot be certified exact
+    or positive-weight observations contain both signs of zero. A single positive row
+    always qualifies. Copies share mutable storage. Serialize queries through all copies.
++/
+auto tryRcWeightedQuantileTableByPartition(QuantileAlgo algorithm,
+    RelativeQuantileMethod method = RelativeQuantileMethod.automatic, Data, Weights)(
+    scope auto ref Data data, scope auto ref Weights weights)
+    if (validPartitionRankEstimator!(algorithm, method))
+{
+    QuantileContext context;
+    return allocatePartitionTable!(QuantileAllocation.rc, WeightInterpretation.relative, algorithm)(
         context, data, weights);
 }
 
@@ -3170,6 +3233,29 @@ auto tryMakeWeightedQuantileTableByPartition(Allocator, Data, Weights)(auto ref 
         allocator, data, weights);
 }
 
+/++ Attempt to prepare a fractional-rank table for separately arriving queries.
+Params:
+    algorithm = type 3 through 9, used by default at query time
+    method = fractionalRank. Type 3 also accepts automatic (default).
+    allocator = allocator used to allocate and dispose of the table
+    data = one-dimensional observations, finite wherever the paired weight is positive
+    weights = aligned finite nonnegative relative masses with at least one positive weight
+Returns:
+    A Nullable containing a custom-allocated $(REF PartitionedFractionalRankQuantileTable, mir, stat, descriptive, univariate, quantiles, tables).
+    The result is null before allocation if partition sums cannot be certified exact
+    or positive-weight observations contain both signs of zero. A single positive row
+    always qualifies. Copies share mutable storage. Serialize queries through all copies.
+    Dispose once with the original allocator after all copies are finished.
++/
+auto tryMakeWeightedQuantileTableByPartition(QuantileAlgo algorithm,
+    RelativeQuantileMethod method = RelativeQuantileMethod.automatic, Allocator, Data, Weights)(
+    auto ref Allocator allocator, scope auto ref Data data, scope auto ref Weights weights)
+    if (validPartitionRankEstimator!(algorithm, method))
+{
+    return allocatePartitionTable!(QuantileAllocation.custom, WeightInterpretation.relative, algorithm)(
+        allocator, data, weights);
+}
+
 version (mir_stat_test)
 @system unittest
 {
@@ -3180,6 +3266,7 @@ version (mir_stat_test)
     assert(tryMakeWeightedQuantileTableByPartition(allocator, values, weights).isNull);
     weights = [1, 0, 1, 1];
     assert(tryMakeWeightedQuantileTableByPartition(allocator, values, weights).isNull);
+    assert(tryMakeWeightedQuantileTableByPartition!(QuantileAlgo.type3)(allocator, values, weights).isNull);
     assert(allocator.allocations == 0);
     weights = [0, 0, 1, 0];
     auto one = tryMakeWeightedQuantileTableByPartition(allocator, values, weights);
@@ -3192,6 +3279,11 @@ version (mir_stat_test)
     assert(!candidate.isNull && candidate.get.length == 3 && candidate.get.median == 2);
     candidate.get.dispose(allocator);
     assert(allocator.allocations == 3 && allocator.releases == 3);
+    auto ranks = tryMakeWeightedQuantileTableByPartition!(QuantileAlgo.type7, RelativeQuantileMethod.fractionalRank)(
+        allocator, values, weights);
+    assert(!ranks.isNull && ranks.get.quantile(0.5) == 2);
+    ranks.get.dispose(allocator);
+    assert(allocator.allocations == 5 && allocator.releases == 5);
     QuantileTestAllocator!true failing;
     failing.failAt = 2;
     assertThrown!Exception(tryMakeWeightedQuantileTableByPartition(failing, values, weights));

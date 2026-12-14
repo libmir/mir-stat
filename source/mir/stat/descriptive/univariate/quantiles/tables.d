@@ -840,7 +840,7 @@ private bool hasOppositeZero(Rows, T)(Rows rows, T pivot)
 
 private enum maxWeightedPartitions = 64;
 
-private auto findWeightedPartition(bool byIndex = false, Rows, Nodes, Mass, Target)(Rows rows, Nodes nodes, Mass total, Target target)
+private auto findWeightedPartition(bool byIndex = false, bool orderTies = false, Rows, Nodes, Mass, Target)(Rows rows, Nodes nodes, Mass total, Target target)
 {
     size_t low, high = rows.length;
     Mass base = 0;
@@ -855,7 +855,7 @@ private auto findWeightedPartition(bool byIndex = false, Rows, Nodes, Mass, Targ
         {
             size_t first, end;
             Mass below, equal;
-            const pivot = partitionWeightedRows(rows[low .. high], first, end, below, equal);
+            const pivot = partitionWeightedRows!orderTies(rows[low .. high], first, end, below, equal);
             static if (is(Mass == ulong) && isFloatingPoint!(typeof(pivot)))
                 if (pivot == 0 && hasOppositeZero(rows[low + first .. low + end], pivot))
                 {
@@ -884,6 +884,13 @@ private auto findWeightedPartition(bool byIndex = false, Rows, Nodes, Mass, Targ
         {
             const goLeft = target < hit.first;
             const goRight = target >= hit.end;
+        }
+        else static if (orderTies)
+        {
+            // Compare p * total in mass units. Dividing rounded boundaries
+            // by total can move a probability across a rank transition.
+            const goLeft = hit.first > low && target <= WeightedQuantileExpansion(hit.before);
+            const goRight = hit.end < high && target > WeightedQuantileExpansion(hit.through);
         }
         else static if (is(Mass == real))
         {
@@ -1070,6 +1077,209 @@ struct PartitionedWeightedQuantileTable(Iterator, StateIterator, bool customAllo
             state.dispose(allocator);
         }
     }
+}
+
+/++ Owning relative-weight table for fractional ranks of types 3 through 9.
+Queries partition rows on demand, ordering ties by weight. Copies share
+mutable rows and a bounded cache. Serialize queries through all copies.
+Params:
+    Iterator = iterator over positive-weight rows
+    StateIterator = iterator over cached partitions
+    defaultAlgorithm = estimator selected at construction
+    customAllocated = whether the caller disposes the storage with its allocator
++/
+struct PartitionedFractionalRankQuantileTable(Iterator, StateIterator, QuantileAlgo defaultAlgorithm,
+    bool customAllocated = false)
+    if (defaultAlgorithm == QuantileAlgo.type3 || isWeightedUniformQuantile!defaultAlgorithm)
+{
+    private alias State = PartitionedWeightedQuantileTableImpl!(Iterator, StateIterator, customAllocated,
+        WeightInterpretation.relative);
+    private State state;
+    private bool equalMass, rawMasses;
+
+    /// Returns: The number of positive-weight rows, including ties.
+    @property size_t length() const @safe pure nothrow @nogc { return state.length; }
+
+    /++ Params:
+        F = result type, defaulting to the observation type for type 3 and the mean type otherwise
+        algorithm = type 3 through 9, defaulting to the construction estimator
+        probability = floating-point probability in [0, 1]
+    Returns:
+        The scalar fractional-rank estimate. Type 3 selects the nearest rank
+        with ties to even. Zero and one select the positive-weight extrema.
+    +/
+    F quantile(F, QuantileAlgo algorithm = defaultAlgorithm, P)(P probability)
+        if ((algorithm == QuantileAlgo.type3 || isWeightedUniformQuantile!algorithm) &&
+            validRelativeQuantileResult!(F, algorithm) && isFloatingPoint!P)
+    {
+        assert(length && probability >= 0 && probability <= 1);
+        auto rows = state.entries.lightScope;
+        if (length == 1) return cast(F)rows[0].value;
+        auto cache = state.nodes.lightScope;
+        auto view = FractionalPartitionRows!(typeof(rows), typeof(cache))(rows, cache, state.total);
+        if (probability == 0) return cast(F)view[0].value;
+        if (probability == 1) return cast(F)view[length - 1].value;
+        if (equalMass)
+        {
+            const ranks = quantileRanks!algorithm(length, probability);
+            const lower = view[ranks.lower].value;
+            if (ranks.lower == ranks.upper) return cast(F)lower;
+            return interpolateQuantile!F(lower, view[ranks.upper].value, ranks.fraction);
+        }
+
+        alias E = WeightedQuantileExpansion;
+        const target = E(state.total) * E(probability);
+        const hit = findWeightedPartition!(false, true)(rows, cache, state.total, target);
+        const mass = rows[hit.first].cumulative;
+        // A pivot can cover several identical (value, weight) pairs. Find
+        // the first row reaching the target without rounding a quotient.
+        size_t row = hit.first, last = hit.end - 1;
+        while (row < last)
+        {
+            const mid = row + (last - row) / 2;
+            if (target > E(hit.before + (mid + 1 - hit.first) * mass))
+                row = mid + 1;
+            else
+                last = mid;
+        }
+        const before = hit.before + (row - hit.first) * mass;
+        return partitionedFractionalRankAt!(F, algorithm)(view, probability, row, before,
+            mass, state.total, rawMasses, target);
+    }
+
+    /// ditto
+    auto quantile(QuantileAlgo algorithm = defaultAlgorithm, P)(P probability)
+        if ((algorithm == QuantileAlgo.type3 || isWeightedUniformQuantile!algorithm) && isFloatingPoint!P)
+    {
+        alias F = WeightedQuantileResult!(typeof(state.entries[0].value)[], algorithm);
+        return quantile!(F, algorithm)(probability);
+    }
+
+    static if (customAllocated)
+    {
+        /++ Release the shared storage once, after all copies are finished.
+        Params:
+            allocator = allocator used at construction
+        +/
+        void dispose(Allocator)(auto ref Allocator allocator)
+        {
+            state.dispose(allocator);
+        }
+    }
+}
+
+// Return a copy because the next lookup can rearrange an uncached range.
+private struct FractionalPartitionRows(Rows, Nodes)
+{
+    Rows rows;
+    Nodes nodes;
+    real total;
+
+    @property size_t length() const { return rows.length; }
+
+    auto opIndex(size_t i)
+    {
+        const hit = findWeightedPartition!(true, true)(rows, nodes, total, i);
+        return rows[hit.first];
+    }
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.weighted :
+        tryRcWeightedQuantileTableByPartition, rcWeightedQuantileTableSortFirst;
+    import std.math : nextDown, nextUp;
+    alias A = QuantileAlgo;
+    alias M = RelativeQuantileMethod;
+    int[257] x, w;
+    foreach (i, ref v; x)
+    {
+        v = cast(int)((113 * i) % 101);
+        w[i] = cast(int)(i % 8);
+    }
+    auto candidate = tryRcWeightedQuantileTableByPartition!(A.type3)(x, w);
+    assert(!candidate.isNull && x[1] == 12 && w[1] == 1);
+    auto table = candidate.get;
+    static assert(is(typeof(table.quantile(0.5)) == int));
+    static assert(is(typeof(table.quantile!(A.type7)(0.5)) == double));
+    static assert(!__traits(compiles, table.quantile!(A.type2)(0.5)));
+    static assert(!__traits(compiles, table.quantile!(int, A.type7)(0.5)));
+    static assert(!__traits(compiles, table.quantile!(A.harrellDavis)(0.5)));
+    static assert(!__traits(compiles, tryRcWeightedQuantileTableByPartition!(A.type7)(x, w)));
+    static assert(!__traits(compiles, tryRcWeightedQuantileTableByPartition!(A.type7, M.akinshin)(x, w)));
+    const nearest = rcWeightedQuantileTableSortFirst!(A.type3)(x, w);
+    const sorted = rcWeightedQuantileTableSortFirst!(A.type7, M.fractionalRank)(x, w);
+    assert(table.length == sorted.length);
+    candidate.nullify();
+    x[] = w[] = 0;
+    foreach (i; 0 .. 257)
+    {
+        const p = ((i * 113) % 257) / 256.0;
+        assert(table.quantile(p) == nearest.quantile(p));
+        static foreach (a; [A.type4, A.type5, A.type6, A.type7, A.type8, A.type9])
+            assert(table.quantile!(real, a)(p) is sorted.quantile!(real, a)(p));
+    }
+    assert(table.state.nodes[0].used == maxWeightedPartitions);
+
+    const int[4] values = [10, 20, 30, 40], weights = [1, 1, 1, 5];
+    auto ties = tryRcWeightedQuantileTableByPartition!(A.type3, M.fractionalRank)(values, weights);
+    foreach (i, p; [0.1875, 0.3125, 0.6875])
+    {
+        assert(ties.get.quantile(nextDown(p)) == values[i]);
+        assert(ties.get.quantile(p) == values[i + !(i & 1)]);
+        assert(ties.get.quantile(nextUp(p)) == values[i + 1]);
+    }
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.weighted :
+        tryRcWeightedQuantileTableByPartition, rcWeightedQuantileTableSortFirst;
+    alias A = QuantileAlgo;
+    // The represented 0.3 lies on one side of 3/10, but multiplying by
+    // the total in real can round onto the tie. Exercise both rank parities.
+    const int[4] values = [10, 20, 30, 40];
+    const int[4][2] cases = [[1, 1, 3, 0], [1, 1, 2, 6]];
+    foreach (ref weights; cases)
+    {
+        auto table = tryRcWeightedQuantileTableByPartition!(A.type3)(values, weights);
+        const sorted = rcWeightedQuantileTableSortFirst!(A.type3)(values, weights);
+        assert(!table.isNull && table.get.quantile(0.3L) == sorted.quantile(0.3L));
+    }
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.weighted : tryRcWeightedQuantileTableByPartition;
+    // The target lies in the second (10, 2) row. Type 7 interpolates
+    // one eighth of the way from that row to 20.
+    const int[4] values = [0, 10, 10, 20], weights = [1, 2, 2, 1];
+    auto table = tryRcWeightedQuantileTableByPartition!(QuantileAlgo.type7, RelativeQuantileMethod.fractionalRank)(
+        values, weights);
+    assert(!table.isNull && table.get.quantile(0.8125) == 11.25);
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.weighted :
+        tryRcWeightedQuantileTableByPartition, rcWeightedQuantileTableSortFirst;
+    import std.math : ldexp, nextDown, nextUp;
+    alias A = QuantileAlgo;
+    enum method = RelativeQuantileMethod.fractionalRank;
+    const double[8] x = [57, -60, -68, -5, -43, 32, -67, 84];
+    // Exact partition sums still require the guarded interpolation path.
+    enum digits = real.mant_dig < 64 ? real.mant_dig : 64;
+    const real[8] w = [ldexp(1.0L, 5 - digits), 4, 1, 2, 3, 4, 2, 4];
+    auto table = tryRcWeightedQuantileTableByPartition!(A.type8, method)(x, w);
+    assert(!table.isNull);
+    const sorted = rcWeightedQuantileTableSortFirst!(A.type8, method)(x, w);
+    foreach (p; [nextUp(0.), 0.125, nextDown(0.5), 0.5, nextUp(0.5), 0.875, nextDown(1.)])
+        static foreach (a; [A.type4, A.type5, A.type6, A.type7, A.type8, A.type9])
+            assert(table.get.quantile!(real, a)(p) is sorted.quantile!(real, a)(p));
 }
 
 /// Owning table for repeated queries over occurrence counts.
@@ -1313,25 +1523,36 @@ private struct PartitionedWeightedQuantileTableImpl(Iterator, StateIterator, boo
 }
 
 package auto allocatePartitionTable(QuantileAllocation allocation,
-    WeightInterpretation interpretation = WeightInterpretation.frequency, Context, Data, Weights)(
+    WeightInterpretation interpretation = WeightInterpretation.frequency,
+    QuantileAlgo algorithm = weightedTableDefault!interpretation, Context, Data, Weights)(
     ref Context context, scope auto ref Data data, scope auto ref Weights weights)
 {
     import core.lifetime: move;
     import mir.ndslice.slice: IteratorOf;
     import std.traits: Unqual, isNumeric;
     enum relative = interpretation == WeightInterpretation.relative;
-    enum algorithm = weightedTableDefault!interpretation;
-    scope auto values = quantileSlice(data);
+    enum fractional = relative && !isWeightedInverseCDF!algorithm;
+    static if (fractional)
+        scope auto values = weightedObservationSlice(data);
+    else
+        scope auto values = quantileSlice(data);
     scope auto weightsView = quantileSlice(weights);
     static assert(typeof(values).N == 1 && typeof(weightsView).N == 1);
     alias Element = Unqual!(typeof(values).DeepElement);
     static assert(isNumeric!Element && isNumeric!(typeof(weightsView).DeepElement));
     const input = validateWeightedQuantileInput!(interpretation, algorithm, false, relative)(values.lightScope, weightsView.lightScope);
-    alias Entry = WeightedQuantileEntry!(Element, interpretation, algorithm);
+    // Partitions store one mass per row even for fractional ranks.
+    alias Entry = WeightedQuantileEntry!(Element, interpretation, weightedTableDefault!interpretation);
     alias Mass = typeof(Entry.init.cumulative);
     alias Rows = typeof(allocateQuantiles!(Entry, allocation)(context, input.count));
     alias Nodes = typeof(allocateQuantiles!(WeightedPartition!Mass, allocation)(context, 1));
-    static if (relative)
+    static if (fractional)
+    {
+        alias Table = PartitionedFractionalRankQuantileTable!(IteratorOf!Rows, IteratorOf!Nodes, algorithm,
+            allocation == QuantileAllocation.custom);
+        real minimum = input.maximum;
+    }
+    else static if (relative)
         alias Table = PartitionedWeightedQuantileTable!(IteratorOf!Rows, IteratorOf!Nodes, allocation == QuantileAllocation.custom);
     else
         alias Table = PartitionedFrequencyQuantileTable!(IteratorOf!Rows, IteratorOf!Nodes, allocation == QuantileAllocation.custom);
@@ -1365,6 +1586,8 @@ package auto allocatePartitionTable(QuantileAllocation allocation,
                 if (signbit(value)) negativeZero = true;
                 else positiveZero = true;
             }
+        static if (fractional)
+            if (weight < minimum) minimum = weight;
         rows[j++] = Entry(value, mass);
         total += mass;
     }
@@ -1378,6 +1601,11 @@ package auto allocatePartitionTable(QuantileAllocation allocation,
         nodes = allocateQuantiles!(WeightedPartition!Mass, allocation)(context, capacity);
     }
     auto table = Table(Table.State(rows.move, nodes.move, total));
+    static if (fractional)
+    {
+        table.equalMass = minimum == input.maximum;
+        table.rawMasses = needsRawFractionalMasses(minimum, input.maximum, input.count);
+    }
     static if (relative) return Nullable!Table(table.move);
     else return table;
 }

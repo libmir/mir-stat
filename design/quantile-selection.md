@@ -416,3 +416,24 @@ The explicit `frequencyQuantileTableByPartition` family copies positive-count ro
 For relative weights, `tryWeightedQuantileTableByPartition`, `tryRcWeightedQuantileTableByPartition`, and `tryMakeWeightedQuantileTableByPartition` return a nullable table. The validation traversal expresses the positive weights as integers on a common power-of-two grid. The integer total must fit in the smaller of the `real` significand and 64 bits. This makes every partial mass exact regardless of partition order. Positive-weight observations containing both signs of zero also decline. A single positive-weight row always qualifies. A decline allocates no storage; the caller can choose `SortFirst` for ordered accumulation. Eligibility can depend on the target precision of `real`.
 
 On success the copy uses the same power-of-two normalization as sorted inverse CDF. The table shares the bounded node cache and ownership policy used for frequencies. Each pivot stores normalized mass before and through the equal-value group. Queries compare probabilities with those cumulative masses divided by total mass. Queries near an interior boundary use the same comparison as sorted lookup. The table can locate an adjacent group by row index through the existing partition cache, including when two boundaries round to the same probability. Type 2 averages with the next distinct value when the comparison reaches the group boundary.
+
+### Partitioned fractional ranks
+
+Pass type 3 to a relative-weight partition factory for nearest-even selection. For types 4 through 9, request `RelativeQuantileMethod.fractionalRank` explicitly. This keeps the default Akinshin interpretation of those estimators separate. A successful construction returns a `PartitionedFractionalRankQuantileTable` in a `Nullable`. The same table can answer all seven fractional-rank estimators. Serialize queries through copies because they share mutable partitions.
+
+```d
+alias A = QuantileAlgo;
+alias M = RelativeQuantileMethod;
+auto candidate = tryWeightedQuantileTableByPartition!(A.type7, M.fractionalRank)(values, weights);
+if (!candidate.isNull)
+{
+    auto median = candidate.get.quantile(0.5);
+    auto nearest = candidate.get.quantile!(A.type3)(0.9);
+}
+```
+
+Partitioning can save sorting work for a few queries on large unordered samples, especially when the probabilities are close together. Sorted preparation generally favors small or already ordered samples and long sequences of spread probabilities. If construction declines, use the corresponding `SortFirst` factory with the same estimator and method.
+
+The exact-sum and signed-zero checks above apply before allocation. Each positive row retains its observation and one scaled mass. The cache holds up to 64 nodes. The pivot comparison orders equal observations by weight, matching sorted fractional ranks. A node can span several identical pairs. A binary search within that group resolves the individual row. Selection compares cumulative masses with a two-term product of probability and total mass. Type 3 compares that product with the halfway mass and uses the one-based rank to resolve ties. Equal positive weights use ordinary ranks.
+
+For types 4 through 9 the partition lookup supplies the selected row’s mass and the exact mass before it to the indexed interpolation helper. When the sorted evaluator would retain raw masses for tiny weights, exact partial sums alone do not guarantee the same rounding of the interpolation fraction. The exact evaluator can instead work on at most three stack rows. Each exterior range contributes its full mass and the value of its nearest neighbor to the selected row. This preserves the displacement within the selected row and both possible interpolation endpoints. Queries allocate no heap scratch.

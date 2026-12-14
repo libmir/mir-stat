@@ -972,36 +972,41 @@ private struct FrequencyRankValue(T)
         bool spansMultipleRows;
 }
 
-package auto partitionWeightedRows(Workspace, Target)(scope Workspace rows,
+package auto partitionWeightedRows(bool orderTies = false, Workspace, Target)(scope Workspace rows,
     out size_t lower, out size_t upper, out Target leftMass, out Target equalMass)
 {
     import mir.utility: swap;
     leftMass = equalMass = 0;
     const quarter = rows.length / 4;
-    const a = rows[quarter].value;
-    const b = rows[rows.length / 2].value;
-    const c = rows[rows.length - 1 - quarter].value;
-    const pivot = a < b ? (b < c ? b : (a < c ? c : a))
-                        : (a < c ? a : (b < c ? c : b));
+    alias Entry = typeof(rows[0]);
+    static bool less(const ref Entry a, const ref Entry b)
+    {
+        static if (orderTies) return weightedEntryLess(a, b);
+        else return a.value < b.value;
+    }
+    const a = rows[quarter];
+    const b = rows[rows.length / 2];
+    const c = rows[rows.length - 1 - quarter];
+    const pivot = less(a, b) ? (less(b, c) ? b : (less(a, c) ? c : a))
+                             : (less(a, c) ? a : (less(b, c) ? c : b));
 
     size_t i;
     upper = rows.length;
 
     while (i < upper)
     {
-        const value = rows[i].value;
-        if (value < pivot)
+        if (less(rows[i], pivot))
         {
             leftMass += rows[i].cumulative;
             swap(rows[i++], rows[lower++]);
         }
-        else if (value > pivot)
+        else if (less(pivot, rows[i]))
             swap(rows[i], rows[--upper]);
         else
             equalMass += rows[i++].cumulative;
     }
 
-    return pivot;
+    return pivot.value;
 }
 
 // Partition only ranges with outstanding requests. Each recursive call handles
@@ -1311,6 +1316,11 @@ private bool clampNearMassBoundary(Upper)(scope Upper suffix, real total, real s
     return false;
 }
 
+package bool needsRawFractionalMasses(real minimum, real maximum, size_t count) @safe pure nothrow @nogc
+{
+    return minimum / maximum <= real.epsilon * count;
+}
+
 package struct FractionalRankState
 {
     bool equalMass;
@@ -1382,7 +1392,7 @@ package auto accumulateWeightedQuantileMasses(WeightInterpretation interpretatio
         // When a row is below an ulp of the possible total, keep its raw
         // mass. A lost prefix increment can move an estimate by a whole rank.
         // Type 3 needs the original masses to distinguish an exact tie.
-        if (algorithm == QuantileAlgo.type3 || minimum / maximum <= real.epsilon * cumulativeWeights.length)
+        if (algorithm == QuantileAlgo.type3 || needsRawFractionalMasses(minimum, maximum, cumulativeWeights.length))
         {
             int minimumExponent;
             frexp(minimum, minimumExponent);
@@ -1722,6 +1732,54 @@ private F fractionalRankQuantileAt(F, QuantileAlgo algorithm, bool guarded = fal
                 return rawFractionalRankQuantileAt!(F, algorithm)(workspace, probability, state.minimumExponent);
         return interpolateIndexedFractionalRank!(F, algorithm, guarded)(workspace, probability,
             state, low, displacement, through - before);
+    }
+}
+
+// The partition certificate makes before, mass and total exact. Only the
+// selected row and its immediate neighbors can contribute to a fractional rank.
+package F partitionedFractionalRankAt(F, QuantileAlgo algorithm, Workspace, P)(
+    scope Workspace workspace, P probability, size_t row, real before, real mass,
+    real total, bool rawMasses, WeightedQuantileExpansion target)
+{
+    alias E = WeightedQuantileExpansion;
+    static if (algorithm == QuantileAlgo.type3)
+    {
+        // The lower one-based rank is row. Select it on an even tie.
+        const half = E(before) + E(mass / 2);
+        const side = target.opCmp(half);
+        if (row && (side < 0 || (!side && !(row & 1)))) --row;
+        return cast(F)workspace[row].value;
+    }
+    else
+    {
+        if (rawMasses)
+        {
+            import std.math : frexp;
+            // Collapse each exterior range onto its adjacent observation.
+            // The exact evaluator needs its total mass but only that value.
+            typeof(workspace[0])[3] local;
+            size_t n;
+            if (row)
+            {
+                local[n] = workspace[row - 1];
+                local[n++].cumulative = before;
+            }
+            local[n] = workspace[row];
+            local[n++].cumulative = mass;
+            if (row + 1 < workspace.length)
+            {
+                local[n] = workspace[row + 1];
+                local[n++].cumulative = total - (before + mass);
+            }
+            int exponent;
+            frexp(total, exponent);
+            // Every positive mass lies on the grid certified for this total.
+            return rawFractionalRankQuantileAt!(F, algorithm)(local[0 .. n], probability,
+                exponent - real.mant_dig);
+        }
+        FractionalRankState state;
+        return interpolateIndexedFractionalRank!(F, algorithm, false)(workspace, probability,
+            state, row, target - E(before), E(mass));
     }
 }
 
