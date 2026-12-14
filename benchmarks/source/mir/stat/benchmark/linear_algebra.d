@@ -16,7 +16,8 @@ import std.exception: enforce;
 import std.math: abs, isFinite;
 
 package(mir.stat):
-enum algebraNames = ["crossprod", "tcrossprod", "triangularLeft", "triangularRight", "quadratic", "mahalanobis", "quadraticBatch", "mahalanobisBatch", "multivariateNormal", "symmetricVector", "symmetricLeft", "symmetricRight", "symmetricColumn", "symmetricRow"];
+enum algebraNames = ["crossprod", "tcrossprod", "triangularLeft", "triangularRight", "quadratic", "mahalanobis", "quadraticBatch", "mahalanobisBatch", "multivariateNormal", "symmetricVector", "symmetricLeft", "symmetricRight", "symmetricColumn", "symmetricRow",
+    "covarianceMatrix", "correlationMatrix"];
 
 /// List the algorithms available for a validated benchmark family.
 string[] algebraAlgorithms(string name)
@@ -24,6 +25,8 @@ string[] algebraAlgorithms(string name)
     switch (name)
     {
     case "crossprod", "tcrossprod": return ["general", "specialized", "triangleOnly"];
+    case "covarianceMatrix", "correlationMatrix":
+        return ["defaultGC", "defaultInto", "fastGC", "fastInto", "workspace"];
     case "symmetricVector": return ["general", "symmetric", "packed"];
     case "symmetricLeft", "symmetricRight", "symmetricColumn", "symmetricRow": return ["general", "symmetric", "packed", "generalMixed", "symmetricMixed", "packedMixed", "workspaceInput", "workspaceOutput"];
     case "multivariateNormal": return ["scalarLPDF", "batchLPDF", "preparedScalarLPDF", "scalarPDF", "batchPDF", "preparedScalarPDF"];
@@ -77,6 +80,11 @@ Result[] runAlgebra(string name, size_t iterations, size_t size, ulong seed,
     validateAlgebra(name, iterations, size, Transform.none, selected, rounds);
     switch (name)
     {
+    case "covarianceMatrix", "correlationMatrix":
+        import mir.stat.benchmark.moment_matrices: measureMoments;
+        return transpose
+            ? measureMoments!true(name, iterations, size, columns, seed, selected, rounds, warmup)
+            : measureMoments!false(name, iterations, size, columns, seed, selected, rounds, warmup);
     case "crossprod": return measureCrossProduct!true(name,iterations,size,seed,selected,rounds,warmup,transpose);
     case "tcrossprod": return measureCrossProduct!false(name,iterations,size,seed,selected,rounds,warmup,transpose);
     case "symmetricColumn": return measureSymmetric!(false, false, true)(name,iterations,size,seed,selected,rounds,warmup,transpose);
