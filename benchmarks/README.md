@@ -276,6 +276,52 @@ histograms with GC, reference-counted, and custom-allocator storage. It reports
 construction and final GC collection separately and uses an independently
 compiled observer library.
 
+## Covariance and correlation matrices
+
+Use `--function=covarianceMatrix` or `--function=correlationMatrix` for
+the single-matrix overloads. The existing `covariance` and `correlation`
+benchmarks take two ranges. Here `--size` counts variables (rows) and
+`--columns` counts observations (at least two, default 32). For example:
+
+```sh
+dub run --quiet mir-stat:benchmarks --config=native-d --build=release --compiler=ldc2 -- --function=covarianceMatrix --size=32 --columns=1024 --iterations=10 --rounds=10 --warmup=2 --format=csv
+OPENBLAS_NUM_THREADS=1 dub run --quiet mir-stat:benchmarks --config=openblas --build=release --compiler=ldc2 -- --function=correlationMatrix --size=32 --columns=1024 --iterations=10 --rounds=10 --warmup=2 --format=csv
+```
+
+Both cases use the hybrid algorithm and ordinary seeded normal inputs.
+Covariance uses sample normalization. Select forms with `--algorithms`.
+
+| Form | Summation | Storage allocated per call | Computation |
+| --- | --- | --- | --- |
+| `defaultGC` | Default (pairwise) | Output | Scalar reductions |
+| `defaultInto` | Default (pairwise) | None | Scalar reductions |
+| `fastGC` | Fast | Output and scratch | Symmetric cross-product |
+| `fastInto` | Fast | None | Scalar reductions |
+| `workspace` | Fast | None | Symmetric cross-product |
+
+Only `fastGC` and `workspace` can use BLAS. Both Into forms use scalar
+reductions even in an OpenBLAS build. Use `--layout=rowMajor` when comparing
+`defaultGC,defaultInto` or `fastGC,workspace` to study allocation costs.
+With `--layout=transposed`, caller-owned output and scratch are transposed,
+while allocating forms use dense row-major storage. Those comparisons
+include differences in memory access as well as allocation.
+Compare `fastInto,workspace` to study the two allocation-free fast paths.
+
+Each iteration shares one fresh input across the selected forms. Caller-owned
+buffers are reused. Outside timing, the runner checks every entry against a
+separately centered calculation with `real` accumulation and resets the
+caller-owned output to NaNs so missing writes fail validation. The reported
+value is the mean of the top-right entry across iterations. Divide `elapsed_ns` by
+`iterations` for time per matrix. The function label records the observation
+count and layout. Keep the build configuration and BLAS thread count with
+each CSV file when comparing revisions.
+
+For a repeatable sweep, run both functions in both configurations with
+the following `--size` × `--columns` pairs: 2 × 32, 8 × 256, 32 × 1024,
+4 × 16384, 64 × 64, and 128 × 1024. Use the same seed, warm-up, iterations,
+and layout for each before-and-after pair. Five rounds rotate each of the
+five forms through every execution position once.
+
 ## Multivariate normal density
 
 Use `--function=multivariateNormal` to compare PDF and LPDF with the same
