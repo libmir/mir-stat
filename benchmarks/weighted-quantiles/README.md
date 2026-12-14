@@ -35,7 +35,7 @@ Try 32, 2048, and 65536 rows and 1, 8, 16, and 64 queries. Choose `repeat` for t
 
 ## Wide Akinshin windows
 
-From `benchmarks/weighted-quantiles`, run the same first-percentile query twice on each RC table. A dominant weight on the largest observation makes the type 7 window cover roughly half the rows. One query can fill the partition cache.
+From `benchmarks/weighted-quantiles`, run the same first-percentile query twice on each RC table. A dominant weight on the largest observation makes the type 7 window cover roughly half the rows. This exercises the in-place interval sort and both passes over the contributing rows.
 
 ```sh
 dub run --quiet --build=release --compiler=ldc2 -- wide-window --rows=4096 --rounds=3 --seed=504

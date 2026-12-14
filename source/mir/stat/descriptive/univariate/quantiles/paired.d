@@ -97,7 +97,7 @@ package template WeightedQuantileResult(Data, QuantileAlgo algorithm)
         alias WeightedQuantileResult = Element;
 }
 
-private real weightedUniformOverlap(Workspace)(scope Workspace workspace,
+private real weightedUniformOverlap(Workspace)(scope ref Workspace workspace,
     size_t i, real lower, real upper, real total, bool reflected)
 {
     import std.algorithm: min, max;
@@ -114,7 +114,7 @@ private real weightedUniformOverlap(Workspace)(scope Workspace workspace,
 // never rounded away by adding it to the window's ordinary-sized endpoint.
 // Keep this separate from the ordinary helper: an extra real argument there
 // increased ordinary-query cost on Linux LDC, even when its value was unused.
-private real weightedUniformShiftedOverlap(Workspace)(scope Workspace workspace,
+private real weightedUniformShiftedOverlap(Workspace)(scope ref Workspace workspace,
     size_t i, real lower, real upper, real total, bool reflected, real origin)
 {
     import std.algorithm: min, max;
@@ -313,6 +313,10 @@ package auto weightedUniformQuantileAt(F, QuantileAlgo algorithm, Workspace,
         last = workspace.length - first;
         first = begin;
     }
+    static if (partitioned)
+        if (last - first > workspace.rowCapacity)
+            workspace.prepareScan(first, last);
+
     import std.traits : Unqual;
     UniformWindowValues!(F, Unqual!(typeof(minimum))) values;
     foreach (i; first .. last)
@@ -400,6 +404,24 @@ package F compensatedWeightedUniformAt(F, QuantileAlgo algorithm, bool indexed =
             const mid = first + (last - first) / 2;
             if (boundary(mid + 1) <= lower) first = mid + 1;
             else last = mid;
+        }
+        static if (__traits(hasMember, Workspace, "prepareScan"))
+        {
+            // Only a wide partitioned window needs the final rank up front.
+            // Search in the same expanded coordinates as the overlap scan.
+            enum capacity = Workspace.rowCapacity;
+            if (workspace.length - first > capacity && boundary(first + capacity) < upper)
+            {
+                size_t lo = first + capacity, hi = workspace.length;
+                while (lo + 1 < hi)
+                {
+                    const mid = lo + (hi - lo) / 2;
+                    if (boundary(mid) < upper) lo = mid;
+                    else hi = mid;
+                }
+                if (reflected) workspace.prepareScan(workspace.length - hi, workspace.length - first);
+                else workspace.prepareScan(first, hi);
+            }
         }
     }
     import std.traits : Unqual;
@@ -926,7 +948,7 @@ package alias HarrellDavisTableState(QuantileAlgo algorithm) =
     WeightedQuantileState!(WeightInterpretation.relative, algorithm);
 
 // Compare values in their original type, then use raw weights to order ties.
-private bool weightedEntryLess(Entry)(const ref Entry a, const ref Entry b)
+package bool weightedEntryLess(Entry)(const ref Entry a, const ref Entry b)
 {
     return weightedRowLess(a.value, a.cumulative, b.value, b.cumulative);
 }

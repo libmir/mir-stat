@@ -840,7 +840,8 @@ private bool hasOppositeZero(Rows, T)(Rows rows, T pivot)
 
 private enum maxWeightedPartitions = 64;
 
-private auto findWeightedPartition(bool byIndex = false, bool orderTies = false, Rows, Nodes, Mass, Target)(Rows rows, Nodes nodes, Mass total, Target target)
+private auto findWeightedPartition(bool byIndex = false, bool orderTies = false, Rows, Nodes, Mass, Target)(
+    Rows rows, Nodes nodes, Mass total, Target target, size_t firstAllowed = 0, Mass massBefore = 0)
 {
     size_t low, high = rows.length;
     Mass base = 0;
@@ -853,6 +854,14 @@ private auto findWeightedPartition(bool byIndex = false, bool orderTies = false,
             hit = nodes[id - 1];
         else
         {
+            // An uncached lower pivot can lie inside this unresolved range.
+            // Keep it in place while selecting the other end of a scan.
+            static if (byIndex && orderTies)
+                if (low < firstAllowed)
+                {
+                    low = firstAllowed;
+                    base = massBefore;
+                }
             size_t first, end;
             Mass below, equal;
             const pivot = partitionWeightedRows!orderTies(rows[low .. high], first, end, below, equal);
@@ -1096,8 +1105,9 @@ the factory checks a conservative bound on squared masses. For example,
 when ordered accumulation is needed.
 
 Queries partition rows by value and then by weight. They allocate no memory.
-A few nearby queries can reuse partitions. Wide windows or many scattered
-queries can require repeated partitioning after the bounded cache fills.
+A few nearby queries can reuse partitions. Wide windows order the contributing
+rows and their immediate neighbors in place. Many scattered queries can
+require repeated partitioning after the bounded cache fills.
 Copies share mutable storage. Serialize queries through all copies.
 Params:
     Iterator = iterator over positive-weight rows
@@ -1218,27 +1228,51 @@ version (mir_stat_test)
     import mir.stat.descriptive.univariate.quantiles.weighted :
         tryRcWeightedQuantileTableByPartition, rcWeightedQuantileTableSortFirst;
     enum a = QuantileAlgo.type7;
-    // One dominant weight makes the first percentile span over 100 rows.
-    // Removing one unit weight puts Q/W exactly on a boundary (129).
+    // With a dominant weight of 256 the first percentile spans over 100
+    // rows. Removing a unit weight puts Q/W exactly on a boundary (129).
+    // A weight of 64 gives narrower windows whose edges can share one
+    // uncached range, exposing a displaced lower pivot on later queries.
     enum m = 256;
     double[m] values, weights;
-    foreach (n; [m, m - 1])
+    const int[2][3] cases = [[m, m], [m - 1, m], [m, 64]];
+    foreach (ref sample; cases)
+    foreach (reflected; [false, true])
     {
+        const n = sample[0], dominant = sample[1];
         foreach (i; 0 .. n)
         {
-            values[i] = (113 * i) % n;
-            weights[i] = values[i] == n - 1 ? m : 1;
+            const rank = (113 * i) % n;
+            values[i] = reflected ? n - 1 - rank : rank;
+            weights[i] = rank == n - 1 ? dominant : 1;
         }
         const sorted = rcWeightedQuantileTableSortFirst!a(values[0 .. n], weights[0 .. n]);
-        auto candidate = tryRcWeightedQuantileTableByPartition!a(values[0 .. n], weights[0 .. n]);
-        assert(!candidate.isNull);
-        auto table = candidate.get;
-        assert((table.expansionScale != 0) == (n == m - 1));
-        assert(table.state.nodes[0].used < maxWeightedPartitions);
-        const expected = sorted.quantile(0.01);
-        assert(table.quantile(0.01) is expected);
-        assert(table.state.nodes[0].used == maxWeightedPartitions);
-        assert(table.quantile(0.01) is expected);
+        const p = reflected ? 0.99 : 0.01;
+        const expected = sorted.quantile(p);
+        foreach (prefill; [false, true])
+        {
+            auto candidate = tryRcWeightedQuantileTableByPartition!a(values[0 .. n], weights[0 .. n]);
+            assert(!candidate.isNull);
+            auto table = candidate.get;
+            assert((table.expansionScale != 0) == (n == m - 1));
+            assert(table.state.nodes[0].used < maxWeightedPartitions);
+            if (prefill)
+            {
+                // Fill the cache from the opposite end so both selected
+                // edges can fall inside the same uncached interval.
+                auto rows = table.state.entries.lightScope;
+                auto nodes = table.state.nodes.lightScope;
+                for (size_t i; nodes[0].used < maxWeightedPartitions; ++i)
+                    findWeightedPartition!(true, true)(rows, nodes, table.state.total,
+                        reflected ? i : n - 1 - i);
+            }
+            assert(table.quantile(p) is expected);
+            if (!prefill && n == m)
+                assert(table.state.nodes[0].used < maxWeightedPartitions);
+            assert(table.quantile(p) is expected);
+            // Previously cached pivots must still describe their original ranks.
+            foreach (i; 1 .. 20)
+                assert(table.quantile(i / 20.0) is sorted.quantile(i / 20.0));
+        }
     }
 }
 
@@ -1326,8 +1360,11 @@ private struct AkinshinPartitionRows(Rows, Nodes)
     // Retain copies of the window edges and nearby rows across the scale
     // and overlap passes. A later lookup may rearrange the underlying rows.
     alias Row = WeightedQuantileEntry!(Element, WeightInterpretation.relative, QuantileAlgo.type7);
-    Row[6] saved;
-    size_t[6] indices;
+    enum rowCapacity = 6;
+    Row[rowCapacity] saved;
+    size_t[rowCapacity] indices;
+    size_t scanBegin, scanEnd, cursor;
+    real massBeforeCursor;
 
     @property size_t length() const { return rows.length; }
     size_t opDollar() const { return length; }
@@ -1355,22 +1392,53 @@ private struct AkinshinPartitionRows(Rows, Nodes)
         return (reflected ? length - hit.end : hit.first) + lo;
     }
 
+    Row rowAt(size_t i, real before)
+    {
+        // Expanded prefixes use power-of-two normalization and an exact
+        // zero low part. Ordinary windows read the inclusive suffix instead.
+        const prefix = before + rows[i].cumulative;
+        return Row(rows[i].value, expansionScale ? prefix * expansionScale : prefix,
+            expansionScale ? 0 : total - before);
+    }
+
     Row remember(size_t i, WeightedPartition!real hit)
     {
         const slot = i % saved.length;
         const mass = rows[hit.first].cumulative;
         const before = hit.before + (i - hit.first) * mass;
         indices[slot] = i + 1;
-        // Expanded prefixes use power-of-two normalization and an exact
-        // zero low part. Ordinary windows read the inclusive suffix instead.
-        const prefix = before + mass;
-        return saved[slot] = Row(rows[hit.first].value,
-            expansionScale ? prefix * expansionScale : prefix,
-            expansionScale ? 0 : total - before);
+        return saved[slot] = rowAt(i, before);
+    }
+
+    void prepareScan(size_t first, size_t last)
+    {
+        import mir.ndslice.sorting : sort;
+        import mir.primitives : DeepElementType;
+        // Include the neighboring boundaries read by the overlap helpers.
+        // A fresh partition during either pass could move uncached rows.
+        scanBegin = first ? first - 1 : first;
+        scanEnd = last < length ? last + 1 : last;
+        const lower = findWeightedPartition!(true, true)(rows, nodes, total, scanBegin);
+        cursor = scanBegin;
+        massBeforeCursor = lower.before + (scanBegin - lower.first) * rows[lower.first].cumulative;
+        if (scanEnd > lower.end)
+            findWeightedPartition!(true, true)(rows, nodes, total, scanEnd - 1, lower.end, lower.through);
+
+        // The two pivots isolate the exact rank interval. Sorting by the
+        // partition comparator preserves every cached pivot and its masses.
+        sort!(weightedEntryLess!(DeepElementType!Rows))(rows[scanBegin .. scanEnd]);
     }
 
     Row opIndex(size_t i)
     {
+        if (i >= scanBegin && i < scanEnd)
+        {
+            // Exact partial sums allow both scan directions and the rewind
+            // between passes without retaining a prefix array.
+            while (cursor < i) massBeforeCursor += rows[cursor++].cumulative;
+            while (cursor > i) massBeforeCursor -= rows[--cursor].cumulative;
+            return rowAt(i, massBeforeCursor);
+        }
         const slot = i % saved.length;
         if (indices[slot] == i + 1) return saved[slot];
         return remember(i, findWeightedPartition!(true, true)(rows, nodes, total, i));
