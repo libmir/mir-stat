@@ -2509,6 +2509,8 @@ workspace and use a symmetric cross-product. For `assumeZeroMean`,
 the kernel operates directly on the input. It uses BLAS for eligible layouts
 when available and falls back to D otherwise. The `online` and `naive`
 algorithms compute each pair independently for every summation policy.
+For centered and assumeZeroMean calculations, a nonfinite sum of products
+triggers a scaled reduction of that pair before normalization.
 Online covariance checks the first nonzero observation of each row for
 underflow risk before accumulating. It may repeat the update with shifted
 or scaled rows for large offsets or overflowing products.
@@ -2902,6 +2904,8 @@ void covarianceInto(CovarianceAlgo covarianceAlgo = CovarianceAlgo.hybrid,
         enum mode = matrixSummation!(summation, typeof(input));
         static if (covarianceAlgo == CovarianceAlgo.online)
             alias pair = onlineMatrixCovariance!(Element!X, mode, typeof(input[0]));
+        else static if (covarianceAlgo == CovarianceAlgo.assumeZeroMean)
+            alias pair = centeredCovariance!(Element!X, mode, typeof(input[0]));
         else
             alias pair = covariance!(Element!X, covarianceAlgo, mode);
         foreach (i; 0 .. input.length!0)
@@ -5795,7 +5799,7 @@ private T onlineMatrixCovariance(T, Summation mode, R)(R x, R y, bool population
 
     const limit = T.min_normal / T.epsilon * x.length;
     if (needsOnlineScaling(x, limit) || needsOnlineScaling(y, limit))
-        return scaledOnlineCovariance!(T, mode)(x, y, population);
+        return scaledCovariance!(T, mode, CovarianceAlgo.online)(x, y, population);
 
     auto moments = CovarianceAccumulator!(T, CovarianceAlgo.online, mode)(x, y);
     const mx = moments.meanLeft;
@@ -5803,7 +5807,7 @@ private T onlineMatrixCovariance(T, Summation mode, R)(R x, R y, bool population
     const value = moments.covariance(population);
     // A finite mean can hide an overflowing delta between opposite extremes.
     if (!isFinite(value) || !isFinite(mx) || !isFinite(my))
-        return scaledOnlineCovariance!(T, mode)(x, y, population);
+        return scaledCovariance!(T, mode, CovarianceAlgo.online)(x, y, population);
 
     const shiftX = needsCovarianceShift(x[0], mx, x.length);
     const shiftY = needsCovarianceShift(y[0], my, y.length);
@@ -5816,14 +5820,20 @@ private T onlineMatrixCovariance(T, Summation mode, R)(R x, R y, bool population
         x.vmap(Shift(shiftX ? x[0] : T(0))), y.vmap(Shift(shiftY ? y[0] : T(0))), population);
 }
 
-private T scaledOnlineCovariance(T, Summation mode, R)(R x, R y, bool population)
+private T scaledCovariance(T, Summation mode, CovarianceAlgo algorithm, R)(R x, R y, bool population)
 {
+    import std.algorithm.comparison: max;
     import std.math: ldexp;
 
-    const ex = rowScaleExponent!(T, false)(x);
-    const ey = rowScaleExponent!(T, false)(y);
-    const value = covariance!(T, CovarianceAlgo.online, mode)(
-        scaledMomentRow!(T, false)(x, ex), scaledMomentRow!(T, false)(y, ey), population);
+    // Scaling to unit magnitude can erase a tiny product before rescaling.
+    // Leave room for the product of two deviations and a size_t count.
+    // Keep each power-of-two divisor normal.
+    enum target = (T.max_exp - int(size_t.sizeof * 8)) / 2 - 3;
+    const ex = max(T.min_exp - 1, rowScaleExponent!(T, false)(x) - target);
+    const ey = max(T.min_exp - 1, rowScaleExponent!(T, false)(y) - target);
+    enum centered = algorithm == CovarianceAlgo.assumeZeroMean;
+    const value = covariance!(T, algorithm, mode)(
+        scaledMomentRow!(T, centered)(x, ex), scaledMomentRow!(T, centered)(y, ey), population);
     // Preserve signed zero. On Ubuntu with LDC 1.43.0, ldexp(0.0, 1023)
     // can return 2^-52.
     if (value == 0)
@@ -5832,16 +5842,23 @@ private T scaledOnlineCovariance(T, Summation mode, R)(R x, R y, bool population
     return ldexp(value, ex + ey);
 }
 
+private T centeredCovariance(T, Summation mode, R)(R x, R y, bool population)
+{
+    import std.math: isFinite;
+    const value = covariance!(T, CovarianceAlgo.assumeZeroMean, mode)(x, y, population);
+    return isFinite(value) ? value :
+        scaledCovariance!(T, mode, CovarianceAlgo.assumeZeroMean)(x, y, population);
+}
+
 private void pairCovarianceInto(Summation summation, X, D)(X x, D dst, bool population)
 {
     import mir.ndslice.internal: LeftOp;
-    import mir.ndslice.topology: map, vmap, zip;
+    import mir.ndslice.topology: vmap;
     import mir.stat.descriptive.univariate: mean;
 
     alias T = Element!X;
     alias Shift = LeftOp!("-", T);
     enum mode = matrixSummation!(summation, X);
-    const divisor = T(x.length!1 - (population ? 0 : 1));
     // Cache each mean on the diagonal and its low part in the first
     // column. Only row zero needs a separate slot where they intersect.
     T firstResidual = 0;
@@ -5862,9 +5879,7 @@ private void pairCovarianceInto(Summation summation, X, D)(X x, D dst, bool popu
         foreach (j; i .. x.length!0)
         {
             auto right = x[j].vmap(Shift(dst[j, j])).vmap(Shift(j ? dst[j, 0] : firstResidual));
-            Summator!(T, mode) products;
-            products.put(left.zip(right).map!"a * b");
-            dst[i, j] = products.sum / divisor;
+            dst[i, j] = centeredCovariance!(T, mode)(left, right, population);
         }
         foreach (j; 0 .. i)
             dst[i, j] = dst[j, i];
@@ -5938,6 +5953,7 @@ private void correlationWithoutWorkspace(CorrelationAlgo algorithm, Summation mo
 // Centered covariance and standardized correlation share the same divisor.
 private void normalizedCrossProduct(X, D)(X x, D dst, bool population)
 {
+    import std.math: isFinite;
     import mir.stat.internal.linearAlgebra.crossproducts: tcrossprodInto;
     import mir.stat.internal.linearAlgebra.types: TrianglePolicy;
 
@@ -5945,7 +5961,8 @@ private void normalizedCrossProduct(X, D)(X x, D dst, bool population)
     const divisor = Element!X(x.length!1 - (population ? 0 : 1));
     foreach (i; 0 .. x.length!0)
         foreach (j; i .. x.length!0)
-            dst[j, i] = dst[i, j] = dst[i, j] / divisor;
+            dst[j, i] = dst[i, j] = isFinite(dst[i, j]) ? dst[i, j] / divisor :
+                scaledCovariance!(Element!X, Summation.fast, CovarianceAlgo.assumeZeroMean)(x[i], x[j], population);
 }
 
 private void fastMatrixInto(bool pearson, X, D, W)(X x, D dst, W work, bool population)
@@ -6072,6 +6089,8 @@ version(mir_stat_test_moment_matrices)
     }
     checkRunningMean(-0x1p-1074, 0, 0x1p-575);
     checkRunningMean(0x1p-500, 0x1p499, 0x1p-576);
+    // Scaling the largest observation to one would lose the first product.
+    checkRunningMean(1, 0x1p499, 0x1p-576);
 
     // The second row's sum of squares rounds to a subnormal, zero or infinity.
     foreach (scale; [0x1.4p-537, 0x1p-540, 0x1p600])
@@ -6082,6 +6101,42 @@ version(mir_stat_test_moment_matrices)
         assert(approxEqual(dst[0, 1], 1.0) && approxEqual(dst[1, 1], 1.0));
         correlationWithWorkspace!(CorrelationAlgo.online)(rows, dst, work);
         assert(approxEqual(dst[1, 0], 1.0) && approxEqual(dst[1, 1], 1.0));
+    }
+}
+
+version(mir_stat_test_moment_matrices)
+@safe unittest
+{
+    import mir.ndslice.slice: sliced;
+
+    // Both the sum of squares and the cross-product overflow, although
+    // the individual products and the normalized results are finite.
+    enum a = 0x1p511;
+    enum b = -0x1p510;
+    immutable double[16] data = [a, -a, a, -a, a, -a, a, -a,
+                                 b, -b, b, -b, b, -b, b, -b];
+    auto x = data[].sliced(2, 8);
+    double[4] output;
+    double[16] scratch;
+    auto dst = output[].sliced(2, 2);
+    auto work = scratch[].sliced(2, 8);
+    foreach (population; [false, true])
+    {
+        const variance = population ? 0x1p1022 : 0x1p1022 / 7 * 8;
+        void check(M)(M m) @safe
+        {
+            assert(m[0, 0] == variance && m[1, 1] == variance / 4);
+            assert(m[0, 1] == -variance / 2 && m[1, 0] == m[0, 1]);
+        }
+        check(covariance(x, population));
+        check(covariance!(Summation.fast)(x, population));
+        check(covariance!(CovarianceAlgo.assumeZeroMean, Summation.fast)(x, population));
+        covarianceInto!(CovarianceAlgo.twoPass, Summation.kbn)(x, dst, population);
+        check(dst);
+        covarianceInto!(CovarianceAlgo.assumeZeroMean)(x, dst, population);
+        check(dst);
+        covarianceWithWorkspace(x, dst, work, population);
+        check(dst);
     }
 }
 
