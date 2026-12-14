@@ -1,6 +1,22 @@
 /++
 This module contains algorithms for multivariate descriptive statistics.
 
+With one matrix, $(LREF covariance) and $(LREF correlation) treat rows as
+variables and columns as observations. Their Into forms compute scalar pairs
+directly in caller storage.
+Floating-point matrix inputs use pairwise summation by default. Select
+`Summation.fast` or call the WithWorkspace forms to enable optional BLAS
+acceleration for hybrid, twoPass and algorithms that assume centered inputs.
+For hybrid and twoPass, the WithWorkspace forms center each row in scratch
+storage and scale it to unit length for correlation.
+The centered covariance paths subtract the mean of the centered values
+when a large offset could hide part of the row mean.
+Hybrid and twoPass correlation rescale and shift individual rows when
+their squared deviations risk underflow or overflow, or when a large
+offset limits the precision of the mean.
+For matrices, online reductions can revisit a pair of rows to recover
+precision lost to large offsets or to rescale extreme values.
+
 Weighted paired observations use $(LREF weightedCovariance),
 $(LREF weightedCorrelation), $(LREF WCovarianceAccumulator), and
 $(LREF WCorrelationAccumulator). Pass the two observation inputs first, followed
@@ -2481,7 +2497,25 @@ unittest
 }
 
 /++
-Calculates the covariance of the inputs.
+Compute the covariance of two ranges or the covariance matrix of the rows of `x`.
+
+For matrix input, each row is a variable and each column is an observation.
+Sample covariance requires at least two observations and population covariance at least one.
+Pass the algorithm before the summation policy or pass just the policy for
+`hybrid`. The default, `Summation.appropriate`, selects pairwise summation
+for floating-point rows even when BLAS is available.
+With `Summation.fast`, `hybrid` and `twoPass` center rows in an input-shaped
+workspace and use a symmetric cross-product. For `assumeZeroMean`,
+the kernel operates directly on the input. It uses BLAS for eligible layouts
+when available and falls back to D otherwise. The `online` and `naive`
+algorithms compute each pair independently for every summation policy.
+For centered and assumeZeroMean calculations, a nonfinite sum of products
+triggers a scaled reduction of that pair before normalization.
+Online covariance checks the first nonzero observation of each row for
+underflow risk before accumulating. It may repeat the update with shifted
+or scaled rows for large offsets or overflowing products.
+Use `covarianceInto` for scalar reductions or `covarianceWithWorkspace` to
+reuse caller-owned storage for the fast path.
 
 If `x` and `y` are both slices or convertible to slices, then they must be
 one-dimensional.
@@ -2503,11 +2537,16 @@ original unscaled data. Inputs must have mean zero over the complete dataset;
 this assumption is not validated.
 
 Params:
-    F = controls type of output
-    covarianceAlgo = algorithm for calculating covariance (default: CovarianceAlgo.hybrid)
+    F = Output type for two ranges.
+    covarianceAlgo = Algorithm for each pair (default: CovarianceAlgo.hybrid)
     summation = algorithm for calculating sums (default: Summation.appropriate)
+    x = First range or a real floating-point matrix.
+    y = Second range of the same length for scalar covariance.
+    isPopulation = Use population normalization. The default is sample normalization.
+
 Returns:
-    The covariance of the inputs
+    A scalar for two ranges. For a matrix, a GC-owned square ndslice with the
+    input element type and one row and column per variable.
 +/
 template covariance(F,
                     CovarianceAlgo covarianceAlgo = CovarianceAlgo.hybrid,
@@ -2556,6 +2595,33 @@ template covariance(
         alias F = typeof(return);
         return .covariance!(F, covarianceAlgo, summation)(x.move, y.move, isPopulation);
     }
+
+    /++
+    Params:
+        x = Real floating-point matrix with variables in rows and observations in columns.
+        isPopulation = Use population normalization instead of the default sample normalization.
+
+    Returns:
+        A dense square matrix with the input element type and one row per variable.
+    +/
+    auto covariance(X)(scope auto ref X x, bool isPopulation = false)
+        if (matrix!X)
+    {
+        import mir.stat.internal.linearAlgebra.allocation: Allocation, allocate;
+        auto input = x.asView;
+        enum mode = matrixSummation!(summation, typeof(input));
+        int allocator;
+        auto dst = allocate!(Allocation.gc, Element!X, 2)(allocator, [input.length!0, input.length!0]);
+        static if (mode == Summation.fast &&
+            (covarianceAlgo == CovarianceAlgo.hybrid || covarianceAlgo == CovarianceAlgo.twoPass))
+        {
+            auto work = allocate!(Allocation.gc, Element!X, 2)(allocator, input.shape);
+            covarianceWithWorkspace!covarianceAlgo(input, dst, work, isPopulation);
+        }
+        else
+            covarianceWithoutWorkspace!(covarianceAlgo, mode)(input, dst, isPopulation);
+        return dst;
+    }
 }
 
 /// ditto
@@ -2568,6 +2634,33 @@ template covariance(F, string covarianceAlgo, string summation = "appropriate")
 template covariance(string covarianceAlgo, string summation = "appropriate")
 {
     mixin("alias covariance = .covariance!(CovarianceAlgo." ~ covarianceAlgo ~ ", Summation." ~ summation ~ ");");
+}
+
+/// ditto
+auto covariance(Summation summation, X)(scope auto ref X x, bool isPopulation = false)
+    if (matrix!X)
+{
+    return covariance!(CovarianceAlgo.hybrid, summation)(x, isPopulation);
+}
+
+/// Pass one matrix to compute the covariance of every pair of rows.
+version(mir_stat_test)
+@safe unittest
+{
+    import mir.math.common: approxEqual;
+    import mir.math.sum: Summation;
+    import mir.ndslice.slice: sliced;
+    double[6] data = [1, 2, 3, 3, 2, 1];
+    auto x = data[].sliced(2, 3);
+    auto result = covariance(x); // Pairwise summation
+    assert(result.shape == [2, 2]);
+    assert(result[0, 1] < -0.999999 && result[1, 0] == result[0, 1]);
+
+    auto fast = covariance!(Summation.fast)(x); // Uses BLAS when available
+    assert(approxEqual(fast[0, 1], -1.0));
+
+    auto online = covariance!(CovarianceAlgo.online, Summation.kbn)(x);
+    assert(approxEqual(online[0, 1], -1.0));
 }
 
 /++
@@ -2778,6 +2871,86 @@ unittest
     x.covariance(y).shouldApprox == -5.5 / 11;
 }
 
+/++
+Write pairwise covariance into caller storage using scalar reductions.
+Even `Summation.fast` uses scalar reductions here. Use `covarianceWithWorkspace`
+for optional BLAS acceleration.
+For hybrid and twoPass, dst caches row means and any centering corrections.
+Sample covariance requires at least two observations, population covariance at least one.
+
+Params:
+    covarianceAlgo = Algorithm for each pair, hybrid by default. assumeZeroMean requires centered rows.
+    summation = Reduction policy for each pair, appropriate by default.
+    x = Real floating-point matrix with variables in rows and observations in columns.
+    dst = Writable square matrix of the input element type with one row per variable.
+        Both triangles are overwritten. Entries must be disjoint from each other and x.
+    isPopulation = Use population normalization. The default uses sample normalization.
+
+Returns:
+    void. The result is written to dst without allocating a matrix or workspace.
++/
+void covarianceInto(CovarianceAlgo covarianceAlgo = CovarianceAlgo.hybrid,
+    Summation summation = Summation.appropriate, X, D)(
+    scope auto ref X x, scope auto ref D dst, bool isPopulation = false)
+    if (matrixOutput!(X, D))
+{
+    auto input = x.asView;
+    auto output = dst.asView;
+    checkMatrixShape(input, output, isPopulation ? 1 : 2);
+    static if (covarianceAlgo == CovarianceAlgo.hybrid || covarianceAlgo == CovarianceAlgo.twoPass)
+        pairCovarianceInto!summation(input, output, isPopulation);
+    else
+    {
+        enum mode = matrixSummation!(summation, typeof(input));
+        static if (covarianceAlgo == CovarianceAlgo.online)
+            alias pair = onlineMatrixCovariance!(Element!X, mode, typeof(input[0]));
+        else static if (covarianceAlgo == CovarianceAlgo.assumeZeroMean)
+            alias pair = centeredCovariance!(Element!X, mode, typeof(input[0]));
+        else
+            alias pair = covariance!(Element!X, covarianceAlgo, mode);
+        foreach (i; 0 .. input.length!0)
+            foreach (j; i .. input.length!0)
+                output[i, j] = output[j, i] = pair(input[i], input[j], isPopulation);
+    }
+}
+
+/// ditto
+void covarianceInto(Summation summation, X, D)(
+    scope auto ref X x, scope auto ref D dst, bool isPopulation = false)
+    if (matrixOutput!(X, D))
+{
+    covarianceInto!(CovarianceAlgo.hybrid, summation)(x, dst, isPopulation);
+}
+
+/++
+Compute covariance with fast summation and caller-owned workspace.
+The online and naive algorithms use scalar reductions. Other algorithms use
+BLAS for eligible layouts when available. Reduction order may vary.
+Sample covariance requires at least two observations, population covariance at least one.
+
+Params:
+    covarianceAlgo = Algorithm for each pair, hybrid by default. assumeZeroMean requires centered rows.
+    x = Real floating-point matrix with variables in rows and observations in columns.
+    dst = Writable square matrix of the input element type with one row per variable.
+        Both triangles are overwritten.
+    work = Writable scratch matrix matching the shape and element type of x.
+        All writable entries must be mutually disjoint and disjoint from x.
+    isPopulation = Use population normalization. The default uses sample normalization.
+
+Returns:
+    void. The result is written to dst. Hybrid and twoPass store centered
+    rows in work. Other algorithms leave work untouched.
++/
+void covarianceWithWorkspace(CovarianceAlgo covarianceAlgo = CovarianceAlgo.hybrid, X, D, W)(
+    scope auto ref X x, scope auto ref D dst, scope auto ref W work, bool isPopulation = false)
+    if (matrixOutput!(X, D) && matrixOutput!(X, W))
+{
+    assert(work.asView.shape == x.asView.shape, "Workspace must have the input shape");
+    static if (covarianceAlgo == CovarianceAlgo.hybrid || covarianceAlgo == CovarianceAlgo.twoPass)
+        fastMatrixInto!false(x.asView, dst.asView, work.asView, isPopulation);
+    else
+        covarianceWithoutWorkspace!(covarianceAlgo, Summation.fast)(x.asView, dst.asView, isPopulation);
+}
 
 /++
 Correlation algorithms.
@@ -5025,7 +5198,22 @@ unittest
 }
 
 /++
-Calculates the correlation of the inputs.
+Compute the Pearson correlation of two ranges or the correlation matrix of the rows of `x`.
+
+For matrix input, each row is a variable and each column is an observation.
+At least two observations and positive variance in every row are required.
+Pass the algorithm before the summation policy or pass just the policy for
+`hybrid`. The default, `Summation.appropriate`, selects pairwise summation
+for floating-point rows even when BLAS is available.
+With `Summation.fast`, `hybrid` and `twoPass` center rows in an input-shaped
+workspace and use a symmetric cross-product. For `assumeZeroMean` or `assumeStandardized`,
+the kernel operates directly on the input. It uses BLAS for eligible layouts
+when available and falls back to D otherwise. The `online` and `naive`
+algorithms compute each pair independently for every summation policy.
+Online correlation may repeat the update with shifted or scaled observations
+when large offsets or extreme magnitudes threaten precision.
+Use `correlationInto` for scalar reductions or `correlationWithWorkspace` to
+reuse caller-owned storage for the fast path.
 
 If `x` and `y` are both slices or convertible to slices, then they must be
 one-dimensional.
@@ -5035,20 +5223,25 @@ require forward ranges because they traverse the observations twice. The default
 algorithm is hybrid. Use the online algorithm for single-pass sources such as
 file or stream ranges. Arrays and slices continue to use their dedicated paths.
 
-With assumeStandardized, inputs must already have mean zero and unit standard
+With assumeZeroMean, inputs must already be centered. With
+assumeStandardized, inputs must already have mean zero and unit standard
 deviation over the complete dataset. Select the input z-score convention with
 inputStandardization; the default matches zscore's sample convention. Both
 inputs must use the same convention, and at least two observations are required.
 The function does not standardize or validate the input values.
 
 Params:
-    F = controls type of output
-    correlationAlgo = algorithm for calculating correlation (default: CorrelationAlgo.hybrid)
+    F = Output type for two ranges.
+    correlationAlgo = Algorithm for each pair (default: CorrelationAlgo.hybrid)
     summation = algorithm for calculating sums (default: Summation.appropriate)
     inputStandardization = sample or population z-scores for assumeStandardized;
         other algorithms use the default only
+    x = First range or a real floating-point matrix.
+    y = Second range of the same length for scalar correlation.
+
 Returns:
-    The correlation of the inputs
+    A scalar for two ranges. For a matrix, a GC-owned square ndslice with the
+    input element type and one row and column per variable.
 +/
 template correlation(F,
                      CorrelationAlgo correlationAlgo = CorrelationAlgo.hybrid,
@@ -5106,6 +5299,32 @@ template correlation(
         alias F = typeof(return);
         return .correlation!(F, correlationAlgo, summation, inputStandardization)(x.move, y.move);
     }
+
+    /++
+    Params:
+        x = Real floating-point matrix with variables in rows and observations in columns.
+
+    Returns:
+        A dense square matrix with the input element type and one row per variable.
+    +/
+    auto correlation(X)(scope auto ref X x)
+        if (matrix!X)
+    {
+        import mir.stat.internal.linearAlgebra.allocation: Allocation, allocate;
+        auto input = x.asView;
+        enum mode = matrixSummation!(summation, typeof(input));
+        int allocator;
+        auto dst = allocate!(Allocation.gc, Element!X, 2)(allocator, [input.length!0, input.length!0]);
+        static if (mode == Summation.fast &&
+            (correlationAlgo == CorrelationAlgo.hybrid || correlationAlgo == CorrelationAlgo.twoPass))
+        {
+            auto work = allocate!(Allocation.gc, Element!X, 2)(allocator, input.shape);
+            correlationWithWorkspace!correlationAlgo(input, dst, work);
+        }
+        else
+            correlationWithoutWorkspace!(correlationAlgo, mode, inputStandardization)(input, dst);
+        return dst;
+    }
 }
 
 /// ditto
@@ -5120,6 +5339,33 @@ template correlation(string correlationAlgo, string summation = "appropriate",
     InputStandardization inputStandardization = InputStandardization.sample)
 {
     mixin("alias correlation = .correlation!(CorrelationAlgo." ~ correlationAlgo ~ ", Summation." ~ summation ~ ", inputStandardization);");
+}
+
+/// ditto
+auto correlation(Summation summation, X)(scope auto ref X x)
+    if (matrix!X)
+{
+    return correlation!(CorrelationAlgo.hybrid, summation)(x);
+}
+
+/// Pass one matrix to compute the Pearson correlation of every pair of rows.
+version(mir_stat_test)
+@safe unittest
+{
+    import mir.math.common: approxEqual;
+    import mir.math.sum: Summation;
+    import mir.ndslice.slice: sliced;
+    double[6] data = [1, 2, 3, 3, 2, 1];
+    auto x = data[].sliced(2, 3);
+    auto result = correlation(x); // Pairwise summation
+    assert(result.shape == [2, 2]);
+    assert(result[0, 1] < -0.999999 && result[1, 0] == result[0, 1]);
+
+    auto fast = correlation!(Summation.fast)(x); // Uses BLAS when available
+    assert(approxEqual(fast[0, 1], -1.0));
+
+    auto online = correlation!(CorrelationAlgo.online, Summation.kbn)(x);
+    assert(approxEqual(online[0, 1], -1.0));
 }
 
 /++
@@ -5301,6 +5547,869 @@ unittest
     y[] = b;
 
     x.correlation(y).shouldApprox == -0.0623684;
+}
+
+/++
+Write pairwise Pearson correlation into caller storage using scalar reductions.
+Even `Summation.fast` uses scalar reductions here. Use `correlationWithWorkspace`
+for optional BLAS acceleration.
+At least two observations and positive variance in every row are required.
+
+Params:
+    correlationAlgo = Algorithm for each pair, hybrid by default. assumeZeroMean requires centered rows.
+    summation = Reduction policy for each pair, appropriate by default.
+    inputStandardization = For assumeStandardized, supply sample (default) or population z-scores.
+    x = Real floating-point matrix with variables in rows and observations in columns.
+    dst = Writable square matrix of the input element type with one row per variable.
+        Both triangles are overwritten. Entries must be disjoint from each other and x.
+
+Returns:
+    void. The result is written to dst without allocating a matrix or workspace.
++/
+void correlationInto(CorrelationAlgo correlationAlgo = CorrelationAlgo.hybrid,
+    Summation summation = Summation.appropriate,
+    InputStandardization inputStandardization = InputStandardization.sample, X, D)(
+    scope auto ref X x, scope auto ref D dst)
+    if (matrixOutput!(X, D) && (correlationAlgo == CorrelationAlgo.assumeStandardized ||
+        inputStandardization == InputStandardization.sample))
+{
+    auto input = x.asView;
+    auto output = dst.asView;
+    enum mode = matrixSummation!(summation, typeof(input));
+    checkMatrixShape(input, output, 2);
+    foreach (i; 0 .. input.length!0)
+        foreach (j; i .. input.length!0)
+        {
+            static if (correlationAlgo == CorrelationAlgo.hybrid || correlationAlgo == CorrelationAlgo.twoPass ||
+                correlationAlgo == CorrelationAlgo.assumeZeroMean)
+                auto value = matrixCorrelation!(Element!X, mode, correlationAlgo)(input[i], input[j]);
+            else static if (correlationAlgo == CorrelationAlgo.online)
+                auto value = onlineMatrixCorrelation!(Element!X, mode)(input[i], input[j]);
+            else
+                auto value = correlation!(Element!X, correlationAlgo, mode, inputStandardization)(input[i], input[j]);
+            output[i, j] = output[j, i] = value;
+        }
+}
+
+/// ditto
+void correlationInto(Summation summation, X, D)(scope auto ref X x, scope auto ref D dst)
+    if (matrixOutput!(X, D))
+{
+    correlationInto!(CorrelationAlgo.hybrid, summation)(x, dst);
+}
+
+/++
+Compute Pearson correlation with fast summation and caller-owned workspace.
+The online and naive algorithms use scalar reductions. Other algorithms use
+BLAS for eligible layouts when available. Reduction order may vary.
+At least two observations and positive variance in every row are required.
+
+Params:
+    correlationAlgo = Algorithm for each pair, hybrid by default. assumeZeroMean requires centered rows.
+    inputStandardization = For assumeStandardized, supply sample (default) or population z-scores.
+    x = Real floating-point matrix with variables in rows and observations in columns.
+    dst = Writable square matrix of the input element type with one row per variable.
+        Both triangles are overwritten.
+    work = Writable scratch matrix matching the shape and element type of x.
+        All writable entries must be mutually disjoint and disjoint from x.
+
+Returns:
+    void. The result is written to dst. Hybrid and twoPass center each row
+    in work and divide by the square root of its centered sum of squares.
+    Other algorithms leave work untouched.
++/
+void correlationWithWorkspace(CorrelationAlgo correlationAlgo = CorrelationAlgo.hybrid,
+    InputStandardization inputStandardization = InputStandardization.sample, X, D, W)(
+    scope auto ref X x, scope auto ref D dst, scope auto ref W work)
+    if (matrixOutput!(X, D) && matrixOutput!(X, W) &&
+        (correlationAlgo == CorrelationAlgo.assumeStandardized || inputStandardization == InputStandardization.sample))
+{
+    assert(work.asView.shape == x.asView.shape, "Workspace must have the input shape");
+    static if (correlationAlgo == CorrelationAlgo.hybrid || correlationAlgo == CorrelationAlgo.twoPass)
+        fastMatrixInto!true(x.asView, dst.asView, work.asView, false);
+    else
+        correlationWithoutWorkspace!(correlationAlgo, Summation.fast, inputStandardization)(x.asView, dst.asView);
+}
+
+private import mir.stat.internal.linearAlgebra.types: matrix, Element, asView;
+
+private template matrixSummation(Summation summation, X)
+{
+    import mir.math.sum: ResolveSummationType;
+    enum matrixSummation = ResolveSummationType!(summation, typeof(X.init[0]), Element!X);
+}
+
+private enum matrixOutput(X, D) = matrix!X && matrix!D && is(Element!X == Element!D) &&
+    __traits(compiles, { D dst; dst.asView[0, 0] = Element!X(0); });
+
+private void checkMatrixShape(X, D)(X x, D dst, size_t minimum)
+{
+    assert(x.length!1 >= minimum, "Insufficient observations");
+    assert(dst.length!0 == x.length!0 && dst.length!1 == x.length!0,
+        "Output must be square with one row per variable");
+}
+
+// Zero can mean underflowed squares. Overflow can also produce NaN.
+private bool squaresInRange(T)(T squares, size_t n)
+{
+    return squares >= T.min_normal * n && squares <= T.max;
+}
+
+private bool needsCorrelationScaling(T)(T center, T squares, size_t n)
+{
+    import mir.math.common: sqrt;
+    import std.math: abs;
+
+    if (!squaresInRange(squares, n))
+        return true;
+    // A rounding error in the mean contributes its square to the mean
+    // squared deviation. Shift the origin if that can cost more than
+    // one relative epsilon of the spread.
+    return abs(center) * sqrt(T.epsilon) > sqrt(squares / n);
+}
+
+// Scale before centering so even a subnormal mean can be recovered.
+// A power of two preserves the spacing of nearby observations.
+private int rowScaleExponent(T, bool correlation, R)(R row)
+{
+    import std.math: abs, frexp;
+
+    T maximum = 0;
+    foreach (value; row)
+        if (abs(value) > maximum)
+            maximum = abs(value);
+    static if (correlation)
+        assert(maximum > 0 && maximum <= T.max, "Correlation requires positive finite spread");
+    else if (maximum == 0 || maximum > T.max)
+        return 0;
+    int exponent;
+    frexp(maximum, exponent);
+    return exponent - 1;
+}
+
+private auto scaledMomentRow(T, bool zeroMean, R)(return scope R row, int exponent)
+{
+    import mir.ndslice.internal: LeftOp;
+    import mir.ndslice.topology: vmap;
+    import std.math: ldexp;
+
+    const scale = ldexp(T(1), exponent);
+    auto scaled = row.vmap(LeftOp!("/", T)(scale));
+    static if (zeroMean)
+        return scaled;
+    else
+        return scaled.vmap(LeftOp!("-", T)(row[0] / scale));
+}
+
+private auto scaledCorrelationRow(T, bool zeroMean = false, R)(return scope R row)
+{
+    return scaledMomentRow!(T, zeroMean)(row, rowScaleExponent!(T, true)(row));
+}
+
+private T matrixCorrelation(T, Summation mode, CorrelationAlgo algorithm, R)(R x, R y)
+{
+    auto moments = CorrelationAccumulator!(T, algorithm, mode)(x, y);
+    const scaleX = needsCorrelationScaling(moments.meanLeft, moments.centeredSumOfSquaresLeft, x.length);
+    const scaleY = needsCorrelationScaling(moments.meanRight, moments.centeredSumOfSquaresRight, y.length);
+    alias retry = correlation!(T, algorithm, mode);
+    alias scale = scaledCorrelationRow!(T, algorithm == CorrelationAlgo.assumeZeroMean, R);
+    if (scaleX)
+    {
+        auto scaledX = scale(x);
+        if (scaleY)
+            return retry(scaledX, scale(y));
+        return retry(scaledX, y);
+    }
+    if (scaleY)
+        return retry(x, scale(y));
+    return moments.correlation;
+}
+
+private T onlineMatrixCorrelation(T, Summation mode, R)(R x, R y)
+{
+    import std.math: abs;
+
+    // Keep the retry out of line so LDC can inline the ordinary fast path
+    // into the row-pair loop without duplicating the fallback.
+    version (LDC)
+        static if (mode == Summation.fast)
+            pragma(inline, true);
+
+    auto moments = CorrelationAccumulator!(T, CorrelationAlgo.online, mode)(x, y);
+    const xx = moments.centeredSumOfSquaresLeft;
+    const yy = moments.centeredSumOfSquaresRight;
+    // Check before accessing correlation, which requires positive sums of squares.
+    if (!squaresInRange(xx, x.length) || !squaresInRange(yy, x.length))
+        return retryOnlineCorrelation!(T, mode)(x, y, true);
+
+    // Compare epsilon * mean^2 with the mean squared deviation using
+    // the existing sums. Retry on equality because both products can
+    // overflow to infinity. Allow a few ulps near perfect correlation.
+    const sx = moments.sumLeft;
+    const sy = moments.sumRight;
+    const value = moments.correlation;
+    if (xx * x.length <= (sx * T.epsilon) * sx ||
+        yy * x.length <= (sy * T.epsilon) * sy || abs(value) > 1 + 8 * T.epsilon)
+        return retryOnlineCorrelation!(T, mode)(x, y, false);
+    return value;
+}
+
+private T retryOnlineCorrelation(T, Summation mode, R)(R x, R y, bool scale)
+{
+    import mir.ndslice.internal: LeftOp;
+    import mir.ndslice.topology: vmap;
+
+    version (LDC)
+        pragma(inline, false);
+    alias retry = correlation!(T, CorrelationAlgo.online, mode);
+    if (scale)
+        return retry(scaledCorrelationRow!T(x), scaledCorrelationRow!T(y));
+    alias Shift = LeftOp!("-", T);
+    return retry(x.vmap(Shift(x[0])), y.vmap(Shift(y[0])));
+}
+
+// The first absolute deviation bounds the centered row norm from below.
+// Use the same offset test as correlation, conservatively substituting
+// that bound to avoid a separate sum of squares.
+private bool needsCovarianceShift(T)(T first, T center, size_t n)
+{
+    import mir.math.common: sqrt;
+    import std.math: abs;
+    return abs(first - center) < abs(center) * sqrt(T.epsilon * n);
+}
+
+// A later observation can mask an underflowing running mean. Check the
+// first nonzero value before updating, allowing for a shift that leaves
+// only one spacing between adjacent observations to divide by the count.
+private bool needsOnlineScaling(T, R)(R row, T limit)
+{
+    import std.math: abs;
+
+    foreach (value; row)
+        if (value != 0)
+            return abs(value) < limit;
+    return false;
+}
+
+private T onlineMatrixCovariance(T, Summation mode, R)(R x, R y, bool population)
+{
+    import mir.ndslice.internal: LeftOp;
+    import mir.ndslice.topology: vmap;
+    import std.math: isFinite;
+
+    const limit = T.min_normal / T.epsilon * x.length;
+    if (needsOnlineScaling(x, limit) || needsOnlineScaling(y, limit))
+        return scaledCovariance!(T, mode, CovarianceAlgo.online)(x, y, population);
+
+    auto moments = CovarianceAccumulator!(T, CovarianceAlgo.online, mode)(x, y);
+    const mx = moments.meanLeft;
+    const my = moments.meanRight;
+    const value = moments.covariance(population);
+    // A finite mean can hide an overflowing delta between opposite extremes.
+    if (!isFinite(value) || !isFinite(mx) || !isFinite(my))
+        return scaledCovariance!(T, mode, CovarianceAlgo.online)(x, y, population);
+
+    const shiftX = needsCovarianceShift(x[0], mx, x.length);
+    const shiftY = needsCovarianceShift(y[0], my, y.length);
+    if (!shiftX && !shiftY)
+        return value;
+
+    // Only shift affected rows. Subtracting opposite extremes can overflow.
+    alias Shift = LeftOp!("-", T);
+    return covariance!(T, CovarianceAlgo.online, mode)(
+        x.vmap(Shift(shiftX ? x[0] : T(0))), y.vmap(Shift(shiftY ? y[0] : T(0))), population);
+}
+
+private T scaledCovariance(T, Summation mode, CovarianceAlgo algorithm, R)(R x, R y, bool population)
+{
+    import std.algorithm.comparison: max;
+    import std.math: ldexp;
+
+    // Scaling to unit magnitude can erase a tiny product before rescaling.
+    // Leave room for the product of two deviations and a size_t count.
+    // Keep each power-of-two divisor normal.
+    enum target = (T.max_exp - int(size_t.sizeof * 8)) / 2 - 3;
+    const ex = max(T.min_exp - 1, rowScaleExponent!(T, false)(x) - target);
+    const ey = max(T.min_exp - 1, rowScaleExponent!(T, false)(y) - target);
+    enum centered = algorithm == CovarianceAlgo.assumeZeroMean;
+    const value = covariance!(T, algorithm, mode)(
+        scaledMomentRow!(T, centered)(x, ex), scaledMomentRow!(T, centered)(y, ey), population);
+    // Preserve signed zero. On Ubuntu with LDC 1.43.0, ldexp(0.0, 1023)
+    // can return 2^-52.
+    if (value == 0)
+        return value;
+    // Restore both units at once. Either scale alone could overflow the result.
+    return ldexp(value, ex + ey);
+}
+
+private T centeredCovariance(T, Summation mode, R)(R x, R y, bool population)
+{
+    import std.math: isFinite;
+    const value = covariance!(T, CovarianceAlgo.assumeZeroMean, mode)(x, y, population);
+    return isFinite(value) ? value :
+        scaledCovariance!(T, mode, CovarianceAlgo.assumeZeroMean)(x, y, population);
+}
+
+private void pairCovarianceInto(Summation summation, X, D)(X x, D dst, bool population)
+{
+    import mir.ndslice.internal: LeftOp;
+    import mir.ndslice.topology: vmap;
+    import mir.stat.descriptive.univariate: mean;
+
+    alias T = Element!X;
+    alias Shift = LeftOp!("-", T);
+    enum mode = matrixSummation!(summation, X);
+    // Cache each mean on the diagonal and its low part in the first
+    // column. Only row zero needs a separate slot where they intersect.
+    T firstResidual = 0;
+    foreach (i; 0 .. x.length!0)
+    {
+        const center = mean!(T, mode)(x[i]);
+        const residual = needsCovarianceShift(x[i, 0], center, x.length!1)
+            ? mean!(T, mode)(x[i].vmap(Shift(center))) : T(0);
+        dst[i, i] = center;
+        if (i)
+            dst[i, 0] = residual;
+        else
+            firstResidual = residual;
+    }
+    foreach (i; 0 .. x.length!0)
+    {
+        auto left = x[i].vmap(Shift(dst[i, i])).vmap(Shift(i ? dst[i, 0] : firstResidual));
+        foreach (j; i .. x.length!0)
+        {
+            auto right = x[j].vmap(Shift(dst[j, j])).vmap(Shift(j ? dst[j, 0] : firstResidual));
+            dst[i, j] = centeredCovariance!(T, mode)(left, right, population);
+        }
+        foreach (j; 0 .. i)
+            dst[i, j] = dst[j, i];
+    }
+}
+
+private void normalizeCorrelationRow(T, bool retry = true, R, W)(R row, W work)
+{
+    import mir.math.common: sqrt;
+    import mir.stat.descriptive.univariate: VarianceAccumulator, VarianceAlgo;
+
+    auto moments = VarianceAccumulator!(T, VarianceAlgo.hybrid, Summation.fast)(row);
+    const squares = moments.centeredSumOfSquares;
+    const center = moments.mean;
+    static if (retry)
+        if (needsCorrelationScaling(center, squares, row.length))
+            return normalizeCorrelationRow!(T, false)(scaledCorrelationRow!T(row), work);
+    const norm = sqrt(squares);
+    assert(norm > 0, "Correlation requires positive variance");
+    foreach (k; 0 .. row.length)
+        work[k] = (row[k] - center) / norm;
+}
+
+private void covarianceWithoutWorkspace(CovarianceAlgo algorithm, Summation mode, X, D)(
+    X x, D dst, bool population)
+{
+    static if (mode == Summation.fast && algorithm == CovarianceAlgo.assumeZeroMean)
+    {
+        checkMatrixShape(x, dst, population ? 1 : 2);
+        normalizedCrossProduct(x, dst, population);
+    }
+    else
+        covarianceInto!(algorithm, mode)(x, dst, population);
+}
+
+private void correlationWithoutWorkspace(CorrelationAlgo algorithm, Summation mode,
+    InputStandardization standardization, X, D)(X x, D dst)
+{
+    static if (mode == Summation.fast && algorithm == CorrelationAlgo.assumeStandardized)
+    {
+        checkMatrixShape(x, dst, 2);
+        normalizedCrossProduct(x, dst, standardization == InputStandardization.population);
+    }
+    else static if (mode == Summation.fast && algorithm == CorrelationAlgo.assumeZeroMean)
+    {
+        import mir.math.common: sqrt;
+        import mir.stat.internal.linearAlgebra.crossproducts: tcrossprodInto;
+        import mir.stat.internal.linearAlgebra.types: TrianglePolicy;
+
+        checkMatrixShape(x, dst, 2);
+        tcrossprodInto!(TrianglePolicy.upper)(x, dst);
+        // Keep the row norms on the diagonal until their last use. If
+        // squaring lost range, retry with scaled rows and no translation.
+        foreach (i; 0 .. x.length!0)
+        {
+            if (needsCorrelationScaling(Element!X(0), dst[i, i], x.length!1))
+                return correlationInto!(algorithm, mode)(x, dst);
+            dst[i, i] = sqrt(dst[i, i]);
+        }
+        foreach (i; 0 .. x.length!0)
+        {
+            foreach (j; i + 1 .. x.length!0)
+                dst[j, i] = dst[i, j] = dst[i, j] / (dst[i, i] * dst[j, j]);
+            dst[i, i] = 1;
+        }
+    }
+    else
+        correlationInto!(algorithm, mode, standardization)(x, dst);
+}
+
+// Centered covariance and standardized correlation share the same divisor.
+private void normalizedCrossProduct(X, D)(X x, D dst, bool population)
+{
+    import std.math: isFinite;
+    import mir.stat.internal.linearAlgebra.crossproducts: tcrossprodInto;
+    import mir.stat.internal.linearAlgebra.types: TrianglePolicy;
+
+    tcrossprodInto!(TrianglePolicy.upper)(x, dst);
+    const divisor = Element!X(x.length!1 - (population ? 0 : 1));
+    foreach (i; 0 .. x.length!0)
+        foreach (j; i .. x.length!0)
+            dst[j, i] = dst[i, j] = isFinite(dst[i, j]) ? dst[i, j] / divisor :
+                scaledCovariance!(Element!X, Summation.fast, CovarianceAlgo.assumeZeroMean)(x[i], x[j], population);
+}
+
+private void fastMatrixInto(bool pearson, X, D, W)(X x, D dst, W work, bool population)
+{
+    import mir.stat.descriptive.univariate: mean;
+    import mir.stat.internal.linearAlgebra.crossproducts: tcrossprodInto;
+
+    checkMatrixShape(x, dst, population ? 1 : 2);
+    alias T = Element!X;
+    foreach (i; 0 .. x.length!0)
+    {
+        static if (pearson)
+            normalizeCorrelationRow!T(x[i], work[i]);
+        else
+        {
+            const center = mean!(T, Summation.fast)(x[i]);
+            foreach (k; 0 .. x.length!1)
+                work[i, k] = x[i, k] - center;
+            if (needsCovarianceShift(x[i, 0], center, x.length!1))
+            {
+                const residual = mean!(T, Summation.fast)(work[i]);
+                foreach (k; 0 .. x.length!1)
+                    work[i, k] -= residual;
+            }
+        }
+    }
+    static if (pearson)
+        tcrossprodInto(work, dst);
+    else
+        normalizedCrossProduct(work, dst, population);
+}
+
+version(mir_stat_test) version = mir_stat_test_moment_matrices;
+version(mir_stat_test_blas) version = mir_stat_test_moment_matrices;
+
+version(mir_stat_test_moment_matrices)
+@safe unittest
+{
+    import mir.math.common: approxEqual;
+    import mir.ndslice.slice: sliced;
+
+    // The running mean of the offset row rounds to its first observation.
+    enum a = 0x1p53;
+    immutable double[4] left = [a, a + 2, 0, 1];
+    immutable double[4] right = [0, 1, a, a + 2];
+    foreach (x; [left[].sliced(2, 2), right[].sliced(2, 2)])
+    {
+        static foreach (policy; [Summation.pairwise, Summation.fast])
+        {{
+            auto c = covariance!(CovarianceAlgo.online, policy)(x);
+            assert(c[0, 1] == 1 && c[1, 0] == 1 && c[0, 0] + c[1, 1] == 2.5);
+            auto r = correlation!(CorrelationAlgo.online, policy)(x);
+            assert(approxEqual(r[0, 1], 1.0) && r[1, 0] == r[0, 1]);
+        }}
+    }
+
+    // Rounding in the running mean can also push a result just above one.
+    enum b = 0x1p27;
+    immutable double[6] data = [0, 1, 3, b, b + 2, b + 6];
+    assert(approxEqual(correlation!"online"(data[].sliced(2, 3))[0, 1], 1.0, 1e-14, 1e-14));
+}
+
+version(mir_stat_test_moment_matrices)
+@safe @nogc unittest
+{
+    import mir.math.common: approxEqual, sqrt;
+    import mir.ndslice.slice: sliced;
+
+    // The squared deviations fit, but multiplying their sum by four
+    // overflows. Repeat the offset row last to exercise both pair orders.
+    void check(T)(T a, T delta) @safe @nogc
+    {
+        T[16] data = [a, a + delta, a, a, 0, 1, 0, 0,
+                      0, 1, 1, 0, a, a + delta, a, a];
+        T[16] result;
+        auto x = data[].sliced(4, 4);
+        auto dst = result[].sliced(4, 4);
+        static foreach (policy; [Summation.pairwise, Summation.fast])
+        {
+            correlationInto!(CorrelationAlgo.online, policy)(x, dst);
+            foreach (i; [0, 3])
+            {
+                assert(approxEqual(dst[i, 1], T(1)));
+                assert(approxEqual(dst[i, 2], T(1) / sqrt(T(3))));
+            }
+        }
+    }
+    check!float(0x1p86, 0x1p63);
+    check!double(0x1p563, 0x1p511);
+}
+
+version(mir_stat_test_moment_matrices)
+@safe @nogc unittest
+{
+    import mir.math.common: approxEqual;
+    import mir.ndslice.slice: sliced;
+
+    double[4] result;
+    double[4] scratch;
+    auto dst = result[].sliced(2, 2);
+    auto work = scratch[].sliced(2, 2);
+    enum a = 0x1p53;
+    immutable double[4] data = [0, 1, a, a + 2];
+    auto x = data[].sliced(2, 2);
+    covarianceInto!(CovarianceAlgo.online)(x, dst, true);
+    assert(dst[0, 1] == 0.5);
+    covarianceWithWorkspace!(CovarianceAlgo.online)(x, dst, work, true);
+    assert(dst[1, 0] == 0.5);
+
+    // The running mean underflows after the second observation, even
+    // though the final sum of the small row is zero or normal.
+    void checkRunningMean(double lastSmall, double lastLarge, double expected) @safe @nogc
+    {
+        double[6] left = [0, 0x1p-1074, lastSmall, 0, 0x1p500, lastLarge];
+        double[6] right = [0, 0x1p500, lastLarge, 0, 0x1p-1074, lastSmall];
+        double[6] storage;
+        foreach (rows; [left[].sliced(2, 3), right[].sliced(2, 3)])
+        {
+            covarianceInto!(CovarianceAlgo.online)(rows, dst);
+            assert(approxEqual(dst[0, 1] / expected, 1.0));
+            covarianceWithWorkspace!(CovarianceAlgo.online)(rows, dst, storage[].sliced(2, 3));
+            assert(approxEqual(dst[1, 0] / expected, 1.0));
+        }
+    }
+    checkRunningMean(-0x1p-1074, 0, 0x1p-575);
+    checkRunningMean(0x1p-500, 0x1p499, 0x1p-576);
+    // Scaling the largest observation to one would lose the first product.
+    checkRunningMean(1, 0x1p499, 0x1p-576);
+
+    // The second row's sum of squares rounds to a subnormal, zero or infinity.
+    foreach (scale; [0x1.4p-537, 0x1p-540, 0x1p600])
+    {
+        double[4] values = [0, 1, -scale, scale];
+        auto rows = values[].sliced(2, 2);
+        correlationInto!(CorrelationAlgo.online)(rows, dst);
+        assert(approxEqual(dst[0, 1], 1.0) && approxEqual(dst[1, 1], 1.0));
+        correlationWithWorkspace!(CorrelationAlgo.online)(rows, dst, work);
+        assert(approxEqual(dst[1, 0], 1.0) && approxEqual(dst[1, 1], 1.0));
+    }
+}
+
+version(mir_stat_test_moment_matrices)
+@safe unittest
+{
+    import mir.ndslice.slice: sliced;
+
+    // Both the sum of squares and the cross-product overflow, although
+    // the individual products and the normalized results are finite.
+    enum a = 0x1p511;
+    enum b = -0x1p510;
+    immutable double[16] data = [a, -a, a, -a, a, -a, a, -a,
+                                 b, -b, b, -b, b, -b, b, -b];
+    auto x = data[].sliced(2, 8);
+    double[4] output;
+    double[16] scratch;
+    auto dst = output[].sliced(2, 2);
+    auto work = scratch[].sliced(2, 8);
+    foreach (population; [false, true])
+    {
+        const variance = population ? 0x1p1022 : 0x1p1022 / 7 * 8;
+        void check(M)(M m) @safe
+        {
+            assert(m[0, 0] == variance && m[1, 1] == variance / 4);
+            assert(m[0, 1] == -variance / 2 && m[1, 0] == m[0, 1]);
+        }
+        check(covariance(x, population));
+        check(covariance!(Summation.fast)(x, population));
+        check(covariance!(CovarianceAlgo.assumeZeroMean, Summation.fast)(x, population));
+        covarianceInto!(CovarianceAlgo.twoPass, Summation.kbn)(x, dst, population);
+        check(dst);
+        covarianceInto!(CovarianceAlgo.assumeZeroMean)(x, dst, population);
+        check(dst);
+        covarianceWithWorkspace(x, dst, work, population);
+        check(dst);
+    }
+}
+
+version(mir_stat_test_moment_matrices)
+@safe unittest
+{
+    import mir.ndslice.slice: sliced;
+
+    void check(double a, double b, double c, double d, double sample) @safe
+    {
+        double[4] forward = [a, b, c, d];
+        double[4] reverse = [c, d, a, b];
+        foreach (x; [forward[].sliced(2, 2), reverse[].sliced(2, 2)])
+        foreach (population; [false, true])
+        {
+            const expected = population ? sample / 2 : sample;
+            static foreach (mode; [Summation.pairwise, Summation.fast])
+            {{
+                auto result = covariance!(CovarianceAlgo.online, mode)(x, population);
+                assert(result[0, 1] == expected && result[1, 0] == expected);
+            }}
+        }
+    }
+
+    // Subtracting opposite extremes overflows when the large row comes first.
+    enum offset = 0x1p-969;
+    check(offset, offset + 0x1p-1021, 0x1p1023, -0x1p1023, -4);
+    // The smaller row's mean rounds to zero before the online update.
+    check(0, 0x1p-1074, 0, 0x1p500, 0x1p-575);
+    // Shifting adjacent normal values leaves the same subnormal gap.
+    check(0x1p-1022, 0x1p-1022 + 0x1p-1074, 0, 0x1p500, 0x1p-575);
+    // A zero row is valid even if the other row needs rescaling.
+    check(0, 0, 0x1p1023, -0x1p1023, 0);
+}
+
+version(mir_stat_test_moment_matrices)
+@safe unittest
+{
+    import mir.math.common: approxEqual;
+    import mir.ndslice.slice: sliced;
+
+    immutable double[8] data = [1.2, 3, 7.3, 0.55, -0.3, 0.1, 5.5, 8.3];
+    auto x = data[].sliced(2, 4);
+    static foreach (algorithm; [CovarianceAlgo.online, CovarianceAlgo.naive, CovarianceAlgo.twoPass])
+    {{
+        auto c = covariance!algorithm(x, true);
+        assert(approxEqual(c[0, 1], covariance!algorithm(x[0], x[1], true)));
+        assert(c[0, 1] == c[1, 0]);
+    }}
+    static foreach (algorithm; [CorrelationAlgo.online, CorrelationAlgo.naive, CorrelationAlgo.twoPass])
+    {{
+        auto r = correlation!(algorithm, Summation.fast)(x);
+        assert(approxEqual(r[0, 1], correlation!(algorithm, Summation.fast)(x[0], x[1])));
+        assert(r[0, 1] == r[1, 0]);
+    }}
+    assert(covariance!"online"(x)[0, 1] == covariance!"online"(x[0], x[1]));
+    assert(correlation!"naive"(x)[0, 1] == correlation!"naive"(x[0], x[1]));
+
+    // Six population z-scores per row, with two products equal to -1.
+    immutable double[12] z = [1, 1, 1, -1, -1, -1, 1, 1, -1, 1, -1, -1];
+    auto rows = z[].sliced(2, 6);
+    auto c = covariance!(CovarianceAlgo.assumeZeroMean, Summation.fast)(rows, true);
+    assert(c[0, 0] == 1 && c[0, 1] == 1.0 / 3 && c[0, 1] == c[1, 0]);
+    auto r = correlation!("assumeStandardized", "fast", InputStandardization.population)(rows);
+    assert(r[0, 0] == 1 && r[0, 1] == 1.0 / 3 && r[0, 1] == r[1, 0]);
+    static assert(!__traits(compiles, correlation!(CorrelationAlgo.online, Summation.fast,
+        InputStandardization.population)(rows)));
+}
+
+version(mir_stat_test_moment_matrices)
+@safe @nogc unittest
+{
+    import mir.math.common: approxEqual;
+    import mir.ndslice.slice: sliced;
+
+    immutable double[6] data = [-2, 0, 2, 0, 4, -4];
+    auto x = data[].sliced(2, 3);
+    double[4] result;
+    double[6] scratch = 42;
+    auto dst = result[].sliced(2, 2);
+    auto work = scratch[].sliced(2, 3);
+    static foreach (algorithm; [CovarianceAlgo.online, CovarianceAlgo.naive, CovarianceAlgo.assumeZeroMean])
+    {
+        covarianceInto!algorithm(x, dst);
+        assert(approxEqual(dst[0, 1], -4.0));
+        covarianceWithWorkspace!algorithm(x, dst, work, true);
+        assert(approxEqual(dst[1, 0], -8.0 / 3));
+    }
+    static foreach (algorithm; [CorrelationAlgo.online, CorrelationAlgo.naive, CorrelationAlgo.assumeZeroMean])
+    {
+        correlationInto!algorithm(x, dst);
+        assert(approxEqual(dst[0, 1], -0.5));
+        correlationWithWorkspace!algorithm(x, dst, work);
+        assert(approxEqual(dst[1, 0], -0.5));
+    }
+    immutable double[6] z = [-1, 0, 1, 0, 1, -1];
+    auto rows = z[].sliced(2, 3);
+    correlationInto!(CorrelationAlgo.assumeStandardized)(rows, dst);
+    assert(dst[0, 1] == -0.5);
+    correlationWithWorkspace!(CorrelationAlgo.assumeStandardized)(rows, dst, work);
+    assert(dst[1, 0] == -0.5);
+    foreach (value; scratch)
+        assert(value == 42);
+}
+
+version(mir_stat_test_moment_matrices)
+@safe unittest
+{
+    import mir.math.common: approxEqual;
+    import mir.ndslice.slice: sliced;
+
+    // Squaring can underflow or overflow. Rescaling must preserve the zero mean.
+    foreach (a; [0x1p-540, 0x1p600])
+    {
+        double[8] data = [-a, a, 0, 0, 1, 0, -1, 0];
+        auto x = data[].sliced(2, 4);
+        static foreach (policy; [Summation.pairwise, Summation.fast])
+        {{
+            auto r = correlation!(CorrelationAlgo.assumeZeroMean, policy)(x);
+            assert(approxEqual(r[0, 0], 1.0));
+            assert(approxEqual(r[0, 1], -0.5) && r[1, 0] == r[0, 1]);
+        }}
+    }
+}
+
+version(mir_stat_test_moment_matrices)
+@safe unittest
+{
+    import mir.ndslice.dynamic: transposed;
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: universal;
+    import std.meta: AliasSeq;
+
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        T[8] values;
+        auto rows = values[].sliced(2, 4);
+        auto columns = rows.universal.transposed;
+        static assert(matrixSummation!(Summation.appropriate, typeof(rows)) == Summation.pairwise);
+        static assert(matrixSummation!(Summation.appropriate, typeof(columns)) == Summation.pairwise);
+        static foreach (policy; [Summation.pairwise, Summation.kbn, Summation.fast])
+            static assert(matrixSummation!(policy, typeof(rows)) == policy);
+    }}
+
+    // Exact equality checks that both calls use the same reduction as
+    // the pairwise Into form, including in builds that provide BLAS.
+    immutable double[8] data = [1.2, 3, 7.3, 0.55, -0.3, 0.1, 5.5, 8.3];
+    auto x = data[].sliced(2, 4);
+    double[4] storage;
+    auto dst = storage[].sliced(2, 2);
+    covarianceInto!(Summation.pairwise)(x, dst);
+    assert(covariance(x) == dst);
+    assert(covariance!(Summation.pairwise)(x) == dst);
+    correlationInto!(Summation.pairwise)(x, dst);
+    assert(correlation(x) == dst);
+    assert(correlation!(Summation.pairwise)(x) == dst);
+}
+
+version(mir_stat_test_moment_matrices)
+@safe unittest
+{
+    import mir.ndslice.slice: sliced;
+
+    // The exact means of the first and last rows lie between doubles.
+    enum a = 0x1p53;
+    immutable double[6] data = [a, a + 2, 0, 2, -a, -a - 2];
+    auto x = data[].sliced(3, 2);
+    double[9] result;
+    double[6] scratch;
+    auto dst = result[].sliced(3, 3);
+    auto work = scratch[].sliced(3, 2);
+    foreach (population; [false, true])
+    {
+        auto scalar = covariance(x, population);
+        auto fast = covariance!(Summation.fast)(x, population);
+        covarianceWithWorkspace(x, dst, work, population);
+        const variance = population ? 1.0 : 2.0;
+        foreach (m; [scalar, fast, dst])
+            foreach (i; 0 .. 3) foreach (j; 0 .. 3)
+                assert(m[i, j] == ((i == 2) == (j == 2) ? variance : -variance));
+    }
+}
+
+version(mir_stat_test_moment_matrices)
+@safe unittest
+{
+    import mir.math.common: approxEqual;
+    import mir.ndslice.slice: sliced;
+
+    // The first row's midpoint rounds to its first observation. Its
+    // centering must be independent of the scale of the other row.
+    immutable double[6] data = [0x1p53, 0x1p53 + 2, 0, 0x1p-600, 0, 1];
+    auto x = data[].sliced(3, 2);
+    auto scalar = correlation(x);
+    auto fast = correlation!(Summation.fast)(x);
+    double[9] result;
+    double[6] scratch;
+    auto dst = result[].sliced(3, 3);
+    auto work = scratch[].sliced(3, 2);
+    correlationWithWorkspace(x, dst, work);
+    foreach (m; [scalar, fast, dst])
+        foreach (i; 0 .. 3) foreach (j; 0 .. 3)
+            assert(approxEqual(m[i, j], 1.0, 1e-14, 1e-14));
+}
+
+version(mir_stat_test_moment_matrices)
+@safe unittest
+{
+    import mir.math.common: approxEqual;
+    import mir.ndslice.slice: sliced;
+
+    // Put the extreme row in the middle to exercise rescaling on either
+    // side of a pair when squares are subnormal, zero or infinite.
+    foreach (a; [0x1p-537, 0x1.2p-537, 0x1.4p-537, 0x1p-600, 0x1p600])
+    {
+        const double[12] data = [-1, 1, 0, 0, -a, a, 0, 0, 1, 0, -1, 0];
+        auto x = data[].sliced(3, 4);
+        auto scalar = correlation(x);
+        auto fast = correlation!(Summation.fast)(x);
+        double[9] result;
+        double[12] scratch;
+        auto dst = result[].sliced(3, 3);
+        auto work = scratch[].sliced(3, 4);
+        correlationWithWorkspace(x, dst, work);
+        foreach (m; [scalar, fast, dst])
+        {
+            assert(approxEqual(m[1, 1], 1.0, 1e-14, 1e-14));
+            assert(approxEqual(m[1, 0], 1.0, 1e-14, 1e-14));
+            assert(approxEqual(m[1, 2], -0.5, 1e-14, 1e-14));
+            assert(m[0, 1] == m[1, 0] && m[2, 1] == m[1, 2]);
+        }
+    }
+}
+
+version(mir_stat_test_moment_matrices)
+@safe @nogc unittest
+{
+    import mir.math.common: approxEqual;
+    import mir.ndslice.dynamic: transposed;
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: universal;
+
+    enum offset = 0x1p40;
+    immutable double[12] data = [offset + 1, 8, 3, offset + 3, 4, 1,
+                                 offset + 5, 2, 5, offset + 7, 6, 7];
+    auto x = data[].sliced(4, 3).universal.transposed;
+    double[9] result;
+    auto dst = result[].sliced(3, 3).universal.transposed;
+    double[12] scratch;
+    auto work = scratch[].sliced(3, 4);
+    foreach (population; [false, true])
+    {
+        covarianceWithWorkspace(x, dst, work, population);
+        foreach (i; 0 .. 3) foreach (j; 0 .. 3)
+        {
+            assert(approxEqual(dst[i, j], covariance(x[i], x[j], population)));
+            assert(dst[i, j] == dst[j, i]);
+        }
+    }
+    correlationWithWorkspace(x, dst, work);
+    foreach (i; 0 .. 3) foreach (j; 0 .. 3)
+        assert(approxEqual(dst[i, j], correlation(x[i], x[j])));
+    correlationInto!(Summation.kbn)(x, dst);
+    assert(dst[0, 1] == correlation!(CorrelationAlgo.hybrid, Summation.kbn)(x[0], x[1]));
+
+    double[2] constant = [4, 4];
+    auto one = constant[].sliced(1, 2);
+    auto output = result[0 .. 1].sliced(1, 1);
+    covarianceInto(one, output);
+    assert(output[0, 0] == 0);
+    auto single = constant[0 .. 1].sliced(1, 1);
+    covarianceWithWorkspace(single, output, scratch[0 .. 1].sliced(1, 1), true);
+    assert(output[0, 0] == 0);
 }
 
 // Re-export the weight interpretation used by weighted covariance.
