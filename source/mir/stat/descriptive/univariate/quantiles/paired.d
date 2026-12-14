@@ -214,14 +214,25 @@ private struct UniformWindowValues(F, T)
 
 // Uniform-window counterpart of the beta-weighted estimators. Use suffixes
 // for upper windows so small upper masses survive rounded cumulative prefixes.
-private auto weightedUniformQuantileAt(F, QuantileAlgo algorithm, Workspace,
+package auto weightedUniformQuantileAt(F, QuantileAlgo algorithm, Workspace,
     bool shifted = false)(
     scope Workspace workspace, real probability, real effectiveSize)
 {
     import std.algorithm: min, max;
     import std.math: fabs;
-    if (workspace[0].value == workspace[$ - 1].value)
-        return cast(F) workspace[0].value;
+    enum partitioned = __traits(hasMember, Workspace, "windowBound");
+    static if (partitioned)
+    {
+        const minimum = workspace.minimum, maximum = workspace.maximum;
+        const total = workspace.total;
+    }
+    else
+    {
+        const minimum = workspace[0].value, maximum = workspace[$ - 1].value;
+        const total = workspace[$ - 1].cumulative;
+    }
+    if (minimum == maximum)
+        return cast(F) minimum;
     // Reflect upper probabilities before computing h, avoiding 1 - roundedCDF.
     const reflected = probability > 0.5L;
     const p = reflected ? 1 - probability : probability;
@@ -256,10 +267,16 @@ private auto weightedUniformQuantileAt(F, QuantileAlgo algorithm, Workspace,
         const h = min(effectiveSize, max(1.0L, rawH));
         const lower = (h - 1) / effectiveSize, upper = h / effectiveSize;
     }
-    const total = workspace[$ - 1].cumulative;
     size_t first = 0, last = workspace.length;
     // For tiny inputs, scanning costs less than locating the interval.
-    if (workspace.length > 4)
+    static if (partitioned)
+    {
+        static if (shifted) const shift = origin;
+        else enum real shift = 0;
+        first = workspace.windowBound(lower, reflected, shift, false);
+        last = workspace.windowBound(upper, reflected, shift, true) + 1;
+    }
+    else if (workspace.length > 4)
     {
         // Search in increasing CDF order, using the same division and optional
         // shift as the overlap calculation. Preserve ascending observation order
@@ -289,15 +306,15 @@ private auto weightedUniformQuantileAt(F, QuantileAlgo algorithm, Workspace,
             else
                 first = lo;
         }}
-        if (reflected)
-        {
-            const begin = workspace.length - last;
-            last = workspace.length - first;
-            first = begin;
-        }
+    }
+    if (reflected)
+    {
+        const begin = workspace.length - last;
+        last = workspace.length - first;
+        first = begin;
     }
     import std.traits : Unqual;
-    UniformWindowValues!(F, Unqual!(typeof(workspace[0].value))) values;
+    UniformWindowValues!(F, Unqual!(typeof(minimum))) values;
     foreach (i; first .. last)
     {
         static if (shifted)
@@ -309,7 +326,7 @@ private auto weightedUniformQuantileAt(F, QuantileAlgo algorithm, Workspace,
             values.include(workspace[i].value);
     }
     values.prepare();
-    if (values.scale == 0) return values.finish(0, workspace[0].value, workspace[$ - 1].value);
+    if (values.scale == 0) return values.finish(0, minimum, maximum);
     Summator!(real, Summation.kahan) coefficients, estimate;
     foreach (i; first .. last)
     {
@@ -324,13 +341,13 @@ private auto weightedUniformQuantileAt(F, QuantileAlgo algorithm, Workspace,
         estimate.put(overlap * (values.value(workspace[i].value) / values.scale));
     }
     assert(coefficients.sum > 0, "weightedQuantile: invalid uniform coefficients");
-    return values.finish(estimate.sum / coefficients.sum, workspace[0].value, workspace[$ - 1].value);
+    return values.finish(estimate.sum / coefficients.sum, minimum, maximum);
 }
 
 // Work in unnormalized interval coordinates C*W rather than C/W. For type 7,
 // the window ends at (W*W-Q)*p+Q and has width Q. Type 8 uses three times these
 // coordinates to avoid rounding thirds: upper=(3*W*W+Q)*p+Q, width=3*Q.
-private F compensatedWeightedUniformAt(F, QuantileAlgo algorithm, bool indexed = false, Workspace, P)(
+package F compensatedWeightedUniformAt(F, QuantileAlgo algorithm, bool indexed = false, Workspace, P)(
     scope Workspace workspace, P probability,
     WeightedQuantileExpansion total, WeightedQuantileExpansion squares)
 {
@@ -794,6 +811,7 @@ private struct WeightedQuantileInput
 {
     size_t count;
     real maximum;
+    int gridExponent;
 }
 
 package WeightedQuantileInput validateWeightedQuantileInput(WeightInterpretation interpretation, QuantileAlgo algorithm,
@@ -873,8 +891,9 @@ package WeightedQuantileInput validateWeightedQuantileInput(WeightInterpretation
     }
     assert(count != 0, "weightedQuantile: at least one positive weight is required");
     static if (checkPartitions)
-        if (count > 1 && !eligible) return WeightedQuantileInput(0, maximum);
-    return WeightedQuantileInput(count, maximum);
+        return WeightedQuantileInput(count > 1 && !eligible ? 0 : count, maximum, mass.exponent);
+    else
+        return WeightedQuantileInput(count, maximum);
 }
 
 package enum UniformQuantileStorage { cumulative, equalMass, masses, expandedPrefixes }

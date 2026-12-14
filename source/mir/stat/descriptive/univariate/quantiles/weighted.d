@@ -5,7 +5,7 @@ public import mir.stat.descriptive.univariate.quantiles.common : QuantileAlgo;
 public import mir.stat.descriptive.univariate.quantiles.paired : RelativeQuantileMethod, SortedWeightedObservations, assumeWeightedSorted;
 public import mir.stat.descriptive.univariate.quantiles.tables : ContinuousWeightedQuantileTable,
     HarrellDavisWeightedQuantileTable, NearestEvenWeightedQuantileTable, WeightedQuantileTable,
-    PartitionedWeightedQuantileTable, PartitionedFractionalRankQuantileTable;
+    PartitionedWeightedQuantileTable, PartitionedFractionalRankQuantileTable, PartitionedAkinshinQuantileTable;
 
 import mir.stat.descriptive.univariate.quantiles.common;
 
@@ -3060,9 +3060,8 @@ auto makeWeightedQuantileTableSortFirst(QuantileAlgo algorithm, RelativeQuantile
 }
 
 private enum validPartitionRankEstimator(QuantileAlgo algorithm, RelativeQuantileMethod method) =
-    (algorithm == QuantileAlgo.type3 && method == RelativeQuantileMethod.automatic) ||
-    ((algorithm == QuantileAlgo.type3 || isWeightedUniformQuantile!algorithm) &&
-        method == RelativeQuantileMethod.fractionalRank);
+    (algorithm == QuantileAlgo.type3 || isWeightedUniformQuantile!algorithm) &&
+    validRelativeQuantileMethod!(algorithm, method);
 
 /++ Attempt to prepare a relative-weight table for inverse CDF and averaged inverse CDF.
 The check runs during input validation, before allocating table storage.
@@ -3094,17 +3093,21 @@ auto tryWeightedQuantileTableByPartition(Data, Weights)(scope auto ref Data data
     assert(median == 3.5);
 }
 
-/++ Attempt to prepare a fractional-rank table for separately arriving queries.
+/++ Attempt to prepare a relative-weight table for separately arriving queries.
+Construction copies positive-weight rows and leaves both inputs unchanged.
 Params:
     algorithm = type 3 through 9, used by default at query time
-    method = fractionalRank. Type 3 also accepts automatic (default).
+    method = automatic (default) selects fractionalRank for type 3 and akinshin for types 4 through 9.
+        Specify fractionalRank for rank interpolation or akinshin for types 4 through 9.
     data = one-dimensional observations, finite wherever the paired weight is positive
     weights = aligned finite nonnegative relative masses with at least one positive weight
 Returns:
-    A Nullable containing a GC-managed $(REF PartitionedFractionalRankQuantileTable, mir, stat, descriptive, univariate, quantiles, tables).
-    The result is null before allocation if partition sums cannot be certified exact
-    or positive-weight observations contain both signs of zero. A single positive row
-    always qualifies. Copies share mutable storage. Serialize queries through all copies.
+    A Nullable containing a GC-managed $(REF PartitionedFractionalRankQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)
+    or $(REF PartitionedAkinshinQuantileTable, mir, stat, descriptive, univariate, quantiles, tables).
+    Construction returns null before allocation for mixed signs of positive-weight zeros
+    or uncertified partition sums. Akinshin also requires exact weights relative to the
+    maximum and an exact sum of their squares. A single positive row always qualifies.
+    Copies share mutable storage. Serialize queries through all copies.
 +/
 auto tryWeightedQuantileTableByPartition(QuantileAlgo algorithm,
     RelativeQuantileMethod method = RelativeQuantileMethod.automatic, Data, Weights)(
@@ -3112,8 +3115,21 @@ auto tryWeightedQuantileTableByPartition(QuantileAlgo algorithm,
     if (validPartitionRankEstimator!(algorithm, method))
 {
     QuantileContext context;
-    return allocatePartitionTable!(QuantileAllocation.gc, WeightInterpretation.relative, algorithm)(
+    return allocatePartitionTable!(QuantileAllocation.gc, WeightInterpretation.relative, algorithm, method)(
         context, data, weights);
+}
+
+/// Use one partitioned Akinshin table for several continuous estimators.
+@safe pure nothrow unittest
+{
+    alias A = QuantileAlgo;
+    int[3] values = [20, 10, 30];
+    int[3] weights = [2, 1, 1];
+    auto candidate = tryWeightedQuantileTableByPartition!(A.type7)(values, weights);
+    assert(!candidate.isNull);
+    auto table = candidate.get;
+    assert(table.quantile(0.5) == 20);
+    assert(table.quantile!(A.type4)(0.5) == weightedQuantile!(A.type4)(values, weights, 0.5));
 }
 
 /// Use the same partitions for nearest-even selection and interpolation.
@@ -3147,17 +3163,21 @@ auto tryRcWeightedQuantileTableByPartition(Data, Weights)(scope auto ref Data da
         context, data, weights);
 }
 
-/++ Attempt to prepare a fractional-rank table for separately arriving queries.
+/++ Attempt to prepare a relative-weight table for separately arriving queries.
+Construction copies positive-weight rows and leaves both inputs unchanged.
 Params:
     algorithm = type 3 through 9, used by default at query time
-    method = fractionalRank. Type 3 also accepts automatic (default).
+    method = automatic (default) selects fractionalRank for type 3 and akinshin for types 4 through 9.
+        Specify fractionalRank for rank interpolation or akinshin for types 4 through 9.
     data = one-dimensional observations, finite wherever the paired weight is positive
     weights = aligned finite nonnegative relative masses with at least one positive weight
 Returns:
-    A Nullable containing a reference-counted $(REF PartitionedFractionalRankQuantileTable, mir, stat, descriptive, univariate, quantiles, tables).
-    The result is null before allocation if partition sums cannot be certified exact
-    or positive-weight observations contain both signs of zero. A single positive row
-    always qualifies. Copies share mutable storage. Serialize queries through all copies.
+    A Nullable containing a reference-counted $(REF PartitionedFractionalRankQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)
+    or $(REF PartitionedAkinshinQuantileTable, mir, stat, descriptive, univariate, quantiles, tables).
+    Construction returns null before allocation for mixed signs of positive-weight zeros
+    or uncertified partition sums. Akinshin also requires exact weights relative to the
+    maximum and an exact sum of their squares. A single positive row always qualifies.
+    Copies share mutable storage. Serialize queries through all copies.
 +/
 auto tryRcWeightedQuantileTableByPartition(QuantileAlgo algorithm,
     RelativeQuantileMethod method = RelativeQuantileMethod.automatic, Data, Weights)(
@@ -3165,7 +3185,7 @@ auto tryRcWeightedQuantileTableByPartition(QuantileAlgo algorithm,
     if (validPartitionRankEstimator!(algorithm, method))
 {
     QuantileContext context;
-    return allocatePartitionTable!(QuantileAllocation.rc, WeightInterpretation.relative, algorithm)(
+    return allocatePartitionTable!(QuantileAllocation.rc, WeightInterpretation.relative, algorithm, method)(
         context, data, weights);
 }
 
@@ -3233,18 +3253,22 @@ auto tryMakeWeightedQuantileTableByPartition(Allocator, Data, Weights)(auto ref 
         allocator, data, weights);
 }
 
-/++ Attempt to prepare a fractional-rank table for separately arriving queries.
+/++ Attempt to prepare a relative-weight table for separately arriving queries.
+Construction copies positive-weight rows and leaves both inputs unchanged.
 Params:
     algorithm = type 3 through 9, used by default at query time
-    method = fractionalRank. Type 3 also accepts automatic (default).
+    method = automatic (default) selects fractionalRank for type 3 and akinshin for types 4 through 9.
+        Specify fractionalRank for rank interpolation or akinshin for types 4 through 9.
     allocator = allocator used to allocate and dispose of the table
     data = one-dimensional observations, finite wherever the paired weight is positive
     weights = aligned finite nonnegative relative masses with at least one positive weight
 Returns:
-    A Nullable containing a custom-allocated $(REF PartitionedFractionalRankQuantileTable, mir, stat, descriptive, univariate, quantiles, tables).
-    The result is null before allocation if partition sums cannot be certified exact
-    or positive-weight observations contain both signs of zero. A single positive row
-    always qualifies. Copies share mutable storage. Serialize queries through all copies.
+    A Nullable containing a custom-allocated $(REF PartitionedFractionalRankQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)
+    or $(REF PartitionedAkinshinQuantileTable, mir, stat, descriptive, univariate, quantiles, tables).
+    Construction returns null before allocation for mixed signs of positive-weight zeros
+    or uncertified partition sums. Akinshin also requires exact weights relative to the
+    maximum and an exact sum of their squares. A single positive row always qualifies.
+    Copies share mutable storage. Serialize queries through all copies.
     Dispose once with the original allocator after all copies are finished.
 +/
 auto tryMakeWeightedQuantileTableByPartition(QuantileAlgo algorithm,
@@ -3252,7 +3276,7 @@ auto tryMakeWeightedQuantileTableByPartition(QuantileAlgo algorithm,
     auto ref Allocator allocator, scope auto ref Data data, scope auto ref Weights weights)
     if (validPartitionRankEstimator!(algorithm, method))
 {
-    return allocatePartitionTable!(QuantileAllocation.custom, WeightInterpretation.relative, algorithm)(
+    return allocatePartitionTable!(QuantileAllocation.custom, WeightInterpretation.relative, algorithm, method)(
         allocator, data, weights);
 }
 
@@ -3287,6 +3311,38 @@ version (mir_stat_test)
     QuantileTestAllocator!true failing;
     failing.failAt = 2;
     assertThrown!Exception(tryMakeWeightedQuantileTableByPartition(failing, values, weights));
+    assert(failing.releases == 1);
+}
+
+version (mir_stat_test)
+@system unittest
+{
+    import std.exception : assertThrown;
+    alias A = QuantileAlgo;
+    QuantileTestAllocator!() allocator;
+    double[4] x = [0, 0, 1e20, -0.0];
+    // Near p=0.5, changing normalization for [1, 2, 3] can introduce a
+    // contribution from the outlier. Decline before allocating any storage.
+    double[4] w = [1, 2, 3, 0];
+    assert(tryMakeWeightedQuantileTableByPartition!(A.type4)(allocator, x, w).isNull);
+    w = [1, 2, 1, 1];
+    assert(tryMakeWeightedQuantileTableByPartition!(A.type7)(allocator, x, w).isNull);
+    w = [1, 0x1p-32, 1, 0];
+    assert(tryMakeWeightedQuantileTableByPartition!(A.type7)(allocator, x, w).isNull);
+    assert(allocator.allocations == 0);
+    w = [0, 0, 0, 3];
+    auto one = tryMakeWeightedQuantileTableByPartition!(A.type7)(allocator, x, w);
+    assert(!one.isNull && one.get.quantile(0.5) is -0.0);
+    one.get.dispose(allocator);
+    assert(allocator.allocations == 1 && allocator.releases == 1);
+    w = [1, 2, 1, 0];
+    auto candidate = tryMakeWeightedQuantileTableByPartition!(A.type7)(allocator, x, w);
+    assert(!candidate.isNull && candidate.get.quantile(0.5) == 0);
+    candidate.get.dispose(allocator);
+    assert(allocator.allocations == 3 && allocator.releases == 3);
+    QuantileTestAllocator!true failing;
+    failing.failAt = 2;
+    assertThrown!Exception(tryMakeWeightedQuantileTableByPartition!(A.type7)(failing, x, w));
     assert(failing.releases == 1);
 }
 

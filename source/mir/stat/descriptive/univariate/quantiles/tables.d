@@ -885,6 +885,13 @@ private auto findWeightedPartition(bool byIndex = false, bool orderTies = false,
             const goLeft = target < hit.first;
             const goRight = target >= hit.end;
         }
+        else static if (is(Target == WindowBoundary))
+        {
+            const goLeft = hit.first > low && (target.reflected ?
+                target.before(total - hit.before) : !target.before(hit.before));
+            const goRight = hit.end < high && (target.reflected ?
+                !target.before(total - hit.through) : target.before(hit.through));
+        }
         else static if (orderTies)
         {
             // Compare p * total in mass units. Dividing rounded boundaries
@@ -1079,6 +1086,305 @@ struct PartitionedWeightedQuantileTable(Iterator, StateIterator, bool customAllo
     }
 }
 
+/++ An owning relative-weight table for Akinshin quantiles of types 4 through 9.
+
+Construct with $(D tryWeightedQuantileTableByPartition) or its RC or custom
+allocator counterpart. The factory can decline before allocation. For unequal
+weights the ratios to the largest weight must be exact binary fractions, and
+the factory checks a conservative bound on squared masses. For example,
+[3, 6, 12] qualifies and [1, 2, 3] declines. Use $(D weightedQuantileTableSortFirst)
+when ordered accumulation is needed.
+
+Queries partition rows by value and then by weight. They allocate no memory.
+A few nearby queries can reuse partitions. Wide windows or many scattered
+queries can require repeated partitioning after the bounded cache fills.
+Copies share mutable storage. Serialize queries through all copies.
+Params:
+    Iterator = iterator over positive-weight rows
+    StateIterator = iterator over cached partitions
+    defaultAlgorithm = estimator selected at construction
+    customAllocated = whether the caller disposes the storage with its allocator
++/
+struct PartitionedAkinshinQuantileTable(Iterator, StateIterator, QuantileAlgo defaultAlgorithm,
+    bool customAllocated = false)
+    if (isWeightedUniformQuantile!defaultAlgorithm)
+{
+    private alias State = PartitionedWeightedQuantileTableImpl!(Iterator, StateIterator, customAllocated,
+        WeightInterpretation.relative);
+    private State state;
+    private alias Element = typeof(state.entries[0].value);
+    private Element minimum, maximum;
+    private real effectiveSize, squares;
+    private real expansionScale = 0;
+    private bool equalMass;
+
+    /// Returns: The number of positive-weight rows, including ties.
+    @property size_t length() const @safe pure nothrow @nogc { return state.length; }
+
+    /++ Params:
+        F = floating-point result type, inferred as for weightedQuantile when omitted
+        algorithm = type 4 through 9, defaulting to the estimator selected at construction
+        probability = floating-point probability in [0, 1]
+    Returns:
+        The scalar Akinshin estimate. Zero and one select the positive-weight extrema.
+    +/
+    F quantile(F, QuantileAlgo algorithm = defaultAlgorithm, P)(P probability)
+        if (isFloatingPoint!F && isWeightedUniformQuantile!algorithm && isFloatingPoint!P)
+    {
+        assert(length && probability >= 0 && probability <= 1);
+        if (length == 1 || probability == 0) return cast(F)minimum;
+        if (probability == 1) return cast(F)maximum;
+        auto rows = state.entries.lightScope;
+        auto cache = state.nodes.lightScope;
+        if (equalMass)
+        {
+            auto ranks = FractionalPartitionRows!(typeof(rows), typeof(cache))(rows, cache, state.total);
+            return equalWeightQuantile!(F, algorithm)(ranks, probability);
+        }
+        auto view = AkinshinPartitionRows!(typeof(rows), typeof(cache))(
+            rows, cache, state.total, minimum, maximum, expansionScale);
+        if (expansionScale)
+        {
+            alias E = WeightedQuantileExpansion;
+            return compensatedWeightedUniformAt!(F, algorithm, true)(
+                view, probability, E(state.total * expansionScale), E(squares));
+        }
+        return weightedUniformQuantileAt!(F, algorithm)(view, probability, effectiveSize);
+    }
+
+    /// ditto
+    auto quantile(QuantileAlgo algorithm = defaultAlgorithm, P)(P probability)
+        if (isWeightedUniformQuantile!algorithm && isFloatingPoint!P)
+    {
+        return quantile!(quantileType!(Element, algorithm), algorithm)(probability);
+    }
+
+    static if (customAllocated)
+    {
+        /++ Release the shared storage once, after all copies are finished.
+        Params:
+            allocator = allocator used at construction
+        +/
+        void dispose(Allocator)(auto ref Allocator allocator)
+        {
+            state.dispose(allocator);
+        }
+    }
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.weighted :
+        tryRcWeightedQuantileTableByPartition, rcWeightedQuantileTableSortFirst;
+    import std.math : nextDown, nextUp;
+    alias A = QuantileAlgo;
+    alias M = RelativeQuantileMethod;
+    // Duplicate pairs, unequal weights within ties, and a common odd factor.
+    int[257] x, w;
+    foreach (i, ref v; x)
+    {
+        v = cast(int)(113 * i % 47);
+        w[i] = 3 * cast(int)(i % 5);
+    }
+    auto candidate = tryRcWeightedQuantileTableByPartition!(A.type7, M.akinshin)(x, w);
+    assert(!candidate.isNull && x[1] == 19 && w[1] == 3);
+    auto table = candidate.get;
+    static assert(is(typeof(table.quantile(0.5)) == double));
+    static assert(!__traits(compiles, table.quantile!(A.type3)(0.5)));
+    static assert(!__traits(compiles, table.quantile!int(0.5)));
+    static assert(!__traits(compiles, table.quantile(1)));
+    static assert(!__traits(compiles, tryRcWeightedQuantileTableByPartition!(A.harrellDavis)(x, w)));
+    const sorted = rcWeightedQuantileTableSortFirst!(A.type7)(x, w);
+    assert(table.length == sorted.length);
+    candidate.nullify();
+    x[] = w[] = 0;
+    static foreach (a; [A.type4, A.type5, A.type6, A.type7, A.type8, A.type9])
+    {
+        foreach (i; 0 .. 101)
+        {
+            const p = ((i * 53) % 101) / 100.0L;
+            assert(table.quantile!(real, a)(p) is sorted.quantile!(real, a)(p));
+        }
+        foreach (p; [nextUp(0.0), 1e-22, nextDown(0.5), 0.5, nextUp(0.5), nextDown(1.0)])
+            assert(table.quantile!a(p) is sorted.quantile!a(p));
+    }
+    assert(table.state.nodes[0].used == maxWeightedPartitions);
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.weighted :
+        tryRcWeightedQuantileTableByPartition, rcWeightedQuantileTableSortFirst;
+    enum a = QuantileAlgo.type7;
+    // One dominant weight makes the first percentile span over 100 rows.
+    // Removing one unit weight puts Q/W exactly on a boundary (129).
+    enum m = 256;
+    double[m] values, weights;
+    foreach (n; [m, m - 1])
+    {
+        foreach (i; 0 .. n)
+        {
+            values[i] = (113 * i) % n;
+            weights[i] = values[i] == n - 1 ? m : 1;
+        }
+        const sorted = rcWeightedQuantileTableSortFirst!a(values[0 .. n], weights[0 .. n]);
+        auto candidate = tryRcWeightedQuantileTableByPartition!a(values[0 .. n], weights[0 .. n]);
+        assert(!candidate.isNull);
+        auto table = candidate.get;
+        assert((table.expansionScale != 0) == (n == m - 1));
+        assert(table.state.nodes[0].used < maxWeightedPartitions);
+        const expected = sorted.quantile(0.01);
+        assert(table.quantile(0.01) is expected);
+        assert(table.state.nodes[0].used == maxWeightedPartitions);
+        assert(table.quantile(0.01) is expected);
+    }
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.weighted :
+        tryRcWeightedQuantileTableByPartition, rcWeightedQuantileTableSortFirst;
+    import std.math : nextDown, nextUp;
+    alias A = QuantileAlgo;
+    // Q/W = 2 reaches the first row exactly. Scaling by three exercises
+    // reconstruction of the power-of-two normalized expanded prefixes.
+    const double[10] x = [-1e20, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+    const int[10] w = [6, 12, 3, 3, 3, 3, 3, 3, 3, 3];
+    auto candidate = tryRcWeightedQuantileTableByPartition!(A.type4)(x, w);
+    assert(!candidate.isNull && candidate.get.expansionScale == 1.5L);
+    const sorted = rcWeightedQuantileTableSortFirst!(A.type4)(x, w);
+    static foreach (a; [A.type4, A.type5, A.type6, A.type7, A.type8, A.type9])
+        foreach (p; [nextUp(0.0), 1e-22, nextDown(0.5), 0.5, nextUp(0.5), nextDown(1.0)])
+            assert(candidate.get.quantile!a(p) is sorted.quantile!a(p));
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.weighted :
+        tryRcWeightedQuantileTableByPartition, rcWeightedQuantileTableSortFirst;
+    // In raw units Q/W = m - 1 + 1/m. The last suffix lies just below
+    // this target, while the first suffix reaching it has mass m.
+    enum m = 65536;
+    const int[3] w = [m, 1, m - 1];
+    const double[3] x = [0, 1, 1e20];
+    auto candidate = tryRcWeightedQuantileTableByPartition!(QuantileAlgo.type7)(x, w);
+    assert(!candidate.isNull);
+    static if (real.mant_dig <= 64)
+        assert(candidate.get.expansionScale == 1);
+    const sorted = rcWeightedQuantileTableSortFirst!(QuantileAlgo.type7)(x, w);
+    import std.math : nextDown;
+    assert(candidate.get.quantile(nextDown(1.0)) is sorted.quantile(nextDown(1.0)));
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.weighted : tryRcWeightedQuantileTableByPartition;
+    import mir.ndslice.slice : sliced;
+    import mir.ndslice.topology : stride;
+    alias A = QuantileAlgo;
+    const double[8] x = [double.nan, 99, 5, 99, 3, 99, 1, 99];
+    // The total is exact but the bound for squared masses would fail.
+    enum weight = 0x1.00000001p0;
+    const double[8] w = [0, 99, weight, 99, weight, 99, weight, 99];
+    auto values = x[].sliced.stride(2);
+    auto weights = w[].sliced.stride(2);
+    auto candidate = tryRcWeightedQuantileTableByPartition!(A.type7)(values, weights);
+    assert(!candidate.isNull && candidate.get.length == 3);
+    assert(candidate.get.quantile(0.25) == 2);
+    assert(candidate.get.quantile(0.5) == 3);
+    assert(candidate.get.quantile(1.0) == 5);
+}
+
+// Use the same shifted CDF comparisons as the sorted window search. In the
+// reflected direction the first row visited is the largest observation.
+private struct WindowBoundary
+{
+    real target, total, shift;
+    bool reflected, end;
+
+    bool before(real mass) const @safe pure nothrow @nogc
+    {
+        const position = mass / total - shift;
+        return end ? position < target : position <= target;
+    }
+}
+
+private struct AkinshinPartitionRows(Rows, Nodes)
+{
+    Rows rows;
+    Nodes nodes;
+    real total;
+    alias Element = typeof(rows[0].value);
+    Element minimum, maximum;
+    real expansionScale;
+
+    // Retain copies of the window edges and nearby rows across the scale
+    // and overlap passes. A later lookup may rearrange the underlying rows.
+    alias Row = WeightedQuantileEntry!(Element, WeightInterpretation.relative, QuantileAlgo.type7);
+    Row[6] saved;
+    size_t[6] indices;
+
+    @property size_t length() const { return rows.length; }
+    size_t opDollar() const { return length; }
+
+    size_t windowBound(real target, bool reflected, real shift, bool end)
+    {
+        return bound(WindowBoundary(target, total, shift, reflected, end));
+    }
+
+    size_t bound(WindowBoundary boundary)
+    {
+        const reflected = boundary.reflected;
+        const hit = findWeightedPartition!(false, true)(rows, nodes, total, boundary);
+        const mass = rows[hit.first].cumulative;
+        const start = reflected ? total - hit.through : hit.before;
+        // The pivot may span multiple identical (value, weight) rows.
+        size_t lo, hi = hit.end - hit.first - 1;
+        while (lo < hi)
+        {
+            const mid = lo + (hi - lo) / 2;
+            if (boundary.before(start + (mid + 1) * mass)) lo = mid + 1;
+            else hi = mid;
+        }
+        remember(reflected ? hit.end - 1 - lo : hit.first + lo, hit);
+        return (reflected ? length - hit.end : hit.first) + lo;
+    }
+
+    Row remember(size_t i, WeightedPartition!real hit)
+    {
+        const slot = i % saved.length;
+        const mass = rows[hit.first].cumulative;
+        const before = hit.before + (i - hit.first) * mass;
+        indices[slot] = i + 1;
+        // Expanded prefixes use power-of-two normalization and an exact
+        // zero low part. Ordinary windows read the inclusive suffix instead.
+        const prefix = before + mass;
+        return saved[slot] = Row(rows[hit.first].value,
+            expansionScale ? prefix * expansionScale : prefix,
+            expansionScale ? 0 : total - before);
+    }
+
+    Row opIndex(size_t i)
+    {
+        const slot = i % saved.length;
+        if (indices[slot] == i + 1) return saved[slot];
+        return remember(i, findWeightedPartition!(true, true)(rows, nodes, total, i));
+    }
+}
+
+private F equalWeightQuantile(F, QuantileAlgo algorithm, View, P)(scope View view, P probability)
+{
+    const ranks = quantileRanks!algorithm(view.length, probability);
+    const lower = view[ranks.lower].value;
+    if (ranks.lower == ranks.upper) return cast(F)lower;
+    return interpolateQuantile!F(lower, view[ranks.upper].value, ranks.fraction);
+}
+
 /++ Owning relative-weight table for fractional ranks of types 3 through 9.
 Queries partition rows on demand, ordering ties by weight. Copies share
 mutable rows and a bounded cache. Serialize queries through all copies.
@@ -1119,13 +1425,7 @@ struct PartitionedFractionalRankQuantileTable(Iterator, StateIterator, QuantileA
         auto view = FractionalPartitionRows!(typeof(rows), typeof(cache))(rows, cache, state.total);
         if (probability == 0) return cast(F)view[0].value;
         if (probability == 1) return cast(F)view[length - 1].value;
-        if (equalMass)
-        {
-            const ranks = quantileRanks!algorithm(length, probability);
-            const lower = view[ranks.lower].value;
-            if (ranks.lower == ranks.upper) return cast(F)lower;
-            return interpolateQuantile!F(lower, view[ranks.upper].value, ranks.fraction);
-        }
+        if (equalMass) return equalWeightQuantile!(F, algorithm)(view, probability);
 
         alias E = WeightedQuantileExpansion;
         const target = E(state.total) * E(probability);
@@ -1206,8 +1506,7 @@ version (mir_stat_test)
     static assert(!__traits(compiles, table.quantile!(A.type2)(0.5)));
     static assert(!__traits(compiles, table.quantile!(int, A.type7)(0.5)));
     static assert(!__traits(compiles, table.quantile!(A.harrellDavis)(0.5)));
-    static assert(!__traits(compiles, tryRcWeightedQuantileTableByPartition!(A.type7)(x, w)));
-    static assert(!__traits(compiles, tryRcWeightedQuantileTableByPartition!(A.type7, M.akinshin)(x, w)));
+    static assert(!__traits(compiles, tryRcWeightedQuantileTableByPartition!(A.type3, M.akinshin)(x, w)));
     const nearest = rcWeightedQuantileTableSortFirst!(A.type3)(x, w);
     const sorted = rcWeightedQuantileTableSortFirst!(A.type7, M.fractionalRank)(x, w);
     assert(table.length == sorted.length);
@@ -1535,17 +1834,68 @@ private struct PartitionedWeightedQuantileTableImpl(Iterator, StateIterator, boo
     }
 }
 
+// On the common grid write the largest weight as odd * 2^k. Dividing by
+// the maximum is exact when every weight contains that odd factor. Bound
+// the sum of squares in grid units, including before division by odd, so
+// both normalizations have exact partial sums in any partition order.
+private bool exactAkinshinMasses(Weights)(scope Weights weights, size_t count,
+    real maximum, int gridExponent, int exponent)
+{
+    import core.bitop : bsf;
+    import std.math : ldexp;
+    if (count == 1) return true;
+    const bits = exponent - gridExponent;
+    enum digits = real.mant_dig < 64 ? real.mant_dig : 64;
+    if (2 * bits > digits || count > (1UL << (digits - 2 * bits)))
+    {
+        // Equal weights use ordinary ranks even for a wide significand.
+        foreach (i; 0 .. weights.length)
+            if (weights[i] && weights[i] != maximum) return false;
+        return true;
+    }
+    const units = cast(ulong) ldexp(maximum, -gridExponent);
+    const odd = units >> bsf(units);
+    if (odd == 1) return true;
+    foreach (i; 0 .. weights.length)
+        if (cast(ulong) ldexp(cast(real) weights[i], -gridExponent) % odd) return false;
+    return true;
+}
+
+// Only grid points can be suffixes. If a limiting window is close to one,
+// locate the adjacent sorted suffixes using the table's own partitions.
+// This decides which evaluator to use, never whether construction succeeds.
+private bool needsExpandedPrefixes(View)(ref View view, real squares, real step)
+{
+    import std.math : fabs, sqrt;
+    const width = squares / view.total;
+    const tolerance = sqrt(real.epsilon) * view.total;
+    foreach (target; [width, view.total - width])
+    {
+        const lower = cast(ulong)(target / step) * step;
+        if (target - lower > tolerance && lower + step - target > tolerance) continue;
+        const j = view.bound(WindowBoundary(target, 1, 0, true, true));
+        const i = view.length - 1 - j;
+        if ((i && fabs(view[i].upper - target) <= tolerance) ||
+            (i + 1 < view.length && fabs(view[i + 1].upper - target) <= tolerance))
+            return true;
+    }
+    return false;
+}
+
 package auto allocatePartitionTable(QuantileAllocation allocation,
     WeightInterpretation interpretation = WeightInterpretation.frequency,
-    QuantileAlgo algorithm = weightedTableDefault!interpretation, Context, Data, Weights)(
+    QuantileAlgo algorithm = weightedTableDefault!interpretation,
+    RelativeQuantileMethod method = RelativeQuantileMethod.automatic, Context, Data, Weights)(
     ref Context context, scope auto ref Data data, scope auto ref Weights weights)
 {
     import core.lifetime: move;
     import mir.ndslice.slice: IteratorOf;
     import std.traits: Unqual, isNumeric;
     enum relative = interpretation == WeightInterpretation.relative;
-    enum fractional = relative && !isWeightedInverseCDF!algorithm;
-    static if (fractional)
+    enum akinshin = relative && isWeightedUniformQuantile!algorithm &&
+        method != RelativeQuantileMethod.fractionalRank;
+    enum fractional = relative && !isWeightedInverseCDF!algorithm && !akinshin;
+    static if (fractional || akinshin)
         scope auto values = weightedObservationSlice(data);
     else
         scope auto values = quantileSlice(data);
@@ -1559,7 +1909,14 @@ package auto allocatePartitionTable(QuantileAllocation allocation,
     alias Mass = typeof(Entry.init.cumulative);
     alias Rows = typeof(allocateQuantiles!(Entry, allocation)(context, input.count));
     alias Nodes = typeof(allocateQuantiles!(WeightedPartition!Mass, allocation)(context, 1));
-    static if (fractional)
+    static if (akinshin)
+    {
+        alias Table = PartitionedAkinshinQuantileTable!(IteratorOf!Rows, IteratorOf!Nodes, algorithm,
+            allocation == QuantileAllocation.custom);
+        Element smallest, largest;
+        real squares = 0;
+    }
+    else static if (fractional)
     {
         alias Table = PartitionedFractionalRankQuantileTable!(IteratorOf!Rows, IteratorOf!Nodes, algorithm,
             allocation == QuantileAllocation.custom);
@@ -1575,7 +1932,10 @@ package auto allocatePartitionTable(QuantileAllocation allocation,
         import std.math: frexp, ldexp;
         if (!input.count) return Nullable!Table.init;
         int exponent;
-        frexp(input.maximum, exponent);
+        const scale = 2 * frexp(input.maximum, exponent);
+        static if (akinshin)
+            if (!exactAkinshinMasses(weightsView.lightScope, input.count, input.maximum, input.gridExponent, exponent))
+                return Nullable!Table.init;
     }
     auto rows = allocateQuantiles!(Entry, allocation)(context, input.count);
     static if (allocation == QuantileAllocation.custom)
@@ -1587,7 +1947,9 @@ package auto allocatePartitionTable(QuantileAllocation allocation,
     {
         const weight = weightsView[i];
         if (!weight) continue;
-        static if (relative)
+        static if (akinshin)
+            const mass = cast(real) weight / input.maximum;
+        else static if (relative)
             const mass = ldexp(cast(real) weight, 1 - exponent);
         else
             const mass = cast(ulong) weight;
@@ -1601,6 +1963,12 @@ package auto allocatePartitionTable(QuantileAllocation allocation,
             }
         static if (fractional)
             if (weight < minimum) minimum = weight;
+        static if (akinshin)
+        {
+            if (!j || value < smallest) smallest = value;
+            if (!j || value > largest) largest = value;
+            squares += mass * mass;
+        }
         rows[j++] = Entry(value, mass);
         total += mass;
     }
@@ -1614,7 +1982,27 @@ package auto allocatePartitionTable(QuantileAllocation allocation,
         nodes = allocateQuantiles!(WeightedPartition!Mass, allocation)(context, capacity);
     }
     auto table = Table(Table.State(rows.move, nodes.move, total));
-    static if (fractional)
+    static if (akinshin)
+    {
+        table.minimum = smallest;
+        table.maximum = largest;
+        table.equalMass = total == input.count;
+        if (!table.equalMass)
+        {
+            table.effectiveSize = total * total / squares;
+            auto entries = table.state.entries.lightScope;
+            auto cache = table.state.nodes.lightScope;
+            auto view = AkinshinPartitionRows!(typeof(entries), typeof(cache))(
+                entries, cache, total, smallest, largest, 0);
+            const step = ldexp(1.0L, input.gridExponent + 1 - exponent);
+            if (needsExpandedPrefixes(view, squares, step))
+            {
+                table.expansionScale = scale;
+                table.squares = squares * scale * scale;
+            }
+        }
+    }
+    else static if (fractional)
     {
         table.equalMass = minimum == input.maximum;
         table.rawMasses = needsRawFractionalMasses(minimum, input.maximum, input.count);

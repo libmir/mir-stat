@@ -11,6 +11,9 @@ import std.stdio : writeln, writefln;
 
 void main(string[] args)
 {
+    if (args.length > 1 && args[1] == "wide-window")
+        return wideWindow(args[1 .. $]);
+
     uint rows = 65_536, queries = 8, rounds = 7, seed = 379;
     string pattern = "ascending", weightCase = "frequency";
     auto options = getopt(args,
@@ -22,7 +25,7 @@ void main(string[] args)
         "pattern", "repeat, cluster, random, ascending, or shuffled", &pattern);
     if (options.helpWanted)
     {
-        defaultGetoptPrinter("Weighted quantile benchmarks", options.options);
+        defaultGetoptPrinter("Weighted quantile benchmarks (also see wide-window --help)", options.options);
         return;
     }
     enforce(args.length == 1 && rows && queries && rounds, "Expected positive rows, queries and rounds");
@@ -122,5 +125,63 @@ void main(string[] args)
             break;
         default:
             throw new Exception("Unknown weight case: " ~ weightCase);
+    }
+}
+
+// Time the first lookup and one replay separately. A wide window can
+// exhaust the partition cache before the first lookup even finishes.
+private void wideWindow(string[] args)
+{
+    import std.random : randomShuffle;
+    uint rows = 4096, rounds = 3, seed = 504;
+    auto options = getopt(args,
+        "rows", "Power of two or one less, at least 7", &rows,
+        "rounds", "Measured rounds after one warm-up", &rounds,
+        "seed", "Random seed", &seed);
+    if (options.helpWanted)
+    {
+        defaultGetoptPrinter("Wide type 7 Akinshin window", options.options);
+        return;
+    }
+    const dominant = rows + (rows & 1);
+    enforce(args.length == 1 && rounds && rows >= 7 && dominant && !(dominant & (dominant - 1)),
+        "Expected positive rounds and a row count of at least 7 equal to a power of two or one less");
+    auto values = new double[rows];
+    auto weights = new double[rows];
+    foreach (i, ref v; values) v = i;
+    auto rng = Random(seed);
+    randomShuffle(values, rng);
+    foreach (i, v; values) weights[i] = v == rows - 1 ? dominant : 1;
+
+    enum a = QuantileAlgo.type7;
+    enum p = 0.01;
+    const expected = rcWeightedQuantile!a(values, weights, p);
+    writeln("rows,seed,round,method,build_ns,first_ns,repeat_ns");
+    foreach (round; 0 .. cast(ulong) rounds + 1)
+    {
+        void measure(bool partitioned)()
+        {
+            auto clock = StopWatch(AutoStart.yes);
+            static if (partitioned)
+            {
+                auto candidate = tryRcWeightedQuantileTableByPartition!a(values, weights);
+                enforce(!candidate.isNull, "Row count exceeds partition eligibility on this target");
+                auto table = candidate.get;
+            }
+            else
+                auto table = rcWeightedQuantileTableSortFirst!a(values, weights);
+            const build = clock.peek.total!"nsecs";
+            const first = table.quantile(p);
+            const elapsed = clock.peek.total!"nsecs";
+            const repeated = table.quantile(p);
+            const total = clock.peek.total!"nsecs";
+            enforce(first is expected && repeated is expected, "Wide-window result mismatch");
+            if (round)
+                writefln("%s,%s,%s,%s,%s,%s,%s", rows, seed, round,
+                    partitioned ? "partitioned" : "sorted", build, elapsed - build, total - elapsed);
+        }
+        if (round % 2) measure!true();
+        measure!false();
+        if (!(round % 2)) measure!true();
     }
 }

@@ -437,3 +437,23 @@ Partitioning can save sorting work for a few queries on large unordered samples,
 The exact-sum and signed-zero checks above apply before allocation. Each positive row retains its observation and one scaled mass. The cache holds up to 64 nodes. The pivot comparison orders equal observations by weight, matching sorted fractional ranks. A node can span several identical pairs. A binary search within that group resolves the individual row. Selection compares cumulative masses with a two-term product of probability and total mass. Type 3 compares that product with the halfway mass and uses the one-based rank to resolve ties. Equal positive weights use ordinary ranks.
 
 For types 4 through 9 the partition lookup supplies the selected row’s mass and the exact mass before it to the indexed interpolation helper. When the sorted evaluator would retain raw masses for tiny weights, exact partial sums alone do not guarantee the same rounding of the interpolation fraction. The exact evaluator can instead work on at most three stack rows. Each exterior range contributes its full mass and the value of its nearest neighbor to the selected row. This preserves the displacement within the selected row and both possible interpolation endpoints. Queries allocate no heap scratch.
+
+### Partitioned Akinshin quantiles
+
+Pass type 4 through 9 to any relative-weight partition factory, optionally with `RelativeQuantileMethod.akinshin`. The estimator determines the default query, and one `PartitionedAkinshinQuantileTable` answers all six types. The caller chooses whether to try partitioning and how to handle a decline. No one-shot or sorted call switches to partitioning.
+
+```d
+alias A = QuantileAlgo;
+auto candidate = tryWeightedQuantileTableByPartition!(A.type7)(values, weights);
+if (!candidate.isNull)
+{
+    auto median = candidate.get.quantile(0.5);
+    auto lower = candidate.get.quantile!(A.type4)(0.1);
+}
+```
+
+The common exact-sum and signed-zero checks apply. Equal positive weights use ordinary ranks. For unequal weights, write the maximum in common grid units as an odd integer times a power of two. The odd integer must divide each weight in grid units so that normalization by the maximum is exact. For example, [3, 6, 12] qualifies while [1, 2, 3] declines. If the maximum occupies b bits and there are n positive rows, require n times 2^(2b) to fit within 2^p, where p is the smaller of 64 and the significand width of `real`. This conservative bound makes the squared masses and all their partial sums exact under both normalizations. It also excludes weights small enough to require the raw-mass scan. All eligibility checks finish before allocation.
+
+The table owns one value and one normalized mass per positive row, plus the same bounded partition cache as fractional ranks. It retains the extrema and effective sample size. When either limiting window edge could be close to a grid point, construction probes the neighboring suffixes to apply the sorted evaluator's clamping test. If needed, the table records the scale and squared mass for the compensated evaluator. The indexed view reconstructs its exact power-of-two normalized prefixes with zero low parts. These probes cannot cause a decline.
+
+Ordinary windows locate both edges using the same reflected and shifted CDF comparisons as sorted queries. A partition orders tied values by weight and resolves repeated identical pairs by rank. A small fixed stack cache retains recent rows through the scaling and overlap passes. Both evaluators preserve sorted accumulation order and allocate no query scratch on the heap. Copies share mutable partitions and must be queried serially. Partitioning can save work for a few nearby queries on large unordered samples. Wide windows, scattered queries and cache exhaustion can favor sorted tables.
