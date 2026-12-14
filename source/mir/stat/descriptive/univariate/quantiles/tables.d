@@ -1254,12 +1254,25 @@ version (mir_stat_test)
 @safe pure nothrow @nogc unittest
 {
     import mir.stat.descriptive.univariate.quantiles.weighted : tryRcWeightedQuantileTableByPartition;
-    // The target lies in the second (10, 2) row. Type 7 interpolates
-    // one eighth of the way from that row to 20.
+    // Equal positive weights use ordinary ranks, even with a skipped row.
+    const int[5] values = [30, 10, 99, 0, 20], weights = [2, 2, 0, 2, 2];
+    auto table = tryRcWeightedQuantileTableByPartition!(QuantileAlgo.type3)(values, weights);
+    assert(!table.isNull && table.get.length == 4);
+    assert(table.get.quantile(0.375) == 10);
+    assert(table.get.quantile!(QuantileAlgo.type7)(0.25) == 7.5);
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.weighted : tryRcWeightedQuantileTableByPartition;
+    // Targets in the first and second (10, 2) rows interpolate toward
+    // different neighbors, one eighth of the way to 0 and 20 respectively.
     const int[4] values = [0, 10, 10, 20], weights = [1, 2, 2, 1];
     auto table = tryRcWeightedQuantileTableByPartition!(QuantileAlgo.type7, RelativeQuantileMethod.fractionalRank)(
         values, weights);
-    assert(!table.isNull && table.get.quantile(0.8125) == 11.25);
+    assert(!table.isNull && table.get.quantile(0.1875) == 8.75);
+    assert(table.get.quantile(0.8125) == 11.25);
 }
 
 version (mir_stat_test)
