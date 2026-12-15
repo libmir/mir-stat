@@ -8,7 +8,7 @@ module mir.stat.benchmark.moment_matrices;
 import mir.stat.benchmark.cases: Result, Transform;
 
 package(mir.stat) Result[] measureMoments(bool transpose)(string name, size_t iterations,
-    size_t n, size_t columns, ulong seed, string[] selected, size_t rounds, size_t warmup)
+    size_t n, size_t columns, ulong seed, string[] selected, size_t rounds, size_t warmup, Transform transform)
 {
     import mir.math.internal.benchmark: benchmarkPrepared, BenchmarkSchedule;
     import mir.math.sum: Summation;
@@ -19,7 +19,7 @@ package(mir.stat) Result[] measureMoments(bool transpose)(string name, size_t it
     import mir.random.variable: NormalVariable;
     import mir.stat.benchmark.linear_algebra: algebraAlgorithms;
     import mir.stat.descriptive.multivariate: covariance, covarianceInto, covarianceWithWorkspace,
-        correlation, correlationInto, correlationWithWorkspace;
+        correlation, correlationInto, correlationWithWorkspace, CovarianceAlgo, CorrelationAlgo;
     import std.algorithm: canFind, count;
     import std.conv: to;
     import std.exception: enforce;
@@ -73,6 +73,15 @@ package(mir.stat) Result[] measureMoments(bool transpose)(string name, size_t it
                 sum += (x[i, k] - means[i]) * (x[j, k] - means[j]);
             reference[i, j] = reference[j, i] = cast(double)(sum / (columns - 1));
         }
+        // Centering preserves covariance and positive scaling preserves
+        // correlation. Keep the reference based on the original observations.
+        if (transform != Transform.none)
+            foreach (i; 0 .. n)
+            {
+                const scale = transform == Transform.standardize ? sqrt(reference[i, i]) : 1.0;
+                foreach (k; 0 .. columns)
+                    x[i, k] = cast(double)((x[i, k] - means[i]) / scale);
+            }
         if (pearson)
             foreach (i; 0 .. n)
             {
@@ -100,13 +109,25 @@ package(mir.stat) Result[] measureMoments(bool transpose)(string name, size_t it
         if (!allocating) dst[] = double.nan;
     }
 
-    Result[] measure(alias allocate, alias into, alias workspace)()
+    Result[] measure(alias algorithm)()
     {
-        double defaultGC() { allocated = allocate(x); return allocated[0, n - 1]; }
-        double defaultInto() { into(x, dst); return dst[0, n - 1]; }
-        double fastGC() { allocated = allocate!(Summation.fast)(x); return allocated[0, n - 1]; }
-        double fastInto() { into!(Summation.fast)(x, dst); return dst[0, n - 1]; }
-        double withWorkspace() { workspace(x, dst, work); return dst[0, n - 1]; }
+        static if (is(typeof(algorithm) == CorrelationAlgo))
+        {
+            alias allocate = correlation;
+            alias into = correlationInto;
+            alias workspace = correlationWithWorkspace;
+        }
+        else
+        {
+            alias allocate = covariance;
+            alias into = covarianceInto;
+            alias workspace = covarianceWithWorkspace;
+        }
+        double defaultGC() { allocated = allocate!algorithm(x); return allocated[0, n - 1]; }
+        double defaultInto() { into!algorithm(x, dst); return dst[0, n - 1]; }
+        double fastGC() { allocated = allocate!(algorithm, Summation.fast)(x); return allocated[0, n - 1]; }
+        double fastInto() { into!(algorithm, Summation.fast)(x, dst); return dst[0, n - 1]; }
+        double withWorkspace() { workspace!algorithm(x, dst, work); return dst[0, n - 1]; }
         alias functions = AliasSeq!(defaultGC, defaultInto, fastGC, fastInto, withWorkspace);
         static assert(functions.length == enabled.length);
         auto id = name ~ "_" ~ columns.to!string ~ (transpose ? "_transposed" : "_rowMajor");
@@ -120,21 +141,32 @@ package(mir.stat) Result[] measureMoments(bool transpose)(string name, size_t it
             size_t ordinal;
             foreach (i, label; labels) if (enabled[i])
             {
-                results ~= Result(id, label, values[i], elapsed[i], Transform.none,
+                results ~= Result(id, label, values[i], elapsed[i], transform,
                     round + 1, (ordinal + active - first) % active + 1);
                 ++ordinal;
             }
         }
         return results;
     }
-    if (pearson) return measure!(correlation, correlationInto, correlationWithWorkspace)();
-    return measure!(covariance, covarianceInto, covarianceWithWorkspace)();
+    if (pearson)
+    {
+        final switch (transform)
+        {
+        case Transform.none: return measure!(CorrelationAlgo.hybrid)();
+        case Transform.center: return measure!(CorrelationAlgo.assumeZeroMean)();
+        case Transform.standardize: return measure!(CorrelationAlgo.assumeStandardized)();
+        }
+    }
+    return transform == Transform.center
+        ? measure!(CovarianceAlgo.assumeZeroMean)() : measure!(CovarianceAlgo.hybrid)();
 }
 
 unittest
 {
     import mir.stat.benchmark.linear_algebra: runAlgebra;
     import std.exception: assertThrown;
+    import std.math: abs;
+    assertThrown!Exception(runAlgebra("covarianceMatrix", 1, 3, 5489, [], 1, 0, false, 7, Transform.standardize));
     foreach (name; ["covarianceMatrix", "correlationMatrix"])
     {
         foreach (columns; [size_t(0), size_t(1), size_t.max])
@@ -143,5 +175,17 @@ unittest
         assert(rows.length == 4 && rows[0].functionName == name ~ "_7_transposed");
         assert(rows[0].algorithm == "fastInto" && rows[0].position == 1 && rows[2].position == 2);
         assert(runAlgebra(name, 1, 1, 5489, [], 1, 0, false, 2).length == 5);
+        foreach (transpose; [false, true])
+        foreach (transform; [Transform.center, Transform.standardize])
+        {
+            if (name == "covarianceMatrix" && transform == Transform.standardize) continue;
+            auto prepared = runAlgebra(name, 1, 3, 5489, [], 1, 0, transpose, 7, transform);
+            assert(prepared.length == 5);
+            foreach (result; prepared)
+            {
+                assert(result.transform == transform);
+                assert(abs(result.value - rows[0].value) < 1e-10);
+            }
+        }
     }
 }

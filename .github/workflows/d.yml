@@ -160,6 +160,19 @@ jobs:
     - name: Smoke test transposed native D linear algebra benchmarks
       run: dub -q run mir-stat:benchmarks --config=native-d --build=release -- --function=linearAlgebra --layout=transposed --iterations=2 --rounds=2 --warmup=1 --size=8 --format=csv
 
+    - name: Check prepared matrix benchmark CSV output
+      shell: pwsh
+      run: |
+        foreach ($case in 'covarianceMatrix,center', 'correlationMatrix,center', 'correlationMatrix,standardize') {
+          $name, $transform = $case.Split(',')
+          $csv = dub -q run mir-stat:benchmarks --config=native-d --build=release -- --function=$name --transform=$transform --iterations=1 --rounds=1 --warmup=0 --size=3 --columns=7 --format=csv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $rows = $csv | ConvertFrom-Csv
+          if ($rows.Count -ne 5 -or ($rows.transform -ne $transform)) {
+            throw "Unexpected CSV output for $case"
+          }
+        }
+
   # Optimized compilation dominates runtime; run it alongside the other suites.
   release:
     name: Optimized release tests (${{ matrix.os }}, ${{ matrix.dc.channel }})
