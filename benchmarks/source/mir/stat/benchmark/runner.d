@@ -76,7 +76,7 @@ int main(string[] args)
         foreach (name; names)
         {
             auto results = algebra
-                ? runAlgebra(name, iterations, size, seed, algorithms, rounds, warmup, layout == "transposed", columns)
+                ? runAlgebra(name, iterations, size, seed, algorithms, rounds, warmup, layout == "transposed", columns, transform)
                 : runFunction(name, iterations, size, seed, transform, algorithms, rounds, warmup);
             foreach (result; results)
             {

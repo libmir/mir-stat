@@ -47,7 +47,10 @@ void validateAlgebra(string name, size_t iterations, size_t size, Transform tran
 {
     enforce(iterations > 0 && rounds > 0, "Iterations and rounds must be positive");
     enforce(size > 0 && size <= 4096, "Matrix order must be between 1 and 4096");
-    enforce(transform == Transform.none, "Linear algebra benchmarks require --transform=none");
+    enforce(transform == Transform.none ||
+        (transform == Transform.center && (name == "covarianceMatrix" || name == "correlationMatrix")) ||
+        (transform == Transform.standardize && name == "correlationMatrix"),
+        "Unsupported input transformation for " ~ name);
     auto choices = algebraAlgorithms(name);
     foreach (choice; selected)
         enforce(choices.canFind(choice), "Unknown algorithm for " ~ name ~ ": " ~ choice);
@@ -75,16 +78,17 @@ private double singleTriangle(V, M)(V x, M a)
 
 /// Run a benchmark family with shared seeded inputs and return checked per-round results.
 Result[] runAlgebra(string name, size_t iterations, size_t size, ulong seed,
-    string[] selected, size_t rounds, size_t warmup, bool transpose = false, size_t columns = 32)
+    string[] selected, size_t rounds, size_t warmup, bool transpose = false, size_t columns = 32,
+    Transform transform = Transform.none)
 {
-    validateAlgebra(name, iterations, size, Transform.none, selected, rounds);
+    validateAlgebra(name, iterations, size, transform, selected, rounds);
     switch (name)
     {
     case "covarianceMatrix", "correlationMatrix":
         import mir.stat.benchmark.moment_matrices: measureMoments;
         return transpose
-            ? measureMoments!true(name, iterations, size, columns, seed, selected, rounds, warmup)
-            : measureMoments!false(name, iterations, size, columns, seed, selected, rounds, warmup);
+            ? measureMoments!true(name, iterations, size, columns, seed, selected, rounds, warmup, transform)
+            : measureMoments!false(name, iterations, size, columns, seed, selected, rounds, warmup, transform);
     case "crossprod": return measureCrossProduct!true(name,iterations,size,seed,selected,rounds,warmup,transpose);
     case "tcrossprod": return measureCrossProduct!false(name,iterations,size,seed,selected,rounds,warmup,transpose);
     case "symmetricColumn": return measureSymmetric!(false, false, true)(name,iterations,size,seed,selected,rounds,warmup,transpose);

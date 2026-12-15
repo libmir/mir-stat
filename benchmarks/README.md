@@ -140,8 +140,9 @@ Run the separate group with smaller defaults (matrix order 32 and 20 iterations)
 dub run mir-stat:benchmarks --config=native-d --build=release --compiler=ldc2 -- --function=linearAlgebra --size=64 --iterations=20 --rounds=8 --warmup=3 --format=csv
 ```
 
-`--function=all` retains the existing statistics cases. Linear algebra accepts
-`--transform=none` only. Choose `--layout=rowMajor` or `--layout=transposed`;
+`--function=all` retains the existing statistics cases. Linear algebra requires
+`--transform=none` except for the individual covariance and correlation matrix
+benchmarks. Choose `--layout=rowMajor` or `--layout=transposed`;
 the latter stores the same logical matrices through transposed descriptors,
 including output and factor workspaces. CSV function names include the layout.
 `--size` is the square matrix order (1 through 4096), not the element count.
@@ -288,8 +289,9 @@ dub run --quiet mir-stat:benchmarks --config=native-d --build=release --compiler
 OPENBLAS_NUM_THREADS=1 dub run --quiet mir-stat:benchmarks --config=openblas --build=release --compiler=ldc2 -- --function=correlationMatrix --size=32 --columns=1024 --iterations=10 --rounds=10 --warmup=2 --format=csv
 ```
 
-Both cases use the hybrid algorithm and ordinary seeded normal inputs.
+By default both cases use the hybrid algorithm and seeded normal inputs.
 Covariance uses sample normalization. Select forms with `--algorithms`.
+The table describes the default `--transform=none` case.
 
 | Form | Summation | Storage allocated per call | Computation |
 | --- | --- | --- | --- |
@@ -306,6 +308,19 @@ With `--layout=transposed`, caller-owned output and scratch are transposed,
 while allocating forms use dense row-major storage. Those comparisons
 include differences in memory access as well as allocation.
 Compare `fastInto,workspace` to study the two allocation-free fast paths.
+
+To measure inputs that are already prepared, use `--transform=center` with
+either function to select `assumeZeroMean`. For `correlationMatrix`,
+`--transform=standardize` produces sample z-scores and selects
+`assumeStandardized`. All five forms use the selected algorithm. The runner
+transforms each row outside the timed call and records the transformation in
+the results. For these inputs `fastGC` allocates only the output and
+`workspace` accepts its usual scratch buffer but leaves it untouched.
+Both compute the cross-product directly from the input.
+
+```sh
+OPENBLAS_NUM_THREADS=1 dub run --quiet mir-stat:benchmarks --config=openblas --build=release --compiler=ldc2 -- --function=correlationMatrix --transform=standardize --algorithms=fastInto,workspace --size=32 --columns=1024 --iterations=10 --rounds=10 --warmup=2 --format=csv
+```
 
 Each iteration shares one fresh input across the selected forms. Caller-owned
 buffers are reused. Outside timing, the runner checks every entry against a
