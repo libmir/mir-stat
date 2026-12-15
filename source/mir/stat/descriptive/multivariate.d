@@ -5205,7 +5205,7 @@ At least two observations and positive variance in every row are required.
 Pass the algorithm before the summation policy or pass just the policy for
 `hybrid`. The default, `Summation.appropriate`, selects pairwise summation
 for floating-point rows even when BLAS is available.
-With pairwise summation, `hybrid` and `twoPass` reuse row means and centered
+With scalar reductions, `hybrid` and `twoPass` reuse row means and centered
 sums of squares across pairs. Rows that require scaling are identified once
 and scaled before computing the affected correlations.
 With `Summation.fast`, `hybrid` and `twoPass` center rows in an input-shaped
@@ -5556,6 +5556,8 @@ unittest
 Write pairwise Pearson correlation into caller storage using scalar reductions.
 Even `Summation.fast` uses scalar reductions here. Use `correlationWithWorkspace`
 for optional BLAS acceleration.
+For `hybrid` and `twoPass`, dst caches row means and centered sums of squares
+computed with the selected summation policy.
 At least two observations and positive variance in every row are required.
 
 Params:
@@ -5580,14 +5582,12 @@ void correlationInto(CorrelationAlgo correlationAlgo = CorrelationAlgo.hybrid,
     auto output = dst.asView;
     enum mode = matrixSummation!(summation, typeof(input));
     checkMatrixShape(input, output, 2);
-    static if (mode == Summation.pairwise &&
-        (correlationAlgo == CorrelationAlgo.hybrid || correlationAlgo == CorrelationAlgo.twoPass))
-        pairwiseCorrelationInto!correlationAlgo(input, output);
+    static if (correlationAlgo == CorrelationAlgo.hybrid || correlationAlgo == CorrelationAlgo.twoPass)
+        pairCorrelationInto!(correlationAlgo, mode)(input, output);
     else foreach (i; 0 .. input.length!0)
         foreach (j; i .. input.length!0)
         {
-            static if (correlationAlgo == CorrelationAlgo.hybrid || correlationAlgo == CorrelationAlgo.twoPass ||
-                correlationAlgo == CorrelationAlgo.assumeZeroMean)
+            static if (correlationAlgo == CorrelationAlgo.assumeZeroMean)
                 auto value = matrixCorrelation!(Element!X, mode, correlationAlgo)(input[i], input[j]);
             else static if (correlationAlgo == CorrelationAlgo.online)
                 auto value = onlineMatrixCorrelation!(Element!X, mode)(input[i], input[j]);
@@ -5712,13 +5712,12 @@ private auto scaledCorrelationRow(T, bool zeroMean = false, R)(return scope R ro
     return scaledMomentRow!(T, zeroMean)(row, rowScaleExponent!(T, true)(row));
 }
 
-private void pairwiseCorrelationInto(CorrelationAlgo algorithm, X, D)(X x, D dst)
+private void pairCorrelationInto(CorrelationAlgo algorithm, Summation mode, X, D)(X x, D dst)
 {
     import mir.math.common: sqrt;
     import mir.stat.descriptive.univariate: VarianceAccumulator, VarianceAlgo;
 
     alias T = Element!X;
-    enum mode = Summation.pairwise;
     // Cache means on the diagonal and centered sums of squares in the
     // first column. Zero marks rows that need the scaled calculation.
     T firstSquares = 0;
@@ -6365,9 +6364,10 @@ version(mir_stat_test_moment_matrices)
     import mir.ndslice.slice: sliced;
     import mir.ndslice.topology: universal;
 
-    // The first two rows give centered products [a, 1, -a, -1].
-    // Pairwise addition cancels them. Rows 2 and 4 need scaling for
-    // underflow and overflow respectively, including when paired.
+    // The first two rows have exact products [a, 1, -a, -1]. Pairwise
+    // summation gives zero correlation, while naive summation gives a
+    // negative result. Rows 2 and 4 need scaling for underflow and
+    // overflow respectively, including when paired.
     enum a = 0x1p60;
     enum b = 0x1p-600;
     enum c = 0x1p600;
@@ -6379,12 +6379,17 @@ version(mir_stat_test_moment_matrices)
     // Use the unscaled counterparts for the scalar reference.
     immutable size_t[5] source = [0, 1, 0, 3, 3];
     static foreach (algorithm; [CorrelationAlgo.hybrid, CorrelationAlgo.twoPass])
+    static foreach (mode; [Summation.pairwise, Summation.fast, Summation.naive, Summation.kahan,
+                          Summation.kbn, Summation.kb2, Summation.precise, Summation.decimal])
     {
-        correlationInto!(algorithm, Summation.pairwise)(x, dst);
-        assert(dst[0, 1] == 0);
+        correlationInto!(algorithm, mode)(x, dst);
+        static if (mode == Summation.pairwise)
+            assert(dst[0, 1] == 0);
+        else static if (mode == Summation.naive)
+            assert(dst[0, 1] < 0);
         foreach (i; 0 .. 5) foreach (j; 0 .. 5)
         {
-            const expected = correlation!(algorithm, Summation.pairwise)(x[source[i]], x[source[j]]);
+            const expected = correlation!(algorithm, mode)(x[source[i]], x[source[j]]);
             assert(approxEqual(dst[i, j], expected));
             assert(dst[i, j] == dst[j, i]);
         }
