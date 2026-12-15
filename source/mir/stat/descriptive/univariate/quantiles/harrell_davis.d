@@ -735,13 +735,14 @@ version(mir_stat_test)
     struct Row { double value; ulong cumulative; }
     static struct Rows
     {
-        size_t* reads;
         size_t step;
+        size_t reads;
         enum length = n;
         size_t opDollar() const { return length; }
         Row opIndex(size_t i)
         {
-            ++*reads;
+            ++reads;
+            assert(reads < length);
             return Row(i < step ? 0 : 1, i + 1);
         }
     }
@@ -750,10 +751,8 @@ version(mir_stat_test)
         const p = cast(real)step / n;
         const Row[2] grouped = [Row(0, step), Row(1, n)];
         const expected = weightedHarrellDavisAt!(real, true, true)(grouped[], p, n, n);
-        size_t reads;
-        const actual = weightedHarrellDavisAt!(real, true, true)(Rows(&reads, step), p, n, n);
+        const actual = weightedHarrellDavisAt!(real, true, true)(Rows(step), p, n, n);
         assert(fabs(actual - expected) < 1e-12L);
-        assert(reads < n);
     }
 }
 
