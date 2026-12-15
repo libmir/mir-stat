@@ -32,3 +32,14 @@ The runner prints CSV. Compare median `total_ns` across rounds for end-to-end co
 For table rows, `prepared_sequence_ns` reports the mean time to answer one full probability sequence on the same table after its first use. The runner repeats the sequence enough times to time at least 4096 scalar queries in one interval and checks all results afterward. This separate warm-table measurement is useful when a single query takes less than a clock tick. Divide by the number of probabilities for the average cost per query. The column is empty for scalar and batch rows.
 
 Try 32, 2048, and 65536 rows and 1, 8, 16, and 64 queries. Choose `repeat` for the median, `cluster` for probabilities near the median, and `random` for probabilities across the distribution. `ascending` queries the evenly spaced interior probabilities in order. `shuffled` queries exactly that grid in a seeded permutation. To compare machines or revisions, record the compiler version, build flags, dependency versions, seed, and workload. The benchmark uses GC-backed APIs, unordered integer observations, and weights including zeros.
+
+## Wide Akinshin windows
+
+From `benchmarks/weighted-quantiles`, run the same first-percentile query twice on each RC table. A dominant weight on the largest observation makes the type 7 window cover roughly half the rows. This exercises the in-place interval sort and both passes over the contributing rows.
+
+```sh
+dub run --quiet --build=release --compiler=ldc2 -- wide-window --rows=4096 --rounds=3 --seed=504
+dub run --quiet --build=release --compiler=ldc2 -- wide-window --rows=4095 --rounds=3 --seed=504
+```
+
+For a power of two m, use m rows for the ordinary window calculation or m - 1 for a compensated window with its limiting edge on a mass boundary. The largest observation has weight m and all others have unit weight. Try doubling m to check scaling. The runner reports construction, the first lookup and one immediate repeat separately in nanoseconds. It alternates table order after a warm-up and checks both results against the one-shot estimate outside the timed region.
