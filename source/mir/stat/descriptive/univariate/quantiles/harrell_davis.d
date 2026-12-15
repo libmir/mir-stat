@@ -527,29 +527,35 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
         }
         const window = queryWindow();
         const lower = window.lower, upper = window.upper;
-        // The near-median edge check is needed only within the window or
-        // its rounding margin. Search each tail in its own mass coordinate.
-        if (edge.radius != 0)
+        // Near the median, leave a margin for edgeOverlap in mass units.
+        // Elsewhere skip a row only when both coordinates put it strictly
+        // outside the window. A rounded prefix can hide a suffix overlap.
+        size_t bound(bool upperEdge)(size_t lo)
         {
-            const cutoff = (edge.lower - edge.radius) * total;
-            size_t bound(bool upper)(size_t lo)
+            const cutoff = edge.radius == 0 ? 0 : (edge.lower - edge.radius) * total;
+            size_t hi = workspace.length;
+            while (lo < hi)
             {
-                size_t hi = workspace.length;
-                while (lo < hi)
+                const mid = lo + (hi - lo) / 2;
+                bool advance;
+                if (edge.radius != 0)
                 {
-                    const mid = lo + (hi - lo) / 2;
-                    static if (upper)
-                        const advance = upperMass(mid) >= cutoff;
+                    static if (upperEdge)
+                        advance = upperMass(mid) >= cutoff;
                     else
-                        const advance = workspace[mid].cumulative < cutoff;
-                    if (advance) lo = mid + 1;
-                    else hi = mid;
+                        advance = workspace[mid].cumulative < cutoff;
                 }
-                return lo;
+                else static if (upperEdge)
+                    advance = lowerCoordinate(mid) <= upper || upperCoordinate(mid) >= window.upperTail;
+                else
+                    advance = lowerCoordinate(mid + 1) < lower && upperCoordinate(mid + 1) > window.lowerTail;
+                if (advance) lo = mid + 1;
+                else hi = mid;
             }
-            first = bound!false(0);
-            end = bound!true(first);
+            return lo;
         }
+        first = bound!false(0);
+        end = bound!true(first);
         // Only exterior rows very close to either edge risk losing their
         // entire contribution. Both passes must agree on their support.
         real edgeOverlap(size_t i, real right)
@@ -716,6 +722,38 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
     if (normalized < low) normalized = low;
     if (normalized > high) normalized = high;
     return finish(normalized * scale);
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.math : fabs;
+
+    // A step inside the window has the same estimate with unit rows or
+    // two grouped counts. Count reads to catch a full scan in either pass.
+    enum n = 65_536;
+    struct Row { double value; ulong cumulative; }
+    static struct Rows
+    {
+        size_t step;
+        size_t reads;
+        enum length = n;
+        size_t opDollar() const { return length; }
+        Row opIndex(size_t i)
+        {
+            ++reads;
+            assert(reads < length);
+            return Row(i < step ? 0 : 1, i + 1);
+        }
+    }
+    foreach (step; [n / 4, 3 * n / 4])
+    {
+        const p = cast(real)step / n;
+        const Row[2] grouped = [Row(0, step), Row(1, n)];
+        const expected = weightedHarrellDavisAt!(real, true, true)(grouped[], p, n, n);
+        const actual = weightedHarrellDavisAt!(real, true, true)(Rows(step), p, n, n);
+        assert(fabs(actual - expected) < 1e-12L);
+    }
 }
 
 // Present ordinary order statistics to the beta kernel without storing unit weights.
