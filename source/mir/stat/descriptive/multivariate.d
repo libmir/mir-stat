@@ -2,13 +2,19 @@
 This module contains algorithms for multivariate descriptive statistics.
 
 With one matrix, $(LREF covariance) and $(LREF correlation) treat rows as
-variables and columns as observations. Their Into forms compute scalar pairs
-directly in caller storage.
-Floating-point matrix inputs use pairwise summation by default. Select
-`Summation.fast` or call the WithWorkspace forms to enable optional BLAS
-acceleration for hybrid, twoPass and algorithms that assume centered inputs.
-For hybrid and twoPass, the WithWorkspace forms center each row in scratch
-storage and scale it to unit length for correlation.
+variables and columns as observations. The allocating and Into forms use
+pairwise summation by default for floating-point matrices, even with BLAS.
+The Into forms write to caller storage without scratch. With explicit
+`Summation.fast`, they can use BLAS directly on rows that the caller
+declares centered (`assumeZeroMean`) or standardized (`assumeStandardized`
+for correlation). All other Into calls use scalar reductions.
+For `hybrid` and `twoPass`, use an allocating form with `Summation.fast`
+or supply scratch to a WithWorkspace form to enable BLAS. These paths
+center each row in scratch and scale it to unit length for correlation.
+The BLAS path requires `float` or `double` storage with a compatible layout
+for both input and output. Dense matrices and their transposes qualify.
+Computed views use D reductions. BLAS can change rounding and may be slower
+for some shapes, depending on the hardware and BLAS implementation.
 The centered covariance paths subtract the mean of the centered values
 when a large offset could hide part of the row mean.
 Hybrid and twoPass correlation rescale and shift individual rows when
@@ -2514,8 +2520,8 @@ triggers a scaled reduction of that pair before normalization.
 Online covariance checks the first nonzero observation of each row for
 underflow risk before accumulating. It may repeat the update with shifted
 or scaled rows for large offsets or overflowing products.
-Use `covarianceInto` for scalar reductions or `covarianceWithWorkspace` to
-reuse caller-owned storage for the fast path.
+Use `covarianceInto` to supply just the output. For `hybrid` and `twoPass`,
+`covarianceWithWorkspace` also takes scratch for the fast cross-product.
 
 If `x` and `y` are both slices or convertible to slices, then they must be
 one-dimensional.
@@ -2872,9 +2878,14 @@ unittest
 }
 
 /++
-Write pairwise covariance into caller storage using scalar reductions.
-Even `Summation.fast` uses scalar reductions here. Use `covarianceWithWorkspace`
-for optional BLAS acceleration.
+Write pairwise covariance into caller storage without scratch.
+`covarianceInto!(CovarianceAlgo.assumeZeroMean, Summation.fast)(x, dst)`
+uses a BLAS symmetric cross-product when BLAS is available and the input
+and output types and layouts are eligible. This call assumes the caller
+has already centered each row. BLAS may change rounding.
+If BLAS is unavailable or ineligible, or the algorithm or summation policy
+differs, the calculation uses scalar reductions.
+For `hybrid` and `twoPass`, use `covarianceWithWorkspace` to enable BLAS.
 For hybrid and twoPass, dst caches row means and any centering corrections.
 Sample covariance requires at least two observations, population covariance at least one.
 
@@ -2897,6 +2908,13 @@ void covarianceInto(CovarianceAlgo covarianceAlgo = CovarianceAlgo.hybrid,
     auto input = x.asView;
     auto output = dst.asView;
     checkMatrixShape(input, output, isPopulation ? 1 : 2);
+    static if (summation == Summation.fast && covarianceAlgo == CovarianceAlgo.assumeZeroMean)
+    {
+        import mir.stat.internal.linearAlgebra.crossproducts: tryBlasSelfProduct;
+        import mir.stat.internal.linearAlgebra.types: TrianglePolicy;
+        if (tryBlasSelfProduct!(TrianglePolicy.upper)(input, output))
+            return divideCrossProduct(input, output, isPopulation);
+    }
     static if (covarianceAlgo == CovarianceAlgo.hybrid || covarianceAlgo == CovarianceAlgo.twoPass)
         pairCovarianceInto!summation(input, output, isPopulation);
     else
@@ -5216,8 +5234,8 @@ when available and falls back to D otherwise. The `online` and `naive`
 algorithms compute each pair independently for every summation policy.
 Online correlation may repeat the update with shifted or scaled observations
 when large offsets or extreme magnitudes threaten precision.
-Use `correlationInto` for scalar reductions or `correlationWithWorkspace` to
-reuse caller-owned storage for the fast path.
+Use `correlationInto` to supply just the output. For `hybrid` and `twoPass`,
+`correlationWithWorkspace` also takes scratch for the fast cross-product.
 
 If `x` and `y` are both slices or convertible to slices, then they must be
 one-dimensional.
@@ -5554,12 +5572,19 @@ unittest
 }
 
 /++
-Write pairwise Pearson correlation into caller storage using scalar reductions.
-Even `Summation.fast` uses scalar reductions here. Use `correlationWithWorkspace`
-for optional BLAS acceleration.
-For `hybrid`, `twoPass` and `assumeZeroMean`, dst caches centered sums of
-squares computed with the selected summation policy. The first two
-algorithms also cache row means.
+Write pairwise Pearson correlation into caller storage without scratch.
+With explicit `Summation.fast`, use `CorrelationAlgo.assumeZeroMean` for
+already centered rows or `CorrelationAlgo.assumeStandardized` for z-scores.
+These calls use a BLAS symmetric cross-product when BLAS is available and
+the input and output types and layouts are eligible. BLAS may change rounding.
+For `assumeZeroMean`, if any row's sum of squares overflows or is too small
+for reliable normalization, the calculation retries with scaled scalar reductions.
+If BLAS is unavailable or ineligible, or a different algorithm or summation
+policy is selected, the calculation uses scalar reductions.
+For `hybrid` and `twoPass`, use `correlationWithWorkspace` to enable BLAS.
+With scalar reductions, `hybrid`, `twoPass` and `assumeZeroMean` cache
+centered sums of squares in dst using the selected summation policy.
+The first two algorithms also cache row means.
 At least two observations and positive variance in every row are required.
 
 Params:
@@ -5584,6 +5609,19 @@ void correlationInto(CorrelationAlgo correlationAlgo = CorrelationAlgo.hybrid,
     auto output = dst.asView;
     enum mode = matrixSummation!(summation, typeof(input));
     checkMatrixShape(input, output, 2);
+    static if (summation == Summation.fast && (correlationAlgo == CorrelationAlgo.assumeZeroMean ||
+        correlationAlgo == CorrelationAlgo.assumeStandardized))
+    {
+        import mir.stat.internal.linearAlgebra.crossproducts: tryBlasSelfProduct;
+        import mir.stat.internal.linearAlgebra.types: TrianglePolicy;
+        if (tryBlasSelfProduct!(TrianglePolicy.upper)(input, output))
+        {
+            static if (correlationAlgo == CorrelationAlgo.assumeZeroMean)
+                return normalizeCenteredCorrelation(input, output);
+            else
+                return divideCrossProduct(input, output, inputStandardization == InputStandardization.population);
+        }
+    }
     static if (correlationAlgo == CorrelationAlgo.hybrid || correlationAlgo == CorrelationAlgo.twoPass ||
         correlationAlgo == CorrelationAlgo.assumeZeroMean)
         pairCorrelationInto!(correlationAlgo, mode)(input, output);
@@ -5987,39 +6025,50 @@ private void correlationWithoutWorkspace(CorrelationAlgo algorithm, Summation mo
     }
     else static if (mode == Summation.fast && algorithm == CorrelationAlgo.assumeZeroMean)
     {
-        import mir.math.common: sqrt;
         import mir.stat.internal.linearAlgebra.crossproducts: tcrossprodInto;
         import mir.stat.internal.linearAlgebra.types: TrianglePolicy;
 
         checkMatrixShape(x, dst, 2);
         tcrossprodInto!(TrianglePolicy.upper)(x, dst);
-        // Keep the row norms on the diagonal until their last use. If
-        // squaring lost range, retry with scaled rows and no translation.
-        foreach (i; 0 .. x.length!0)
-        {
-            if (needsCorrelationScaling(Element!X(0), dst[i, i], x.length!1))
-                return correlationInto!(algorithm, mode)(x, dst);
-            dst[i, i] = sqrt(dst[i, i]);
-        }
-        foreach (i; 0 .. x.length!0)
-        {
-            foreach (j; i + 1 .. x.length!0)
-                dst[j, i] = dst[i, j] = dst[i, j] / (dst[i, i] * dst[j, j]);
-            dst[i, i] = 1;
-        }
+        normalizeCenteredCorrelation(x, dst);
     }
     else
         correlationInto!(algorithm, mode, standardization)(x, dst);
 }
 
+private void normalizeCenteredCorrelation(X, D)(X x, D dst)
+{
+    import mir.math.common: sqrt;
+
+    // Keep the row norms on the diagonal until their last use. If
+    // squaring lost range, retry with scaled rows and no translation.
+    foreach (i; 0 .. x.length!0)
+    {
+        if (needsCorrelationScaling(Element!X(0), dst[i, i], x.length!1))
+            return pairCorrelationInto!(CorrelationAlgo.assumeZeroMean, Summation.fast)(x, dst);
+        dst[i, i] = sqrt(dst[i, i]);
+    }
+    foreach (i; 0 .. x.length!0)
+    {
+        foreach (j; i + 1 .. x.length!0)
+            dst[j, i] = dst[i, j] = dst[i, j] / (dst[i, i] * dst[j, j]);
+        dst[i, i] = 1;
+    }
+}
+
 // Centered covariance and standardized correlation share the same divisor.
 private void normalizedCrossProduct(X, D)(X x, D dst, bool population)
 {
-    import std.math: isFinite;
     import mir.stat.internal.linearAlgebra.crossproducts: tcrossprodInto;
     import mir.stat.internal.linearAlgebra.types: TrianglePolicy;
 
     tcrossprodInto!(TrianglePolicy.upper)(x, dst);
+    divideCrossProduct(x, dst, population);
+}
+
+private void divideCrossProduct(X, D)(X x, D dst, bool population)
+{
+    import std.math: isFinite;
     const divisor = Element!X(x.length!1 - (population ? 0 : 1));
     foreach (i; 0 .. x.length!0)
         foreach (j; i .. x.length!0)
@@ -6302,6 +6351,42 @@ version(mir_stat_test_moment_matrices)
     assert(dst[1, 0] == -0.5);
     foreach (value; scratch)
         assert(value == 42);
+}
+
+version(mir_stat_test_moment_matrices)
+@safe @nogc unittest
+{
+    import mir.math.common: approxEqual;
+    import mir.ndslice.dynamic: transposed;
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: map, universal;
+
+    immutable double[6] z = [-1, 0, 1, 0, 1, -1];
+    auto x = z[].sliced(2, 3);
+    double[4] result;
+    auto dst = result[].sliced(2, 2).universal.transposed;
+    covarianceInto!(CovarianceAlgo.assumeZeroMean, Summation.fast)(x, dst, true);
+    assert(approxEqual(dst[0, 1], -1.0 / 3) && dst[0, 1] == dst[1, 0]);
+    correlationInto!(CorrelationAlgo.assumeStandardized, Summation.fast)(x, dst);
+    assert(dst[0, 0] == 1 && dst[0, 1] == -0.5 && dst[0, 1] == dst[1, 0]);
+
+    immutable double[8] population = [-1, 1, -1, 1, 1, -1, 1, -1];
+    correlationInto!(CorrelationAlgo.assumeStandardized, Summation.fast,
+        InputStandardization.population)(population[].sliced(2, 4), dst);
+    assert(dst[0, 0] == 1 && dst[0, 1] == -1 && dst[0, 1] == dst[1, 0]);
+
+    // Computed rows fall back to scalar reductions even with BLAS available.
+    covarianceInto!(CovarianceAlgo.assumeZeroMean, Summation.fast)(x.map!"a", dst);
+    assert(dst[0, 0] == 1 && dst[0, 1] == -0.5 && dst[0, 1] == dst[1, 0]);
+
+    // Extreme rows must retry with scaled scalar reductions without reentering BLAS.
+    foreach (a; [1.0, 0x1p-537, 0x1p-600, 0x1p600])
+    {
+        const double[8] centered = [-1, 1, 0, 0, a, 0, -a, 0];
+        correlationInto!(CorrelationAlgo.assumeZeroMean, Summation.fast)(centered[].sliced(2, 4), dst);
+        assert(approxEqual(dst[1, 1], 1.0, 1e-14, 1e-14));
+        assert(approxEqual(dst[0, 1], -0.5, 1e-14, 1e-14) && dst[0, 1] == dst[1, 0]);
+    }
 }
 
 version(mir_stat_test_moment_matrices)
