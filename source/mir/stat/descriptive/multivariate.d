@@ -5205,9 +5205,10 @@ At least two observations and positive variance in every row are required.
 Pass the algorithm before the summation policy or pass just the policy for
 `hybrid`. The default, `Summation.appropriate`, selects pairwise summation
 for floating-point rows even when BLAS is available.
-With scalar reductions, `hybrid` and `twoPass` reuse row means and centered
-sums of squares across pairs. Rows that require scaling are identified once
-and scaled before computing the affected correlations.
+With scalar reductions, `hybrid`, `twoPass` and `assumeZeroMean` reuse
+centered sums of squares across pairs. `hybrid` and `twoPass` also reuse
+row means. Rows that require scaling are identified once and scaled
+before computing the affected correlations.
 With `Summation.fast`, `hybrid` and `twoPass` center rows in an input-shaped
 workspace and use a symmetric cross-product. For `assumeZeroMean` or `assumeStandardized`,
 the kernel operates directly on the input. It uses BLAS for eligible layouts
@@ -5556,8 +5557,9 @@ unittest
 Write pairwise Pearson correlation into caller storage using scalar reductions.
 Even `Summation.fast` uses scalar reductions here. Use `correlationWithWorkspace`
 for optional BLAS acceleration.
-For `hybrid` and `twoPass`, dst caches row means and centered sums of squares
-computed with the selected summation policy.
+For `hybrid`, `twoPass` and `assumeZeroMean`, dst caches centered sums of
+squares computed with the selected summation policy. The first two
+algorithms also cache row means.
 At least two observations and positive variance in every row are required.
 
 Params:
@@ -5582,14 +5584,13 @@ void correlationInto(CorrelationAlgo correlationAlgo = CorrelationAlgo.hybrid,
     auto output = dst.asView;
     enum mode = matrixSummation!(summation, typeof(input));
     checkMatrixShape(input, output, 2);
-    static if (correlationAlgo == CorrelationAlgo.hybrid || correlationAlgo == CorrelationAlgo.twoPass)
+    static if (correlationAlgo == CorrelationAlgo.hybrid || correlationAlgo == CorrelationAlgo.twoPass ||
+        correlationAlgo == CorrelationAlgo.assumeZeroMean)
         pairCorrelationInto!(correlationAlgo, mode)(input, output);
     else foreach (i; 0 .. input.length!0)
         foreach (j; i .. input.length!0)
         {
-            static if (correlationAlgo == CorrelationAlgo.assumeZeroMean)
-                auto value = matrixCorrelation!(Element!X, mode, correlationAlgo)(input[i], input[j]);
-            else static if (correlationAlgo == CorrelationAlgo.online)
+            static if (correlationAlgo == CorrelationAlgo.online)
                 auto value = onlineMatrixCorrelation!(Element!X, mode)(input[i], input[j]);
             else
                 auto value = correlation!(Element!X, correlationAlgo, mode, inputStandardization)(input[i], input[j]);
@@ -5718,16 +5719,19 @@ private void pairCorrelationInto(CorrelationAlgo algorithm, Summation mode, X, D
     import mir.stat.descriptive.univariate: VarianceAccumulator, VarianceAlgo;
 
     alias T = Element!X;
-    // Cache means on the diagonal and centered sums of squares in the
-    // first column. Zero marks rows that need the scaled calculation.
+    enum centered = algorithm == CorrelationAlgo.assumeZeroMean;
+    enum varianceAlgo = centered ? VarianceAlgo.assumeZeroMean : VarianceAlgo.hybrid;
+    // Cache centered sums of squares in the first column and any required
+    // means on the diagonal. Zero marks rows that need scaling.
     T firstSquares = 0;
     foreach (i; 0 .. x.length!0)
     {
-        auto moments = VarianceAccumulator!(T, VarianceAlgo.hybrid, mode)(x[i]);
+        auto moments = VarianceAccumulator!(T, varianceAlgo, mode)(x[i]);
         const center = moments.mean;
         const squares = moments.centeredSumOfSquares;
         const cached = needsCorrelationScaling(center, squares, x.length!1) ? T(0) : squares;
-        dst[i, i] = center;
+        static if (!centered)
+            dst[i, i] = center;
         if (i)
             dst[i, 0] = cached;
         else
@@ -5735,7 +5739,8 @@ private void pairCorrelationInto(CorrelationAlgo algorithm, Summation mode, X, D
     }
     foreach (i; 0 .. x.length!0)
     {
-        const left = dst[i, i];
+        static if (!centered)
+            const left = dst[i, i];
         const xx = i ? dst[i, 0] : firstSquares;
         const norm = sqrt(xx);
         foreach (j; i .. x.length!0)
@@ -5747,10 +5752,16 @@ private void pairCorrelationInto(CorrelationAlgo algorithm, Summation mode, X, D
                 dst[i, i] = xx / (norm * norm);
             else
             {
-                const right = dst[j, j];
                 Summator!(T, mode) products;
-                foreach (k; 0 .. x.length!1)
-                    products.put((x[i, k] - left) * (x[j, k] - right));
+                static if (centered)
+                    foreach (k; 0 .. x.length!1)
+                        products.put(x[i, k] * x[j, k]);
+                else
+                {
+                    const right = dst[j, j];
+                    foreach (k; 0 .. x.length!1)
+                        products.put((x[i, k] - left) * (x[j, k] - right));
+                }
                 dst[i, j] = products.sum / (norm * sqrt(yy));
             }
         }
@@ -5758,16 +5769,6 @@ private void pairCorrelationInto(CorrelationAlgo algorithm, Summation mode, X, D
         foreach (j; 0 .. i)
             dst[i, j] = dst[j, i];
     }
-}
-
-private T matrixCorrelation(T, Summation mode, CorrelationAlgo algorithm, R)(R x, R y)
-{
-    auto moments = CorrelationAccumulator!(T, algorithm, mode)(x, y);
-    const scaleX = needsCorrelationScaling(moments.meanLeft, moments.centeredSumOfSquaresLeft, x.length);
-    const scaleY = needsCorrelationScaling(moments.meanRight, moments.centeredSumOfSquaresRight, y.length);
-    if (scaleX || scaleY)
-        return scaledMatrixCorrelation!(T, mode, algorithm)(x, y, scaleX, scaleY);
-    return moments.correlation;
 }
 
 private T scaledMatrixCorrelation(T, Summation mode, CorrelationAlgo algorithm, R)(
@@ -6373,15 +6374,18 @@ version(mir_stat_test_moment_matrices)
     enum c = 0x1p600;
     immutable double[20] data = [1, -1, 1, -1, a, -1, -a, 1, b, -b, b, -b,
                                  2, 3, 5, 10, 2 * c, 3 * c, 5 * c, 10 * c];
-    auto x = data[].sliced(5, 4);
+    immutable double[20] centered = [1, -1, 1, -1, a, -1, -a, 1, b, -b, b, -b,
+                                     1, 0, 0, -1, c, 0, 0, -c];
     double[25] result;
     auto dst = result[].sliced(5, 5).universal.transposed;
     // Use the unscaled counterparts for the scalar reference.
     immutable size_t[5] source = [0, 1, 0, 3, 3];
-    static foreach (algorithm; [CorrelationAlgo.hybrid, CorrelationAlgo.twoPass])
+    static foreach (algorithm; [CorrelationAlgo.hybrid, CorrelationAlgo.twoPass, CorrelationAlgo.assumeZeroMean])
     static foreach (mode; [Summation.pairwise, Summation.fast, Summation.naive, Summation.kahan,
                           Summation.kbn, Summation.kb2, Summation.precise, Summation.decimal])
-    {
+    {{
+        auto x = (algorithm == CorrelationAlgo.assumeZeroMean ? centered[] : data[]).sliced(5, 4);
+        result[] = double.nan;
         correlationInto!(algorithm, mode)(x, dst);
         static if (mode == Summation.pairwise)
             assert(dst[0, 1] == 0);
@@ -6393,7 +6397,7 @@ version(mir_stat_test_moment_matrices)
             assert(approxEqual(dst[i, j], expected));
             assert(dst[i, j] == dst[j, i]);
         }
-    }
+    }}
 }
 
 version(mir_stat_test_moment_matrices)
