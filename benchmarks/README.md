@@ -301,8 +301,8 @@ The table describes the default `--transform=none` case.
 | `fastInto` | Fast | None | Scalar reductions |
 | `workspace` | Fast | None | Symmetric cross-product |
 
-Only `fastGC` and `workspace` can use BLAS. Both Into forms use scalar
-reductions even in an OpenBLAS build. Use `--layout=rowMajor` when comparing
+With `--transform=none`, only `fastGC` and `workspace` can use BLAS.
+Both Into forms use scalar reductions. Use `--layout=rowMajor` when comparing
 `defaultGC,defaultInto` or `fastGC,workspace` to study allocation costs.
 With `--layout=transposed`, caller-owned output and scratch are transposed,
 while allocating forms use dense row-major storage. Those comparisons
@@ -318,7 +318,19 @@ the results. For these inputs `fastGC` allocates only the output and
 `workspace` accepts its usual scratch buffer but leaves it untouched.
 Both compute the cross-product directly from the input.
 
+**For prepared inputs, `fastInto` can also use BLAS.** It needs no scratch.
+When BLAS supports the input and output types and layouts, `fastInto` and
+`workspace` use the same symmetric cross-product. Otherwise `fastInto` uses
+scalar reductions and `workspace` uses the native D cross-product.
+`defaultInto` always uses pairwise summation in these benchmarks.
+
+To measure the effect of enabling BLAS on prepared `fastInto`, run the same
+case with `--config=native-d` and `--config=openblas`. Keep the compiler,
+layout and dimensions fixed. BLAS can change rounding and can be slower
+for some shapes. The crossover depends on the hardware and BLAS library.
+
 ```sh
+dub run --quiet mir-stat:benchmarks --config=native-d --build=release --compiler=ldc2 -- --function=correlationMatrix --transform=standardize --algorithms=fastInto,workspace --size=32 --columns=1024 --iterations=10 --rounds=10 --warmup=2 --format=csv
 OPENBLAS_NUM_THREADS=1 dub run --quiet mir-stat:benchmarks --config=openblas --build=release --compiler=ldc2 -- --function=correlationMatrix --transform=standardize --algorithms=fastInto,workspace --size=32 --columns=1024 --iterations=10 --rounds=10 --warmup=2 --format=csv
 ```
 

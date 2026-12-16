@@ -550,29 +550,37 @@ private SymmetricView!(triangle, AllocatedSlice!(policy, Scalar!A, 2)) selfAlloc
     return symmetricView!triangle(result);
 }
 
-/// Compute the selected triangle, optionally mirroring it without conjugation.
-private void selfInto(bool transpose, TrianglePolicy triangle, bool mirror, A, C)(scope auto ref A a, scope auto ref C output)
+/// Return true after BLAS writes the selected triangle of rows times its transpose.
+/// On false, output is untouched and the caller chooses the fallback.
+package(mir.stat) bool tryBlasSelfProduct(TrianglePolicy triangle, A, C)(scope auto ref A rows, scope auto ref C output)
+    if (compatible!(A, C))
 {
     static assert(triangle == TrianglePolicy.upper || triangle == TrianglePolicy.lower);
-    static if (transpose) auto rows = a.lightConst.universal.transposed;
-    else auto rows = a.lightConst.universal;
-    const n = rows.length!0;
-    const k = rows.length!1;
-    assert(output.length!0 == n && output.length!1 == n,
+    assert(output.length!0 == rows.length!0 && output.length!1 == rows.length!0,
         "Incorrect cross-product output shape");
     alias T = Scalar!A;
-    bool accelerated;
     static if (hasBlas && blasNumber!T && nativeSlice!A && nativeSlice!C)
     {
-        if (n && k && blasMatrix(rows) && blasMatrix(output))
+        if (rows.length!0 && rows.length!1 && blasMatrix(rows) && blasMatrix(output))
         {
             import mir.blas: syrk;
             import cblas: Uplo;
             syrk(triangle == TrianglePolicy.upper ? Uplo.Upper : Uplo.Lower, T(1), rows.lightScope.lightConst, T(0), output.lightScope);
-            accelerated = true;
+            return true;
         }
     }
-    if (!accelerated)
+    return false;
+}
+
+/// Compute the selected triangle, optionally mirroring it without conjugation.
+private void selfInto(bool transpose, TrianglePolicy triangle, bool mirror, A, C)(scope auto ref A a, scope auto ref C output)
+{
+    static if (transpose) auto rows = a.lightConst.universal.transposed;
+    else auto rows = a.lightConst.universal;
+    const n = rows.length!0;
+    const k = rows.length!1;
+    alias T = Scalar!A;
+    if (!tryBlasSelfProduct!triangle(rows, output))
         foreach (i; 0 .. n) foreach (j; (triangle == TrianglePolicy.upper ? i : 0) .. (triangle == TrianglePolicy.upper ? n : i + 1))
         {
             T sum = T(0);
