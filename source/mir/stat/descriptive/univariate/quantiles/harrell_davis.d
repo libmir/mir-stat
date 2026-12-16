@@ -476,12 +476,15 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
     }
     else enum useOffsets = false;
 
-    real lowerCoordinate(size_t i)
+    real prefixCoordinate(typeof(mass) count)
     {
-        const count = i == 0 ? 0 : workspace[i - 1].cumulative;
         static if (frequency)
             if (useOffsets) return ((cast(real)count - target.hi) - target.lo) / total;
         return count / total;
+    }
+    real lowerCoordinate(size_t i)
+    {
+        return prefixCoordinate(i == 0 ? 0 : workspace[i - 1].cumulative);
     }
     real upperCoordinate(size_t i)
     {
@@ -530,32 +533,59 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
         // Near the median, leave a margin for edgeOverlap in mass units.
         // Elsewhere skip a row only when both coordinates put it strictly
         // outside the window. A rounded prefix can hide a suffix overlap.
-        size_t bound(bool upperEdge)(size_t lo)
+        const cutoff = edge.radius == 0 ? 0 : (edge.lower - edge.radius) * total;
+        static if (frequency)
         {
-            const cutoff = edge.radius == 0 ? 0 : (edge.lower - edge.radius) * total;
-            size_t hi = workspace.length;
-            while (lo < hi)
+            bool before(bool upperEdge)(ulong count)
             {
-                const mid = lo + (hi - lo) / 2;
-                bool advance;
                 if (edge.radius != 0)
                 {
-                    static if (upperEdge)
-                        advance = upperMass(mid) >= cutoff;
-                    else
-                        advance = workspace[mid].cumulative < cutoff;
+                    static if (upperEdge) return mass - count >= cutoff;
+                    else return count < cutoff;
                 }
-                else static if (upperEdge)
-                    advance = lowerCoordinate(mid) <= upper || upperCoordinate(mid) >= window.upperTail;
-                else
-                    advance = lowerCoordinate(mid + 1) < lower && upperCoordinate(mid + 1) > window.lowerTail;
-                if (advance) lo = mid + 1;
-                else hi = mid;
+                const prefix = prefixCoordinate(count);
+                const suffix = useOffsets ? -prefix : (mass - count) / total;
+                static if (upperEdge) return prefix <= upper || suffix >= window.upperTail;
+                else return prefix < lower && suffix > window.lowerTail;
             }
-            return lo;
         }
-        first = bound!false(0);
-        end = bound!true(first);
+        static if (frequency && __traits(hasMember, Workspace, "prepareScan"))
+            workspace.prepareScan(&before!false, &before!true, first, end);
+        else
+        {
+            size_t bound(bool upperEdge)(size_t lo)
+            {
+                size_t hi = workspace.length;
+                while (lo < hi)
+                {
+                    const mid = lo + (hi - lo) / 2;
+                    bool advance;
+                    static if (frequency)
+                    {
+                        static if (upperEdge)
+                            advance = before!true(mid ? workspace[mid - 1].cumulative : 0);
+                        else
+                            advance = before!false(workspace[mid].cumulative);
+                    }
+                    else if (edge.radius != 0)
+                    {
+                        static if (upperEdge)
+                            advance = upperMass(mid) >= cutoff;
+                        else
+                            advance = workspace[mid].cumulative < cutoff;
+                    }
+                    else static if (upperEdge)
+                        advance = lowerCoordinate(mid) <= upper || upperCoordinate(mid) >= window.upperTail;
+                    else
+                        advance = lowerCoordinate(mid + 1) < lower && upperCoordinate(mid + 1) > window.lowerTail;
+                    if (advance) lo = mid + 1;
+                    else hi = mid;
+                }
+                return lo;
+            }
+            first = bound!false(0);
+            end = bound!true(first);
+        }
         // Only exterior rows very close to either edge risk losing their
         // entire contribution. Both passes must agree on their support.
         real edgeOverlap(size_t i, real right)

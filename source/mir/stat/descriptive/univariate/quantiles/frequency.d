@@ -1415,7 +1415,12 @@ version(mir_stat_test)
 }
 
 /++ Prepare a reusable expanded-sample quantile table.
+Pass a trimmed Harrell-Davis estimator to prepare a table supporting both
+trimmed variants. It partitions by value and count, then sorts the rows
+covering each trimming window. Omit the estimator for types 1 through 9.
+Serialize queries through all copies. Neither input is modified.
 Params:
+    algorithm = trimmedHarrellDavis or trimmedHarrellDavisMidpoint, used by default for quantiles, the median, and IQR
     data = one-dimensional observations, finite wherever the count is positive; zeros with the same positive count must have the same sign
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
 Returns:
@@ -1427,6 +1432,14 @@ auto frequencyQuantileTableByPartition(Data, Counts)(scope auto ref Data data, s
     return allocatePartitionTable!(QuantileAllocation.gc)(context, data, counts);
 }
 
+/// ditto
+auto frequencyQuantileTableByPartition(QuantileAlgo algorithm, Data, Counts)(scope auto ref Data data, scope auto ref Counts counts)
+    if (isTrimmedHarrellDavis!algorithm)
+{
+    QuantileContext context;
+    return allocatePartitionTable!(QuantileAllocation.gc, WeightInterpretation.frequency, algorithm)(context, data, counts);
+}
+
 /// Queries through copies reuse the same partitions.
 @safe pure nothrow unittest
 {
@@ -1436,8 +1449,23 @@ auto frequencyQuantileTableByPartition(Data, Counts)(scope auto ref Data data, s
     assert(copy.quantile(1.0) == 7);
 }
 
+/// A trimmed table shares the partition cache between both integration methods.
+@safe pure nothrow unittest
+{
+    alias A = QuantileAlgo;
+    auto table = frequencyQuantileTableByPartition!(A.trimmedHarrellDavis)(
+        [7, 1, 4], [1, 2, 1]);
+    assert(table.quantile(0.0) == 1);
+    assert(table.quantile!(A.trimmedHarrellDavisMidpoint)(0.5) == table.median);
+}
+
 /++ Prepare a reusable expanded-sample quantile table.
+Pass a trimmed Harrell-Davis estimator to prepare a table supporting both
+trimmed variants. It partitions by value and count, then sorts the rows
+covering each trimming window. Omit the estimator for types 1 through 9.
+Serialize queries through all copies. Neither input is modified.
 Params:
+    algorithm = trimmedHarrellDavis or trimmedHarrellDavisMidpoint, used by default for quantiles, the median, and IQR
     data = one-dimensional observations, finite wherever the count is positive; zeros with the same positive count must have the same sign
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
 Returns:
@@ -1447,6 +1475,14 @@ auto rcFrequencyQuantileTableByPartition(Data, Counts)(scope auto ref Data data,
 {
     QuantileContext context;
     return allocatePartitionTable!(QuantileAllocation.rc)(context, data, counts);
+}
+
+/// ditto
+auto rcFrequencyQuantileTableByPartition(QuantileAlgo algorithm, Data, Counts)(scope auto ref Data data, scope auto ref Counts counts)
+    if (isTrimmedHarrellDavis!algorithm)
+{
+    QuantileContext context;
+    return allocatePartitionTable!(QuantileAllocation.rc, WeightInterpretation.frequency, algorithm)(context, data, counts);
 }
 
 version (mir_stat_test)
@@ -1464,8 +1500,13 @@ version (mir_stat_test)
 }
 
 /++ Prepare a reusable expanded-sample quantile table.
+Pass a trimmed Harrell-Davis estimator to prepare a table supporting both
+trimmed variants. It partitions by value and count, then sorts the rows
+covering each trimming window. Omit the estimator for types 1 through 9.
+Serialize queries through all copies. Neither input is modified.
 Params:
-    allocator = allocator for scratch and any batch result
+    algorithm = trimmedHarrellDavis or trimmedHarrellDavisMidpoint, used by default for quantiles, the median, and IQR
+    allocator = allocator for the owned rows and partition cache
     data = one-dimensional observations, finite wherever the count is positive; zeros with the same positive count must have the same sign
     counts = aligned nonnegative whole-number counts with a positive total within the limit documented by $(LREF frequencyQuantile)
 Returns:
@@ -1474,6 +1515,13 @@ Returns:
 auto makeFrequencyQuantileTableByPartition(Allocator, Data, Counts)(auto ref Allocator allocator, scope auto ref Data data, scope auto ref Counts counts)
 {
     return allocatePartitionTable!(QuantileAllocation.custom)(allocator, data, counts);
+}
+
+/// ditto
+auto makeFrequencyQuantileTableByPartition(QuantileAlgo algorithm, Allocator, Data, Counts)(auto ref Allocator allocator, scope auto ref Data data, scope auto ref Counts counts)
+    if (isTrimmedHarrellDavis!algorithm)
+{
+    return allocatePartitionTable!(QuantileAllocation.custom, WeightInterpretation.frequency, algorithm)(allocator, data, counts);
 }
 
 /++ Compute the median of the sample represented by counts.
