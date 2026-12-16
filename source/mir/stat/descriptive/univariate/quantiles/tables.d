@@ -841,7 +841,7 @@ private bool hasOppositeZero(Rows, T)(Rows rows, T pivot)
 private enum maxWeightedPartitions = 64;
 
 private auto findWeightedPartition(bool byIndex = false, bool orderTies = false, Rows, Nodes, Mass, Target)(
-    Rows rows, Nodes nodes, Mass total, Target target, size_t firstAllowed = 0, Mass massBefore = 0)
+    Rows rows, Nodes nodes, Mass total, scope Target target, size_t firstAllowed = 0, Mass massBefore = 0)
 {
     size_t low, high = rows.length;
     Mass base = 0;
@@ -856,7 +856,7 @@ private auto findWeightedPartition(bool byIndex = false, bool orderTies = false,
         {
             // An uncached lower pivot can lie inside this unresolved range.
             // Keep it in place while selecting the other end of a scan.
-            static if (byIndex && orderTies)
+            static if (orderTies && (byIndex || is(Target == FrequencyTrimBoundary)))
                 if (low < firstAllowed)
                 {
                     low = firstAllowed;
@@ -893,6 +893,11 @@ private auto findWeightedPartition(bool byIndex = false, bool orderTies = false,
         {
             const goLeft = target < hit.first;
             const goRight = target >= hit.end;
+        }
+        else static if (is(Target == FrequencyTrimBoundary))
+        {
+            const goLeft = hit.first > low && !target(hit.before);
+            const goRight = hit.end < high && target(hit.through);
         }
         else static if (is(Target == WindowBoundary))
         {
@@ -1662,10 +1667,82 @@ version (mir_stat_test)
             assert(table.get.quantile!(real, a)(p) is sorted.quantile!(real, a)(p));
 }
 
-/// Owning table for repeated queries over occurrence counts.
-struct PartitionedFrequencyQuantileTable(Iterator, StateIterator, bool customAllocated = false)
+// The evaluator supplies the same count comparisons used by sorted queries.
+private alias FrequencyTrimBoundary = bool delegate(ulong) @safe pure nothrow @nogc;
+
+private struct TrimmedFrequencyRows(Rows, Nodes)
 {
-    private alias State = PartitionedWeightedQuantileTableImpl!(Iterator, StateIterator, customAllocated, WeightInterpretation.frequency);
+    Rows rows;
+    Nodes nodes;
+    ulong total;
+    alias Entry = typeof(rows[0]);
+    alias Element = typeof(Entry.init.value);
+    Element minimum, maximum;
+    size_t first, end, cursor;
+    ulong before, prefix;
+
+    size_t length() const { return rows.length; }
+    size_t opDollar() const { return length; }
+
+    void prepareScan(scope FrequencyTrimBoundary lower, scope FrequencyTrimBoundary upper,
+        out size_t start, out size_t stop)
+    {
+        import mir.ndslice.sorting : sort;
+        import mir.primitives : DeepElementType;
+        // Each pivot group contains identical (value, count) pairs. Locate
+        // the boundary within the group without scanning all of its rows.
+        size_t locate(WeightedPartition!ulong hit, scope FrequencyTrimBoundary boundary)
+        {
+            const count = rows[hit.first].cumulative;
+            size_t lo, hi = hit.end - hit.first - 1;
+            while (lo < hi)
+            {
+                const mid = lo + (hi - lo) / 2;
+                if (boundary(hit.before + (mid + 1) * count)) lo = mid + 1;
+                else hi = mid;
+            }
+            return hit.first + lo;
+        }
+        const left = findWeightedPartition!(false, true)(rows, nodes, total, lower);
+        const right = left.end < length && upper(left.through) ?
+            findWeightedPartition!(false, true)(rows, nodes, total, upper, left.end, left.through) : left;
+        first = cursor = start = locate(left, lower);
+        before = prefix = left.before + (first - left.first) * rows[left.first].cumulative;
+        end = stop = locate(right, upper) + 1;
+        // The pivot order also orders ties by count, so sorting this interval
+        // preserves all cached pivots. Leave the raw counts intact for reuse.
+        if (end - first > 1)
+            sort!(weightedEntryLess!(DeepElementType!Rows))(rows[first .. end]);
+    }
+
+    Entry opIndex(size_t i)
+    {
+        // Before selection the kernel reads the extrema and total. During
+        // integration it also needs the prefix just before the first row.
+        if (i == length - 1) return Entry(maximum, total);
+        if (i < first || i >= end)
+        {
+            assert(!i || i + 1 == first);
+            return Entry(minimum, before);
+        }
+        // Rewind between the scale and coefficient passes using exact counts.
+        while (cursor < i) prefix += rows[cursor++].cumulative;
+        while (cursor > i) prefix -= rows[--cursor].cumulative;
+        return Entry(rows[i].value, prefix + rows[i].cumulative);
+    }
+}
+
+/++ Owning table for repeated queries over occurrence counts.
+The default table supports types 1 through 9. Choosing a trimmed Harrell-Davis
+estimator at construction supports both direct and corrected midpoint queries.
+The cache and rows are mutable and shared. Serialize queries through all copies.
++/
+struct PartitionedFrequencyQuantileTable(Iterator, StateIterator, bool customAllocated = false,
+    QuantileAlgo defaultAlgorithm = QuantileAlgo.type7)
+    if (defaultAlgorithm == QuantileAlgo.type7 || isTrimmedHarrellDavis!defaultAlgorithm)
+{
+    private alias State = PartitionedWeightedQuantileTableImpl!(Iterator, StateIterator, customAllocated,
+        WeightInterpretation.frequency, defaultAlgorithm);
     private State state;
 
     /// Returns: The number of positive-weight rows, including ties.
@@ -1673,19 +1750,19 @@ struct PartitionedFrequencyQuantileTable(Iterator, StateIterator, bool customAll
 
     /++ Params:
         F = optional result type; types 1 and 3 preserve the observation type, and interpolating types promote integral observations to double
-        algorithm = type1 through type9 (default type7)
+        algorithm = type1 through type9 for the default table, or either trimmed Harrell-Davis estimator for a trimmed table (defaults to the construction choice)
         probability = floating-point probability in [0, 1]
     Returns:
         The quantile at the requested probability. Endpoints select the positive-weight extrema.
     +/
-    auto quantile(F, QuantileAlgo algorithm = QuantileAlgo.type7, P)(P probability)
+    auto quantile(F, QuantileAlgo algorithm = defaultAlgorithm, P)(P probability)
         if (__traits(compiles, state.quantile!(F, algorithm)(probability)))
     {
         return state.quantile!(F, algorithm)(probability);
     }
 
     /// ditto
-    auto quantile(QuantileAlgo algorithm = QuantileAlgo.type7, P)(P probability)
+    auto quantile(QuantileAlgo algorithm = defaultAlgorithm, P)(P probability)
         if (__traits(compiles, state.quantile!algorithm(probability)))
     {
         return state.quantile!algorithm(probability);
@@ -1694,7 +1771,7 @@ struct PartitionedFrequencyQuantileTable(Iterator, StateIterator, bool customAll
     /++ Params:
         F = floating-point result type, inferred from observations when omitted
     Returns:
-        The median of the expanded sample.
+        The expanded-sample quantile at 0.5 using the construction estimator.
     +/
     auto median(F = quantileType!(typeof(state.entries[0].value), QuantileAlgo.type7))()
         if (isFloatingPoint!F)
@@ -1704,18 +1781,18 @@ struct PartitionedFrequencyQuantileTable(Iterator, StateIterator, bool customAll
 
     /++ Params:
         F = optional result type; types 1 and 3 preserve the observation type by default
-        algorithm = type1 through type9 (default type7)
+        algorithm = type1 through type9 for the default table, or either trimmed Harrell-Davis estimator for a trimmed table (defaults to the construction choice)
     Returns:
         The third quartile minus the first quartile.
     +/
-    auto interquartileRange(F, QuantileAlgo algorithm = QuantileAlgo.type7)()
+    auto interquartileRange(F, QuantileAlgo algorithm = defaultAlgorithm)()
         if (__traits(compiles, state.interquartileRange!(F, algorithm)()))
     {
         return state.interquartileRange!(F, algorithm)();
     }
 
     /// ditto
-    auto interquartileRange(QuantileAlgo algorithm = QuantileAlgo.type7)()
+    auto interquartileRange(QuantileAlgo algorithm = defaultAlgorithm)()
         if (__traits(compiles, state.interquartileRange!algorithm()))
     {
         return state.interquartileRange!algorithm();
@@ -1734,16 +1811,124 @@ struct PartitionedFrequencyQuantileTable(Iterator, StateIterator, bool customAll
     }
 }
 
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.frequency :
+        rcFrequencyQuantileTableByPartition, rcFrequencyQuantileTableSortFirst;
+    import std.math : nextDown, nextUp;
+    alias A = QuantileAlgo;
+    enum direct = A.trimmedHarrellDavis;
+    enum midpoint = A.trimmedHarrellDavisMidpoint;
+
+    // Exhaust the cache, then keep moving both boundaries across uncached
+    // ranges. A second lookup must not disturb the first pivot.
+    double[257] values;
+    uint[257] counts;
+    foreach (i, ref value; values)
+    {
+        value = (113 * i) % values.length;
+        counts[i] = cast(uint)(1 + i % 17);
+    }
+    const original = values;
+    const weights = counts;
+    auto table = rcFrequencyQuantileTableByPartition!midpoint(values, counts);
+    assert(values == original && counts == weights);
+    const sorted = rcFrequencyQuantileTableSortFirst(values, counts);
+    auto copy = table;
+    values[] = -1;
+    counts[] = 0;
+    static assert(!__traits(compiles, table.quantile!(A.type7)(0.5)));
+    static assert(!__traits(compiles, table.interquartileRange!(A.harrellDavis)()));
+    static assert(!__traits(compiles, rcFrequencyQuantileTableByPartition!(A.harrellDavis)(values, counts)));
+    foreach (i; 0 .. 129)
+    {
+        const p = ((i * 83) % 129) / 128.0;
+        assert(table.quantile!real(p) is sorted.quantile!(real, midpoint)(p));
+        assert(copy.quantile!(real, direct)(p) is sorted.quantile!(real, direct)(p));
+    }
+    assert(copy.state.nodes[0].used == maxWeightedPartitions);
+    assert(table.median is sorted.quantile!midpoint(0.5));
+    assert(copy.interquartileRange is sorted.interquartileRange!midpoint());
+    assert(table.interquartileRange!(real, direct)() is sorted.interquartileRange!(real, direct)());
+
+    // Count order breaks ties between signed zeros. Identical rows can span
+    // either trimming boundary, and zero counts must ignore their values.
+    const double[9] tied = [0.0, -0.0, 5, 5, 5, double.nan, 5, 7, 5];
+    const uint[9] repetitions = [2, 1, 3, 3, 3, 0, 3, 1, 3];
+    auto ties = rcFrequencyQuantileTableByPartition!direct(tied, repetitions);
+    const ordered = rcFrequencyQuantileTableSortFirst(tied, repetitions);
+    assert(ties.length == 8 && ties.quantile(0.0) is -0.0);
+    foreach (p; [0.01L, 0.15L, nextDown(0.5L), 0.5L, nextUp(0.5L), 0.99L])
+        assert(ties.quantile!real(p) is ordered.quantile!(real, direct)(p));
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.frequency :
+        rcFrequencyQuantileTableByPartition, rcFrequencyQuantileTableSortFirst;
+    import std.math : nextDown, nextUp;
+    alias A = QuantileAlgo;
+    enum n = weightedQuantileMaxFrequency;
+    // Preserve the low bits of both the expanded ranks and the IQR origins.
+    const ulong[5] values = [ulong.max - 3, ulong.max - 1, ulong.max - 4, ulong.max, ulong.max - 2];
+    const ulong[5] counts = [1, 1, n / 4, n / 4, n - 2 * (n / 4) - 2];
+    auto table = rcFrequencyQuantileTableByPartition!(A.trimmedHarrellDavis)(values, counts);
+    const sorted = rcFrequencyQuantileTableSortFirst(values, counts);
+    static foreach (a; [A.trimmedHarrellDavis, A.trimmedHarrellDavisMidpoint])
+    {
+        foreach (p; [nextDown(0.25L), 0.25L, nextUp(0.25L), 0.75L])
+            assert(table.quantile!(real, a)(p) is sorted.quantile!(real, a)(p));
+        assert(table.interquartileRange!(real, a)() is sorted.interquartileRange!(real, a)());
+    }
+}
+
+version (mir_stat_test)
+@system unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.frequency : makeFrequencyQuantileTableByPartition;
+    import std.exception : assertThrown;
+    enum a = QuantileAlgo.trimmedHarrellDavis;
+    QuantileTestAllocator!() allocator;
+    auto table = makeFrequencyQuantileTableByPartition!a(allocator, [9, 1], [2, 3]);
+    auto copy = table;
+    assert(copy.quantile(1.0) == 9 && table.median == copy.quantile(0.5));
+    copy.dispose(allocator);
+    assert(!copy.length && allocator.allocations == 2 && allocator.releases == 2);
+    auto single = makeFrequencyQuantileTableByPartition!a(allocator, [-0.0, 9.0], [2, 0]);
+    assert(single.median is -0.0 && single.interquartileRange == 0 && !single.state.nodes.length);
+    single.dispose(allocator);
+    assert(allocator.allocations == 3 && allocator.releases == 3);
+    QuantileTestAllocator!true failing;
+    failing.failAt = 2;
+    assertThrown!Exception(makeFrequencyQuantileTableByPartition!a(failing, [1, 2], [1, 2]));
+    assert(failing.releases == 1);
+}
+
+
 private struct PartitionedWeightedQuantileTableImpl(Iterator, StateIterator, bool customAllocated,
-    WeightInterpretation interpretation = WeightInterpretation.frequency)
+    WeightInterpretation interpretation = WeightInterpretation.frequency,
+    QuantileAlgo defaultAlgorithm = weightedTableDefault!interpretation)
 {
     private Slice!Iterator entries;
     private Slice!StateIterator nodes;
     private typeof(entries[0].cumulative) total;
-    private enum defaultAlgorithm = weightedTableDefault!interpretation;
+    static if (isTrimmedHarrellDavis!defaultAlgorithm)
+    {
+        private Element minimum, maximum;
+
+        private auto trimmedRows()
+        {
+            auto rows = entries.lightScope;
+            auto cache = nodes.lightScope;
+            return TrimmedFrequencyRows!(typeof(rows), typeof(cache))(rows, cache, total, minimum, maximum);
+        }
+    }
     private import std.traits: isNumeric;
-    private enum supports(QuantileAlgo algorithm) = interpretation == WeightInterpretation.frequency
-        ? isHyndmanFanQuantile!algorithm : isWeightedInverseCDF!algorithm;
+    private enum supports(QuantileAlgo algorithm) =
+        interpretation == WeightInterpretation.relative ? isWeightedInverseCDF!algorithm :
+        isTrimmedHarrellDavis!defaultAlgorithm ? isTrimmedHarrellDavis!algorithm : isHyndmanFanQuantile!algorithm;
     private alias Element = typeof(entries[0].value);
     private alias A = QuantileAlgo;
 
@@ -1761,19 +1946,24 @@ private struct PartitionedWeightedQuantileTableImpl(Iterator, StateIterator, boo
         if (supports!algorithm && isNumeric!F && (selectsObservation!algorithm || isFloatingPoint!F) && isFloatingPoint!P)
     {
         assert(length && probability >= 0 && probability <= 1);
-        auto rows = entries.lightScope;
-        if (length == 1)
-        {
-            static if (interpretation == WeightInterpretation.frequency && algorithm == A.type2)
-                if (probability > 0 && probability < 1 && frequencyQuantileRank!algorithm(total, probability).fraction)
-                    return midpoint!F(rows[0].value, rows[0].value);
-            return cast(F) rows[0].value;
-        }
-        auto cache = nodes.lightScope;
-        static if (interpretation == WeightInterpretation.frequency)
-            return frequencyPartitionQuantile!(F, algorithm)(rows, cache, probability);
+        static if (isTrimmedHarrellDavis!algorithm)
+            return weightedQuantileAt!(F, interpretation, algorithm)(trimmedRows(), probability, total);
         else
-            return relativePartitionQuantile!(F, algorithm)(rows, cache, probability);
+        {
+            auto rows = entries.lightScope;
+            if (length == 1)
+            {
+                static if (interpretation == WeightInterpretation.frequency && algorithm == A.type2)
+                    if (probability > 0 && probability < 1 && frequencyQuantileRank!algorithm(total, probability).fraction)
+                        return midpoint!F(rows[0].value, rows[0].value);
+                return cast(F) rows[0].value;
+            }
+            auto cache = nodes.lightScope;
+            static if (interpretation == WeightInterpretation.frequency)
+                return frequencyPartitionQuantile!(F, algorithm)(rows, cache, probability);
+            else
+                return relativePartitionQuantile!(F, algorithm)(rows, cache, probability);
+        }
     }
 
     private F frequencyPartitionQuantile(F, A algorithm, Rows, Cache, P)(Rows rows, Cache cache, P probability)
@@ -1855,7 +2045,12 @@ private struct PartitionedWeightedQuantileTableImpl(Iterator, StateIterator, boo
         if (supports!algorithm &&
             (isFloatingPoint!F || (selectsObservation!algorithm && (interpretation == WeightInterpretation.frequency || isIntegral!Element) && isIntegral!F)))
     {
-        static if (interpretation == WeightInterpretation.frequency)
+        static if (isTrimmedHarrellDavis!algorithm)
+        {
+            assert(length, "frequencyInterquartileRange: table is empty");
+            return harrellDavisSpread!(F, algorithm, true)(trimmedRows(), 0.25, 0.75);
+        }
+        else static if (interpretation == WeightInterpretation.frequency)
         {
             assert(length, "frequencyInterquartileRange: table is empty");
             alias Parts = QuantileParts!(Element, real);
@@ -1960,6 +2155,7 @@ package auto allocatePartitionTable(QuantileAllocation allocation,
     import mir.ndslice.slice: IteratorOf;
     import std.traits: Unqual, isNumeric;
     enum relative = interpretation == WeightInterpretation.relative;
+    enum trimmed = !relative && isTrimmedHarrellDavis!algorithm;
     enum akinshin = relative && isWeightedUniformQuantile!algorithm &&
         method != RelativeQuantileMethod.fractionalRank;
     enum fractional = relative && !isWeightedInverseCDF!algorithm && !akinshin;
@@ -1993,7 +2189,12 @@ package auto allocatePartitionTable(QuantileAllocation allocation,
     else static if (relative)
         alias Table = PartitionedWeightedQuantileTable!(IteratorOf!Rows, IteratorOf!Nodes, allocation == QuantileAllocation.custom);
     else
-        alias Table = PartitionedFrequencyQuantileTable!(IteratorOf!Rows, IteratorOf!Nodes, allocation == QuantileAllocation.custom);
+    {
+        alias Table = PartitionedFrequencyQuantileTable!(IteratorOf!Rows, IteratorOf!Nodes,
+            allocation == QuantileAllocation.custom, algorithm);
+        static if (trimmed)
+            Entry smallest, largest;
+    }
     static if (relative)
     {
         import std.typecons: Nullable;
@@ -2037,6 +2238,12 @@ package auto allocatePartitionTable(QuantileAllocation allocation,
             if (!j || value > largest) largest = value;
             squares += mass * mass;
         }
+        static if (trimmed)
+        {
+            const entry = Entry(value, mass);
+            if (!j || weightedEntryLess(entry, smallest)) smallest = entry;
+            if (!j || weightedEntryLess(largest, entry)) largest = entry;
+        }
         rows[j++] = Entry(value, mass);
         total += mass;
     }
@@ -2050,7 +2257,12 @@ package auto allocatePartitionTable(QuantileAllocation allocation,
         nodes = allocateQuantiles!(WeightedPartition!Mass, allocation)(context, capacity);
     }
     auto table = Table(Table.State(rows.move, nodes.move, total));
-    static if (akinshin)
+    static if (trimmed)
+    {
+        table.state.minimum = smallest.value;
+        table.state.maximum = largest.value;
+    }
+    else static if (akinshin)
     {
         table.minimum = smallest;
         table.maximum = largest;
