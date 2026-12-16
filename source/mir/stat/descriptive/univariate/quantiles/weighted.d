@@ -3059,8 +3059,8 @@ auto makeWeightedQuantileTableSortFirst(QuantileAlgo algorithm, RelativeQuantile
     return allocatedWeightedQuantileTable!(QuantileAllocation.custom, WeightInterpretation.relative, algorithm, method)(allocator, data, weights);
 }
 
-private enum validPartitionRankEstimator(QuantileAlgo algorithm, RelativeQuantileMethod method) =
-    (algorithm == QuantileAlgo.type3 || isWeightedUniformQuantile!algorithm) &&
+private enum validPartitionEstimator(QuantileAlgo algorithm, RelativeQuantileMethod method) =
+    (algorithm == QuantileAlgo.type3 || isWeightedUniformQuantile!algorithm || isTrimmedHarrellDavis!algorithm) &&
     validRelativeQuantileMethod!(algorithm, method);
 
 /++ Attempt to prepare a relative-weight table for inverse CDF and averaged inverse CDF.
@@ -3096,27 +3096,43 @@ auto tryWeightedQuantileTableByPartition(Data, Weights)(scope auto ref Data data
 /++ Attempt to prepare a relative-weight table for separately arriving queries.
 Construction copies positive-weight rows and leaves both inputs unchanged.
 Params:
-    algorithm = type 3 through 9, used by default at query time
+    algorithm = type 3 through 9, trimmedHarrellDavis or trimmedHarrellDavisMidpoint, used by default at query time
     method = automatic (default) selects fractionalRank for type 3 and akinshin for types 4 through 9.
         Specify fractionalRank for rank interpolation or akinshin for types 4 through 9.
+        Both automatic and akinshin use the selected trimmed estimator for Harrell-Davis.
     data = one-dimensional observations, finite wherever the paired weight is positive
     weights = aligned finite nonnegative relative masses with at least one positive weight
 Returns:
     A Nullable containing a GC-managed $(REF PartitionedFractionalRankQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)
-    or $(REF PartitionedAkinshinQuantileTable, mir, stat, descriptive, univariate, quantiles, tables).
+    or $(REF PartitionedAkinshinQuantileTable, mir, stat, descriptive, univariate, quantiles, tables) for types 3 through 9,
+    or a $(REF PartitionedWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables) for both trimmed estimators.
     Construction returns null before allocation for mixed signs of positive-weight zeros
     or uncertified partition sums. Akinshin also requires exact weights relative to the
-    maximum and an exact sum of their squares. A single positive row always qualifies.
+    maximum and an exact sum of their squares. Trimmed Harrell-Davis requires a certified
+    sum of squares after power-of-two scaling. A single positive row always qualifies.
     Copies share mutable storage. Serialize queries through all copies.
 +/
 auto tryWeightedQuantileTableByPartition(QuantileAlgo algorithm,
     RelativeQuantileMethod method = RelativeQuantileMethod.automatic, Data, Weights)(
     scope auto ref Data data, scope auto ref Weights weights)
-    if (validPartitionRankEstimator!(algorithm, method))
+    if (validPartitionEstimator!(algorithm, method))
 {
     QuantileContext context;
     return allocatePartitionTable!(QuantileAllocation.gc, WeightInterpretation.relative, algorithm, method)(
         context, data, weights);
+}
+
+/// Share one partitioned table between both trimmed Harrell-Davis estimators.
+@safe pure nothrow unittest
+{
+    alias A = QuantileAlgo;
+    int[3] values = [20, 0, 10], weights = [1, 2, 3];
+    auto candidate = tryWeightedQuantileTableByPartition!(A.trimmedHarrellDavis)(values, weights);
+    assert(!candidate.isNull);
+    auto table = candidate.get;
+    assert(table.median == weightedQuantile!(A.trimmedHarrellDavis)(values, weights, 0.5));
+    assert(table.quantile!(A.trimmedHarrellDavisMidpoint)(0.75) ==
+        weightedQuantile!(A.trimmedHarrellDavisMidpoint)(values, weights, 0.75));
 }
 
 /// Use one partitioned Akinshin table for several continuous estimators.
@@ -3166,23 +3182,26 @@ auto tryRcWeightedQuantileTableByPartition(Data, Weights)(scope auto ref Data da
 /++ Attempt to prepare a relative-weight table for separately arriving queries.
 Construction copies positive-weight rows and leaves both inputs unchanged.
 Params:
-    algorithm = type 3 through 9, used by default at query time
+    algorithm = type 3 through 9, trimmedHarrellDavis or trimmedHarrellDavisMidpoint, used by default at query time
     method = automatic (default) selects fractionalRank for type 3 and akinshin for types 4 through 9.
         Specify fractionalRank for rank interpolation or akinshin for types 4 through 9.
+        Both automatic and akinshin use the selected trimmed estimator for Harrell-Davis.
     data = one-dimensional observations, finite wherever the paired weight is positive
     weights = aligned finite nonnegative relative masses with at least one positive weight
 Returns:
     A Nullable containing a reference-counted $(REF PartitionedFractionalRankQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)
-    or $(REF PartitionedAkinshinQuantileTable, mir, stat, descriptive, univariate, quantiles, tables).
+    or $(REF PartitionedAkinshinQuantileTable, mir, stat, descriptive, univariate, quantiles, tables) for types 3 through 9,
+    or a $(REF PartitionedWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables) for both trimmed estimators.
     Construction returns null before allocation for mixed signs of positive-weight zeros
     or uncertified partition sums. Akinshin also requires exact weights relative to the
-    maximum and an exact sum of their squares. A single positive row always qualifies.
+    maximum and an exact sum of their squares. Trimmed Harrell-Davis requires a certified
+    sum of squares after power-of-two scaling. A single positive row always qualifies.
     Copies share mutable storage. Serialize queries through all copies.
 +/
 auto tryRcWeightedQuantileTableByPartition(QuantileAlgo algorithm,
     RelativeQuantileMethod method = RelativeQuantileMethod.automatic, Data, Weights)(
     scope auto ref Data data, scope auto ref Weights weights)
-    if (validPartitionRankEstimator!(algorithm, method))
+    if (validPartitionEstimator!(algorithm, method))
 {
     QuantileContext context;
     return allocatePartitionTable!(QuantileAllocation.rc, WeightInterpretation.relative, algorithm, method)(
@@ -3256,25 +3275,28 @@ auto tryMakeWeightedQuantileTableByPartition(Allocator, Data, Weights)(auto ref 
 /++ Attempt to prepare a relative-weight table for separately arriving queries.
 Construction copies positive-weight rows and leaves both inputs unchanged.
 Params:
-    algorithm = type 3 through 9, used by default at query time
+    algorithm = type 3 through 9, trimmedHarrellDavis or trimmedHarrellDavisMidpoint, used by default at query time
     method = automatic (default) selects fractionalRank for type 3 and akinshin for types 4 through 9.
         Specify fractionalRank for rank interpolation or akinshin for types 4 through 9.
+        Both automatic and akinshin use the selected trimmed estimator for Harrell-Davis.
     allocator = allocator used to allocate and dispose of the table
     data = one-dimensional observations, finite wherever the paired weight is positive
     weights = aligned finite nonnegative relative masses with at least one positive weight
 Returns:
     A Nullable containing a custom-allocated $(REF PartitionedFractionalRankQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)
-    or $(REF PartitionedAkinshinQuantileTable, mir, stat, descriptive, univariate, quantiles, tables).
+    or $(REF PartitionedAkinshinQuantileTable, mir, stat, descriptive, univariate, quantiles, tables) for types 3 through 9,
+    or a $(REF PartitionedWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables) for both trimmed estimators.
     Construction returns null before allocation for mixed signs of positive-weight zeros
     or uncertified partition sums. Akinshin also requires exact weights relative to the
-    maximum and an exact sum of their squares. A single positive row always qualifies.
+    maximum and an exact sum of their squares. Trimmed Harrell-Davis requires a certified
+    sum of squares after power-of-two scaling. A single positive row always qualifies.
     Copies share mutable storage. Serialize queries through all copies.
     Dispose once with the original allocator after all copies are finished.
 +/
 auto tryMakeWeightedQuantileTableByPartition(QuantileAlgo algorithm,
     RelativeQuantileMethod method = RelativeQuantileMethod.automatic, Allocator, Data, Weights)(
     auto ref Allocator allocator, scope auto ref Data data, scope auto ref Weights weights)
-    if (validPartitionRankEstimator!(algorithm, method))
+    if (validPartitionEstimator!(algorithm, method))
 {
     return allocatePartitionTable!(QuantileAllocation.custom, WeightInterpretation.relative, algorithm, method)(
         allocator, data, weights);

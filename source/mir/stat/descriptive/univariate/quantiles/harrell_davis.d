@@ -443,10 +443,12 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
     }
     const mass = workspace[$ - 1].cumulative;
     const real total = mass;
+    enum partitioned = __traits(hasMember, Workspace, "prepareScan");
     real upperMass(size_t i)
     {
-        static if (frequency)
-            // Subtract exact counts before converting the remaining mass.
+        static if (frequency || partitioned)
+            // Counts and certified partition masses have exact differences.
+            // Subtract before conversion to preserve large integer counts.
             return i == 0 ? total : mass - workspace[i - 1].cumulative;
         else
             return workspace[i].upper;
@@ -534,9 +536,10 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
         // Elsewhere skip a row only when both coordinates put it strictly
         // outside the window. A rounded prefix can hide a suffix overlap.
         const cutoff = edge.radius == 0 ? 0 : (edge.lower - edge.radius) * total;
-        static if (frequency)
+        static if (frequency || partitioned)
         {
-            bool before(bool upperEdge)(ulong count)
+            import std.traits : Unqual;
+            bool before(bool upperEdge)(Unqual!(typeof(mass)) count)
             {
                 if (edge.radius != 0)
                 {
@@ -549,7 +552,7 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
                 else return prefix < lower && suffix > window.lowerTail;
             }
         }
-        static if (frequency && __traits(hasMember, Workspace, "prepareScan"))
+        static if (partitioned)
             workspace.prepareScan(&before!false, &before!true, first, end);
         else
         {
