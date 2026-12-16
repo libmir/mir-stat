@@ -419,7 +419,26 @@ The sorted and partitioned frequency evaluators use the same comparisons in exac
 
 For relative weights, `tryWeightedQuantileTableByPartition`, `tryRcWeightedQuantileTableByPartition`, and `tryMakeWeightedQuantileTableByPartition` return a nullable table. The validation traversal expresses the positive weights as integers on a common power-of-two grid. The integer total must fit in the smaller of the `real` significand and 64 bits. This makes every partial mass exact regardless of partition order. Positive-weight observations containing both signs of zero also decline. A single positive-weight row always qualifies. A decline allocates no storage; the caller can choose `SortFirst` for ordered accumulation. Eligibility can depend on the target precision of `real`.
 
-On success the copy uses the same power-of-two normalization as sorted inverse CDF. The table shares the bounded node cache and ownership policy used for frequencies. Each pivot stores normalized mass before and through the equal-value group. Queries compare probabilities with those cumulative masses divided by total mass. Queries near an interior boundary use the same comparison as sorted lookup. The table can locate an adjacent group by row index through the existing partition cache, including when two boundaries round to the same probability. Type 2 averages with the next distinct value when the comparison reaches the group boundary.
+For types 1 and 2, the copy uses the same power-of-two normalization as sorted inverse CDF. The table shares the bounded node cache and ownership policy used for frequencies. Each pivot stores normalized mass before and through the equal-value group. Queries compare probabilities with those cumulative masses divided by total mass. Queries near an interior boundary use the same comparison as sorted lookup. The table can locate an adjacent group by row index through the existing partition cache, including when two boundaries round to the same probability. Type 2 averages with the next distinct value when the comparison reaches the group boundary.
+
+### Partitioned relative-weight trimmed Harrell-Davis
+
+Pass `QuantileAlgo.trimmedHarrellDavis` or `QuantileAlgo.trimmedHarrellDavisMidpoint` to any relative-weight partition factory. The chosen estimator is the default for quantiles, the median and IQR. Quantile and IQR queries can select either trimmed variant. Both use the same window and partition cache. As with sorted Harrell-Davis, `automatic` and `akinshin` accept the selected estimator and `fractionalRank` is unavailable.
+
+```d
+alias A = QuantileAlgo;
+auto candidate = tryWeightedQuantileTableByPartition!(A.trimmedHarrellDavis)(values, weights);
+if (!candidate.isNull)
+{
+    auto table = candidate.get;
+    auto center = table.median;
+    auto tail = table.quantile!(A.trimmedHarrellDavisMidpoint)(0.95);
+}
+```
+
+The table scales each positive weight by the same power of two as sorted trimmed preparation. In addition to the common mass check, construction bounds the sum of squares in grid units. If the largest integer weight on the grid needs `b` bits and there are `n` positive rows, the bound requires `n * 2^(2b) <= 2^d`, where `d` is the smaller of 64 and the significand width of `real`. This sufficient condition can decline some inputs whose actual sums would fit. A single positive row always qualifies. Weights such as `[1, 2, 3]` qualify because trimming does not divide by the largest weight. If construction declines, callers can use a sorted trimmed table.
+
+Each row retains its observation and one scaled mass. The table also stores the extrema, total mass, sum of squared masses and Kish effective sample size. Exact partial sums allow the evaluator to recover each suffix by subtracting the prefix from the total. The shared frequency and relative partition code orders ties by mass, isolates the window and sorts its rows in place. Queries use no allocated scratch. A few nearby requests can avoid a full sort. Many dispersed requests or a wide window from concentrated weights can favor sorted preparation.
 
 ### Partitioned fractional ranks
 
