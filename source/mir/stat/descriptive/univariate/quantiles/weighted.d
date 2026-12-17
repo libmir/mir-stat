@@ -2897,6 +2897,7 @@ auto weightedQuantileTableSortFirst(QuantileAlgo algorithm, RelativeQuantileMeth
     static assert(is(typeof(table.quantile(0.5)) == int));
     assert(table.quantile(0.5) == 20);
     assert(table.quantile(0.875) == 20);
+    assert(table.median == 20);
 }
 
 /// Choose a default at construction and reuse the same rows for another estimator.
@@ -2907,6 +2908,8 @@ auto weightedQuantileTableSortFirst(QuantileAlgo algorithm, RelativeQuantileMeth
     const table = weightedQuantileTableSortFirst!(A.type7)(x, w);
     assert(table.quantile(0.25) == 5);
     assert(table.quantile!(A.type4)(0.25) == 0);
+    assert(table.median == 10);
+    assert(table.interquartileRange == 10);
 }
 
 /// Reuse the same fractional ranks with different offsets.
@@ -2926,7 +2929,8 @@ auto weightedQuantileTableSortFirst(QuantileAlgo algorithm, RelativeQuantileMeth
     alias A = QuantileAlgo;
     int[3] x = [20, 0, 10], w = [1, 1, 2];
     const table = weightedQuantileTableSortFirst!(A.trimmedHarrellDavis)(x, w);
-    assert(table.quantile(0.5).approxEqual(10.0));
+    assert(table.median.approxEqual(10.0));
+    assert(table.interquartileRange == weightedInterquartileRange!(A.trimmedHarrellDavis)(x, w));
     assert(table.quantile!(A.trimmedHarrellDavisMidpoint)(0.75) ==
         weightedQuantile!(A.trimmedHarrellDavisMidpoint)(x, w, 0.75));
 }

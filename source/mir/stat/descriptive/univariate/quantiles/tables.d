@@ -10,6 +10,37 @@ import mir.ndslice.slice: Slice;
 import std.traits: isIntegral;
 import mir.stat.descriptive.univariate.means: midpoint;
 
+private F selectedSpread(F, T)(T lower, T upper)
+{
+    static if (isIntegral!T)
+    {
+        const ulong distance = cast(ulong) upper - cast(ulong) lower;
+        static if (isIntegral!F)
+            assert(distance <= F.max, "weightedInterquartileRange: result is out of range");
+        return cast(F) distance;
+    }
+    else
+        return cast(F)(cast(real) upper - cast(real) lower);
+}
+
+private F relativeRankSpread(F, Element, QuantileAlgo algorithm, Table)(ref Table table)
+{
+    static if (algorithm == QuantileAlgo.type3)
+    {
+        const lower = table.quantile!algorithm(0.25);
+        const upper = table.quantile!algorithm(0.75);
+        return selectedSpread!F(lower, upper);
+    }
+    else
+    {
+        // Keep the local origin of each quartile until subtraction.
+        alias Location = QuantileLocation!Element;
+        const lower = table.evaluate!(Location, algorithm)(0.25);
+        const upper = table.evaluate!(Location, algorithm)(0.75);
+        return cast(F)upper.difference(lower);
+    }
+}
+
 /++
 An owning snapshot for repeated weighted quantiles, medians, and IQRs.
 
@@ -33,7 +64,9 @@ $(REF weightedQuantileTableSortFirst, mir, stat, descriptive, univariate, quanti
 to construct a $(LREF ContinuousWeightedQuantileTable). The default method is
 Akinshin. Pass $(D RelativeQuantileMethod.fractionalRank) after the estimator
 for fractional ranks. A Harrell-Davis estimator constructs a
-$(LREF HarrellDavisWeightedQuantileTable).
+$(LREF HarrellDavisWeightedQuantileTable). On these specialized tables the
+construction estimator determines the median and the default IQR. Use
+$(D interquartileRange) to preserve small spreads between large observations.
 
 Use $(REF frequencyQuantileTable, mir, stat, descriptive, univariate, quantiles, frequency) for counts of repeated observations. With values
 [0, 10] and counts [1, 3], the represented sample is [0, 10, 10, 10].
@@ -136,6 +169,7 @@ struct NearestEvenWeightedQuantileTable(Iterator, bool customAllocated = false)
 {
     private Slice!Iterator entries;
     private FractionalRankState state;
+    private alias Element = typeof(entries[0].value);
 
     /// Returns: The number of positive-weight rows, including ties.
     @property size_t length() const @safe pure nothrow @nogc { return entries.length; }
@@ -154,6 +188,29 @@ struct NearestEvenWeightedQuantileTable(Iterator, bool customAllocated = false)
         assert(length, "NearestEvenWeightedQuantileTable: table must not be empty");
         return preparedWeightedQuantileAt!(F, WeightInterpretation.relative, QuantileAlgo.type3)(
             entries.lightScope, probability, state);
+    }
+
+    /++ Params:
+        F = integral or floating-point result type, defaulting to the observation type
+    Returns:
+        The observation selected at probability 0.5 as F, breaking halfway ties toward the even rank.
+    +/
+    F median(F = Element)() const
+        if (validRelativeQuantileResult!(F, QuantileAlgo.type3))
+    {
+        return quantile!F(0.5);
+    }
+
+    /++ Params:
+        F = result type, defaulting to the observation type. Integral results require integral observations
+            and must accommodate the difference.
+    Returns:
+        The difference between the observations selected at probabilities 0.75 and 0.25 as F.
+    +/
+    F interquartileRange(F = Element)() const
+        if (isFloatingPoint!F || (isIntegral!Element && isIntegral!F))
+    {
+        return selectedSpread!F(quantile(0.25), quantile(0.75));
     }
 
     static if (customAllocated)
@@ -249,7 +306,7 @@ version (mir_stat_test)
     auto table = makeWeightedQuantileTableSortFirst!(QuantileAlgo.type3, RelativeQuantileMethod.fractionalRank)(
         allocator, values, weights);
     static assert(is(typeof(table.quantile!double(0.5)) == double));
-    assert(table.quantile!double(0.5) == 20);
+    assert(table.median!double == 20);
     assert(allocator.allocations == 1 && allocator.releases == 0);
     table.dispose(allocator);
     assert(!table.length && allocator.releases == 1);
@@ -277,6 +334,14 @@ struct ContinuousWeightedQuantileTable(Iterator, QuantileAlgo defaultAlgorithm,
         private FractionalRankState state;
     else
         private AkinshinTableState state;
+    private alias Element = typeof(entries[0].value);
+
+    private F evaluate(F, QuantileAlgo algorithm, P)(P probability) const
+    {
+        assert(length, "ContinuousWeightedQuantileTable: table must not be empty");
+        return preparedWeightedQuantileAt!(F, WeightInterpretation.relative, algorithm)(
+            entries.lightScope, probability, state);
+    }
 
     /// Returns: The number of positive-weight rows, including ties.
     @property size_t length() const @safe pure nothrow @nogc { return entries.length; }
@@ -291,9 +356,7 @@ struct ContinuousWeightedQuantileTable(Iterator, QuantileAlgo defaultAlgorithm,
     F quantile(F, QuantileAlgo algorithm = defaultAlgorithm, P)(P probability) const
         if (isFloatingPoint!F && isWeightedUniformQuantile!algorithm && isFloatingPoint!P)
     {
-        assert(length, "ContinuousWeightedQuantileTable: table must not be empty");
-        return preparedWeightedQuantileAt!(F, WeightInterpretation.relative, algorithm)(
-            entries.lightScope, probability, state);
+        return evaluate!(F, algorithm)(probability);
     }
 
     /// ditto
@@ -302,6 +365,36 @@ struct ContinuousWeightedQuantileTable(Iterator, QuantileAlgo defaultAlgorithm,
     {
         alias F = quantileType!(typeof(entries[0].value), algorithm);
         return quantile!(F, algorithm)(probability);
+    }
+
+    /++ Params:
+        F = floating-point result type, defaulting to the mean type of the observations
+    Returns:
+        The construction estimator at probability 0.5 as F.
+    +/
+    F median(F = WeightedQuantileResult!(Element[], defaultAlgorithm))() const
+        if (isFloatingPoint!F)
+    {
+        return quantile!F(0.5);
+    }
+
+    /++ Params:
+        F = floating-point result type, defaulting to the mean type of the observations
+        algorithm = type 4 through 9, defaulting to the construction estimator
+    Returns:
+        The third quartile minus the first quartile as F, computed before rounding the quartiles to F.
+    +/
+    F interquartileRange(F, QuantileAlgo algorithm = defaultAlgorithm)() const
+        if (isWeightedUniformQuantile!algorithm && isFloatingPoint!F)
+    {
+        return relativeRankSpread!(F, Element, algorithm)(this);
+    }
+
+    /// ditto
+    auto interquartileRange(QuantileAlgo algorithm = defaultAlgorithm)() const
+        if (isWeightedUniformQuantile!algorithm)
+    {
+        return interquartileRange!(WeightedQuantileResult!(Element[], algorithm), algorithm)();
     }
 
     static if (customAllocated)
@@ -368,6 +461,7 @@ version (mir_stat_test)
     const float[2] values = [4, 12], weights = [1, 1];
     auto table = makeWeightedQuantileTableSortFirst!(A.type5)(allocator, values, weights);
     assert(table.quantile(0.5) == 8 && table.quantile!(A.type9)(1.) == 12);
+    assert(table.median == 8 && table.interquartileRange == 8);
     static assert(is(typeof(table.quantile(0.5)) == float));
     assert(allocator.allocations == 1 && allocator.releases == 0);
     table.dispose(allocator);
@@ -474,6 +568,7 @@ struct HarrellDavisWeightedQuantileTable(Iterator, QuantileAlgo defaultAlgorithm
     // Trimming requires power-of-two normalization to preserve exact window edges.
     private enum supports(QuantileAlgo algorithm) = isHarrellDavis!algorithm &&
         isTrimmedHarrellDavis!algorithm == isTrimmedHarrellDavis!defaultAlgorithm;
+    private alias Element = typeof(entries[0].value);
 
     /// Returns: The number of positive-weight rows, including ties.
     @property size_t length() const @safe pure nothrow @nogc { return entries.length; }
@@ -501,6 +596,38 @@ struct HarrellDavisWeightedQuantileTable(Iterator, QuantileAlgo defaultAlgorithm
         return quantile!(F, algorithm)(probability);
     }
 
+    /++ Params:
+        F = floating-point result type, defaulting to the mean type of the observations
+    Returns:
+        The construction estimator at probability 0.5 as F.
+    +/
+    F median(F = WeightedQuantileResult!(Element[], defaultAlgorithm))() const
+        if (isFloatingPoint!F)
+    {
+        return quantile!F(0.5);
+    }
+
+    /++ Params:
+        F = floating-point result type, defaulting to the mean type of the observations
+        algorithm = either Harrell-Davis estimator with the same trimming rule, defaulting to the construction estimator
+    Returns:
+        The third quartile minus the first quartile as F, computed before rounding the quartiles to F.
+    +/
+    F interquartileRange(F, QuantileAlgo algorithm = defaultAlgorithm)() const
+        if (supports!algorithm && isFloatingPoint!F)
+    {
+        assert(length, "HarrellDavisWeightedQuantileTable: table must not be empty");
+        return harrellDavisSpread!(F, algorithm, false)(entries.lightScope, 0.25, 0.75,
+            state.effectiveSize, state.squaredMass);
+    }
+
+    /// ditto
+    auto interquartileRange(QuantileAlgo algorithm = defaultAlgorithm)() const
+        if (supports!algorithm)
+    {
+        return interquartileRange!(WeightedQuantileResult!(Element[], algorithm), algorithm)();
+    }
+
     static if (customAllocated)
     {
         /++ Release the shared storage once, after all copies are finished.
@@ -514,6 +641,29 @@ struct HarrellDavisWeightedQuantileTable(Iterator, QuantileAlgo defaultAlgorithm
             entries = typeof(entries).init;
         }
     }
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.weighted :
+        rcWeightedInterquartileRange, rcWeightedQuantileTableSortFirst, tryRcWeightedQuantileTableByPartition;
+    alias A = QuantileAlgo;
+    const ulong[4] x = [ulong.max - 3, ulong.max - 2, ulong.max - 1, ulong.max];
+    // Partitioning declines this grid. Both quartiles round to the same double.
+    const double[4] w = [1, 0x1p-33, 1, 1];
+    assert(tryRcWeightedQuantileTableByPartition!(A.trimmedHarrellDavis)(x, w).isNull);
+    static foreach (direct; [A.harrellDavis, A.trimmedHarrellDavis])
+    {{
+        enum mid = direct == A.harrellDavis ? A.harrellDavisMidpoint : A.trimmedHarrellDavisMidpoint;
+        const table = rcWeightedQuantileTableSortFirst!direct(x, w);
+        assert(table.median!real == table.quantile!real(0.5));
+        assert(table.interquartileRange > 0);
+        assert(table.interquartileRange == rcWeightedInterquartileRange!direct(x, w));
+        assert(table.interquartileRange!(real, mid) == rcWeightedInterquartileRange!(real, mid)(x, w));
+        static assert(!__traits(compiles, table.interquartileRange!int()));
+        static assert(!__traits(compiles, table.interquartileRange!(A.type7)()));
+    }}
 }
 
 version (mir_stat_test)
@@ -563,6 +713,7 @@ version (mir_stat_test)
     auto table = makeWeightedQuantileTableSortFirst!(QuantileAlgo.harrellDavisMidpoint)(allocator, x, w);
     static assert(is(typeof(table.quantile(0.5)) == double));
     assert(table.length == 1 && table.quantile(0.5) == 7);
+    assert(table.median == 7 && table.interquartileRange == 0);
     assert(allocator.allocations == 1 && allocator.releases == 0);
     table.dispose(allocator);
     assert(!table.length && allocator.releases == 1);
@@ -720,10 +871,7 @@ private struct WeightedQuantileTableImpl(Iterator, bool customAllocated = false,
         {
             const lower = quantile!Element(0.25);
             const upper = quantile!Element(0.75);
-            const ulong distance = cast(ulong) upper - cast(ulong) lower;
-            static if (isIntegral!F)
-                assert(distance <= F.max, "weightedInterquartileRange: result is out of range");
-            return cast(F) distance;
+            return selectedSpread!F(lower, upper);
         }
         else
             return cast(F)(quantile!(real, algorithm)(0.75) - quantile!(real, algorithm)(0.25));
@@ -1273,18 +1421,7 @@ struct PartitionedAkinshinQuantileTable(Iterator, StateIterator, QuantileAlgo de
     private real expansionScale = 0;
     private bool equalMass;
 
-    /// Returns: The number of positive-weight rows, including ties.
-    @property size_t length() const @safe pure nothrow @nogc { return state.length; }
-
-    /++ Params:
-        F = floating-point result type, inferred as for weightedQuantile when omitted
-        algorithm = type 4 through 9, defaulting to the estimator selected at construction
-        probability = floating-point probability in [0, 1]
-    Returns:
-        The scalar Akinshin estimate. Zero and one select the positive-weight extrema.
-    +/
-    F quantile(F, QuantileAlgo algorithm = defaultAlgorithm, P)(P probability)
-        if (isFloatingPoint!F && isWeightedUniformQuantile!algorithm && isFloatingPoint!P)
+    private F evaluate(F, QuantileAlgo algorithm, P)(P probability)
     {
         assert(length && probability >= 0 && probability <= 1);
         if (length == 1 || probability == 0) return cast(F)minimum;
@@ -1307,11 +1444,57 @@ struct PartitionedAkinshinQuantileTable(Iterator, StateIterator, QuantileAlgo de
         return weightedUniformQuantileAt!(F, algorithm)(view, probability, effectiveSize);
     }
 
+    /// Returns: The number of positive-weight rows, including ties.
+    @property size_t length() const @safe pure nothrow @nogc { return state.length; }
+
+    /++ Params:
+        F = floating-point result type, inferred as for weightedQuantile when omitted
+        algorithm = type 4 through 9, defaulting to the estimator selected at construction
+        probability = floating-point probability in [0, 1]
+    Returns:
+        The scalar Akinshin estimate. Zero and one select the positive-weight extrema.
+    +/
+    F quantile(F, QuantileAlgo algorithm = defaultAlgorithm, P)(P probability)
+        if (isFloatingPoint!F && isWeightedUniformQuantile!algorithm && isFloatingPoint!P)
+    {
+        return evaluate!(F, algorithm)(probability);
+    }
+
     /// ditto
     auto quantile(QuantileAlgo algorithm = defaultAlgorithm, P)(P probability)
         if (isWeightedUniformQuantile!algorithm && isFloatingPoint!P)
     {
         return quantile!(quantileType!(Element, algorithm), algorithm)(probability);
+    }
+
+    /++ Params:
+        F = floating-point result type, defaulting to the mean type of the observations
+    Returns:
+        The construction estimator at probability 0.5 as F.
+    +/
+    F median(F = WeightedQuantileResult!(Element[], defaultAlgorithm))()
+        if (isFloatingPoint!F)
+    {
+        return quantile!F(0.5);
+    }
+
+    /++ Params:
+        F = floating-point result type, defaulting to the mean type of the observations
+        algorithm = type 4 through 9, defaulting to the construction estimator
+    Returns:
+        The third quartile minus the first quartile as F, computed before rounding the quartiles to F.
+    +/
+    F interquartileRange(F, QuantileAlgo algorithm = defaultAlgorithm)()
+        if (isWeightedUniformQuantile!algorithm && isFloatingPoint!F)
+    {
+        return relativeRankSpread!(F, Element, algorithm)(this);
+    }
+
+    /// ditto
+    auto interquartileRange(QuantileAlgo algorithm = defaultAlgorithm)()
+        if (isWeightedUniformQuantile!algorithm)
+    {
+        return interquartileRange!(WeightedQuantileResult!(Element[], algorithm), algorithm)();
     }
 
     static if (customAllocated)
@@ -1615,21 +1798,9 @@ struct PartitionedFractionalRankQuantileTable(Iterator, StateIterator, QuantileA
         WeightInterpretation.relative);
     private State state;
     private bool equalMass, rawMasses;
+    private alias Element = typeof(state.entries[0].value);
 
-    /// Returns: The number of positive-weight rows, including ties.
-    @property size_t length() const @safe pure nothrow @nogc { return state.length; }
-
-    /++ Params:
-        F = result type, defaulting to the observation type for type 3 and the mean type otherwise
-        algorithm = type 3 through 9, defaulting to the construction estimator
-        probability = floating-point probability in [0, 1]
-    Returns:
-        The scalar fractional-rank estimate. Type 3 selects the nearest rank
-        with ties to even. Zero and one select the positive-weight extrema.
-    +/
-    F quantile(F, QuantileAlgo algorithm = defaultAlgorithm, P)(P probability)
-        if ((algorithm == QuantileAlgo.type3 || isWeightedUniformQuantile!algorithm) &&
-            validRelativeQuantileResult!(F, algorithm) && isFloatingPoint!P)
+    private F evaluate(F, QuantileAlgo algorithm, P)(P probability)
     {
         assert(length && probability >= 0 && probability <= 1);
         auto rows = state.entries.lightScope;
@@ -1660,12 +1831,62 @@ struct PartitionedFractionalRankQuantileTable(Iterator, StateIterator, QuantileA
             mass, state.total, rawMasses, target);
     }
 
+    /// Returns: The number of positive-weight rows, including ties.
+    @property size_t length() const @safe pure nothrow @nogc { return state.length; }
+
+    /++ Params:
+        F = result type, defaulting to the observation type for type 3 and the mean type otherwise
+        algorithm = type 3 through 9, defaulting to the construction estimator
+        probability = floating-point probability in [0, 1]
+    Returns:
+        The scalar fractional-rank estimate. Type 3 selects the nearest rank
+        with ties to even. Zero and one select the positive-weight extrema.
+    +/
+    F quantile(F, QuantileAlgo algorithm = defaultAlgorithm, P)(P probability)
+        if ((algorithm == QuantileAlgo.type3 || isWeightedUniformQuantile!algorithm) &&
+            validRelativeQuantileResult!(F, algorithm) && isFloatingPoint!P)
+    {
+        return evaluate!(F, algorithm)(probability);
+    }
+
     /// ditto
     auto quantile(QuantileAlgo algorithm = defaultAlgorithm, P)(P probability)
         if ((algorithm == QuantileAlgo.type3 || isWeightedUniformQuantile!algorithm) && isFloatingPoint!P)
     {
         alias F = WeightedQuantileResult!(typeof(state.entries[0].value)[], algorithm);
         return quantile!(F, algorithm)(probability);
+    }
+
+    /++ Params:
+        F = result type, defaulting to the observation type for type 3 and the mean type otherwise
+    Returns:
+        The construction estimator at probability 0.5 as F.
+    +/
+    F median(F = WeightedQuantileResult!(Element[], defaultAlgorithm))()
+        if (validRelativeQuantileResult!(F, defaultAlgorithm))
+    {
+        return quantile!F(0.5);
+    }
+
+    /++ Params:
+        F = result type, defaulting to the observation type for type 3 and the mean type otherwise
+            Integral results require integral observations and must accommodate the difference.
+        algorithm = type 3 through 9, defaulting to the construction estimator
+    Returns:
+        The third quartile minus the first quartile as F, computed before rounding the quartiles to F.
+    +/
+    F interquartileRange(F, QuantileAlgo algorithm = defaultAlgorithm)()
+        if ((algorithm == QuantileAlgo.type3 || isWeightedUniformQuantile!algorithm) &&
+            (isFloatingPoint!F || (algorithm == QuantileAlgo.type3 && isIntegral!Element && isIntegral!F)))
+    {
+        return relativeRankSpread!(F, Element, algorithm)(this);
+    }
+
+    /// ditto
+    auto interquartileRange(QuantileAlgo algorithm = defaultAlgorithm)()
+        if ((algorithm == QuantileAlgo.type3 || isWeightedUniformQuantile!algorithm))
+    {
+        return interquartileRange!(WeightedQuantileResult!(Element[], algorithm), algorithm)();
     }
 
     static if (customAllocated)
@@ -1694,6 +1915,71 @@ private struct FractionalPartitionRows(Rows, Nodes)
     {
         const hit = findWeightedPartition!(true, true)(rows, nodes, total, i);
         return rows[hit.first];
+    }
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.weighted :
+        rcWeightedQuantileTableSortFirst, tryRcWeightedQuantileTableByPartition;
+    import std.meta : AliasSeq;
+    enum a = QuantileAlgo.type3;
+    // Ranks 1.5 and 4.5 round to 2 and 4. Both observations round to the same float.
+    enum base = 0x1p30;
+    const double[6] x = [base + 1, base, base + 0.25, base + 1.25, base + 0.75, base + 0.5];
+    const int[6] w = [1, 1, 1, 1, 1, 1];
+    const sorted = rcWeightedQuantileTableSortFirst!a(x, w);
+    auto candidate = tryRcWeightedQuantileTableByPartition!a(x, w);
+    assert(!candidate.isNull);
+    auto table = candidate.get;
+    static foreach (t; AliasSeq!(sorted, table))
+    {
+        static assert(is(typeof(t.interquartileRange()) == double));
+        static assert(!__traits(compiles, t.interquartileRange!int()));
+        assert(t.interquartileRange == 0.5);
+        assert(t.interquartileRange!float == 0.5f);
+    }
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.weighted :
+        rcWeightedInterquartileRange, rcWeightedQuantileTableSortFirst, tryRcWeightedQuantileTableByPartition;
+    alias A = QuantileAlgo;
+    alias M = RelativeQuantileMethod;
+    const ulong[4] x = [ulong.max, ulong.max - 2, ulong.max - 1, ulong.max - 3];
+    const int[4][2] cases = [[1, 1, 1, 1], [1, 2, 1, 2]];
+    foreach (ref w; cases)
+    {
+        const nearest = rcWeightedQuantileTableSortFirst!(A.type3)(x, w);
+        auto ranks = tryRcWeightedQuantileTableByPartition!(A.type3)(x, w);
+        assert(!ranks.isNull);
+        static assert(is(typeof(nearest.median()) == ulong));
+        static assert(is(typeof(ranks.get.interquartileRange()) == ulong));
+        assert(nearest.median == ranks.get.median);
+        assert(nearest.interquartileRange == rcWeightedInterquartileRange!(A.type3)(x, w));
+        assert(ranks.get.interquartileRange!double == nearest.interquartileRange);
+        static foreach (method; [M.akinshin, M.fractionalRank])
+        {{
+            const sorted = rcWeightedQuantileTableSortFirst!(A.type7, method)(x, w);
+            auto candidate = tryRcWeightedQuantileTableByPartition!(A.type7, method)(x, w);
+            assert(!candidate.isNull);
+            auto table = candidate.get;
+            assert(table.median == sorted.median);
+            assert(table.interquartileRange > 0);
+            assert(table.interquartileRange == sorted.interquartileRange);
+            assert(sorted.interquartileRange == rcWeightedInterquartileRange!(A.type7, method)(x, w));
+            assert(table.interquartileRange!(real, A.type8) == sorted.interquartileRange!(real, A.type8));
+            static assert(!__traits(compiles, sorted.interquartileRange!int()));
+            static assert(!__traits(compiles, table.interquartileRange!(A.type2)()));
+            static if (method == M.fractionalRank)
+            {
+                assert(table.interquartileRange!(A.type3) == nearest.interquartileRange);
+                assert(ranks.get.interquartileRange!(A.type7) == sorted.interquartileRange);
+            }
+        }}
     }
 }
 
@@ -2217,10 +2503,7 @@ private struct PartitionedWeightedQuantileTableImpl(Iterator, StateIterator, boo
         {
             const lower = quantile!Element(0.25);
             const upper = quantile!Element(0.75);
-            const ulong distance = cast(ulong) upper - cast(ulong) lower;
-            static if (isIntegral!F)
-                assert(distance <= F.max, "weightedInterquartileRange: result is out of range");
-            return cast(F) distance;
+            return selectedSpread!F(lower, upper);
         }
         else
             return cast(F)(quantile!(real, algorithm)(0.75) - quantile!(real, algorithm)(0.25));
