@@ -399,6 +399,10 @@ Equal positive masses use the ordinary rank and interpolation rules on the sorte
 
 Use a scalar call for one probability and a batch when the full set of probabilities is known. The default sorted table types are `WeightedQuantileTable` for relative masses and `FrequencyQuantileTable` for counts. The corresponding partition types are `PartitionedWeightedQuantileTable` and `PartitionedFrequencyQuantileTable`. Each public struct stores its shared implementation by value, so generic functions can infer the iterator and allocation parameters from the table type. For separately arriving queries over the same data, the weighted table prepares sorted rows and cumulative weights once. Without an explicit estimator, the `weightedQuantileTableSortFirst`, `rcWeightedQuantileTableSortFirst`, and `makeWeightedQuantileTableSortFirst` factories perform this same preparation and return the same table type as their unsuffixed counterparts. See the [runnable weighted quantile comparison](../benchmarks/weighted-quantiles/README.md) for preparation and query costs across workloads.
 
+For sorted and partitioned relative-weight tables built with an explicit estimator, `table.median` is `table.quantile(0.5)` with the construction estimator. This includes nearest-even selection for type 3. The default type 1/2 table still uses type 2 for the median, as does `weightedMedian`. Use `table.interquartileRange` for the construction estimator or, on a table supporting several estimators, `table.interquartileRange!(QuantileAlgo.type8)` for a supported alternative such as type 8 on a continuous table.
+
+The table IQR uses the same precision rules as one-shot relative IQR. For example, with equal weights on four consecutive integers ending at `ulong.max`, type 7 returns an IQR of 1.5 even though subtracting the two double-precision quantiles gives zero. Type 3 takes the difference of the selected observations before conversion. Types 4–9 retain each quartile’s origin and offset through subtraction. Harrell–Davis tables reuse the centered spread calculation with the stored effective sample size and, for trimming, the squared mass. These queries need no additional table fields or scratch storage.
+
 Passing `QuantileAlgo.type3` to a relative-weight `SortFirst` factory constructs a `NearestEvenWeightedQuantileTable`. The default `automatic` and explicit `fractionalRank` methods select the same table. It answers type 3 only and preserves the observation type unless the caller requests a conversion. The table owns two mass fields per positive row. Unequal weights always retain the raw masses and paired prefix index described above, including exact integer masses when needed. Queries reuse the one-shot nearest-even search and exact fallback without allocating scratch.
 
 Passing a type 4 through 9 to a relative-weight `SortFirst` factory constructs a `ContinuousWeightedQuantileTable`. Its scalar `quantile(p)` uses the selected estimator, and `quantile!(other)(p)` can use any of the six estimators with the same method. The factory resolves an omitted or `automatic` method to `akinshin`. For fractional ranks, pass the method after the estimator, as in `weightedQuantileTableSortFirst!(QuantileAlgo.type7, RelativeQuantileMethod.fractionalRank)(values, weights)`.
@@ -450,7 +454,7 @@ alias M = RelativeQuantileMethod;
 auto candidate = tryWeightedQuantileTableByPartition!(A.type7, M.fractionalRank)(values, weights);
 if (!candidate.isNull)
 {
-    auto median = candidate.get.quantile(0.5);
+    auto median = candidate.get.median;
     auto nearest = candidate.get.quantile!(A.type3)(0.9);
 }
 ```
@@ -470,7 +474,7 @@ alias A = QuantileAlgo;
 auto candidate = tryWeightedQuantileTableByPartition!(A.type7)(values, weights);
 if (!candidate.isNull)
 {
-    auto median = candidate.get.quantile(0.5);
+    auto median = candidate.get.median;
     auto lower = candidate.get.quantile!(A.type4)(0.1);
 }
 ```
