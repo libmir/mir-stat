@@ -5953,6 +5953,7 @@ private T centeredCovariance(T, Summation mode, R)(R x, R y, bool population)
 private void pairCovarianceInto(Summation summation, X, D)(X x, D dst, bool population)
 {
     import mir.ndslice.internal: LeftOp;
+    import mir.ndslice.slice: SliceKind;
     import mir.ndslice.topology: vmap;
     import mir.stat.descriptive.univariate: mean;
 
@@ -5975,11 +5976,24 @@ private void pairCovarianceInto(Summation summation, X, D)(X x, D dst, bool popu
     }
     foreach (i; 0 .. x.length!0)
     {
-        auto left = x[i].vmap(Shift(dst[i, i])).vmap(Shift(i ? dst[i, 0] : firstResidual));
+        auto left = x[i].vmap(Shift(dst[i, i]));
+        const leftResidual = i ? dst[i, 0] : firstResidual;
         foreach (j; i .. x.length!0)
         {
-            auto right = x[j].vmap(Shift(dst[j, j])).vmap(Shift(j ? dst[j, 0] : firstResidual));
-            dst[i, j] = centeredCovariance!(T, mode)(left, right, population);
+            auto right = x[j].vmap(Shift(dst[j, j]));
+            const rightResidual = j ? dst[j, 0] : firstResidual;
+            // For contiguous rows, keep the common fast reduction to one
+            // subtraction per observation when neither mean needs correction.
+            static if (summation == Summation.fast && X.kind != SliceKind.universal)
+            {
+                if (leftResidual == 0 && rightResidual == 0)
+                {
+                    dst[i, j] = centeredCovariance!(T, mode)(left, right, population);
+                    continue;
+                }
+            }
+            dst[i, j] = centeredCovariance!(T, mode)(left.vmap(Shift(leftResidual)),
+                right.vmap(Shift(rightResidual)), population);
         }
         foreach (j; 0 .. i)
             dst[i, j] = dst[j, i];
@@ -6242,6 +6256,8 @@ version(mir_stat_test_moment_matrices)
         check(covariance(x, population));
         check(covariance!(Summation.fast)(x, population));
         check(covariance!(CovarianceAlgo.assumeZeroMean, Summation.fast)(x, population));
+        covarianceInto!(CovarianceAlgo.hybrid, Summation.fast)(x, dst, population);
+        check(dst);
         covarianceInto!(CovarianceAlgo.twoPass, Summation.kbn)(x, dst, population);
         check(dst);
         covarianceInto!(CovarianceAlgo.assumeZeroMean)(x, dst, population);
@@ -6483,6 +6499,51 @@ version(mir_stat_test_moment_matrices)
             assert(dst[i, j] == dst[j, i]);
         }
     }}
+}
+
+version(mir_stat_test_moment_matrices)
+@safe @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+
+    // The second row pairs with a corrected row between two uncorrected
+    // pairs. The first row stores its correction outside the output.
+    enum a = 0x1p53;
+    immutable double[8] data = [a, a + 2, 0, 2, -a, -a - 2, 3, 1];
+    auto x = data[].sliced(4, 2);
+    double[16] result;
+    auto dst = result[].sliced(4, 4);
+    static foreach (algorithm; [CovarianceAlgo.hybrid, CovarianceAlgo.twoPass])
+    foreach (population; [false, true])
+    {
+        covarianceInto!(algorithm, Summation.fast)(x, dst, population);
+        const variance = population ? 1.0 : 2.0;
+        foreach (i; 0 .. 4) foreach (j; 0 .. 4)
+            assert(dst[i, j] == ((i < 2) == (j < 2) ? variance : -variance));
+    }
+}
+
+version(mir_stat_test_moment_matrices)
+@safe @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+
+    // The middle row's rounded mean leaves deviations that sum to one.
+    // Dropping the outer row's correction in either pair changes the
+    // sample covariance from a - 1 to a.
+    enum a = 0x1p53;
+    immutable double[6] data = [a, a + 2, 1, a, a, a + 2];
+    auto x = data[].sliced(3, 2);
+    double[9] result;
+    auto dst = result[].sliced(3, 3);
+    static foreach (algorithm; [CovarianceAlgo.hybrid, CovarianceAlgo.twoPass])
+    foreach (population; [false, true])
+    {
+        covarianceInto!(algorithm, Summation.fast)(x, dst, population);
+        const expected = population ? (a - 1) / 2 : a - 1;
+        assert(dst[0, 1] == expected && dst[1, 2] == expected);
+        assert(dst[1, 0] == expected && dst[2, 1] == expected);
+    }
 }
 
 version(mir_stat_test_moment_matrices)
