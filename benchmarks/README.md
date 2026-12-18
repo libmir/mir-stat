@@ -377,6 +377,10 @@ runner checks every output against the density or log density calculated
 from those coordinates and the factor diagonal. Factor preparation, input
 generation, allocation, and reference checks are excluded from timings.
 
+## Reusable quantile tables
+
+[Compare repeated scalar calls, a batch, sorting once and partitioning](weighted-quantiles/README.md#reusable-quantile-tables) for ordinary, frequency and relative quantiles. Measure construction, first-pass queries, repeated lookups and retained table storage.
+
 ## Weighted quantiles
 
 [Compare scalar calls, a batch, and reusable weighted tables](weighted-quantiles/README.md) for clustered, random, or evenly spaced queries with frequency or relative weights.

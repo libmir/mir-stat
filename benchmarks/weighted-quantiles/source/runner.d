@@ -1,7 +1,7 @@
 module runner;
 
 import mir.stat.descriptive.univariate.quantiles;
-import std.algorithm.mutation : swap;
+import table_queries : probabilities, tableQueries;
 import std.datetime.stopwatch : AutoStart, StopWatch;
 import std.exception : enforce;
 import std.format : format;
@@ -11,6 +11,8 @@ import std.stdio : writeln, writefln;
 
 void main(string[] args)
 {
+    if (args.length > 1 && args[1] == "tables")
+        return tableQueries(args[1 .. $]);
     if (args.length > 1 && args[1] == "wide-window")
         return wideWindow(args[1 .. $]);
 
@@ -25,7 +27,7 @@ void main(string[] args)
         "pattern", "repeat, cluster, random, ascending, or shuffled", &pattern);
     if (options.helpWanted)
     {
-        defaultGetoptPrinter("Weighted quantile benchmarks (also see wide-window --help)", options.options);
+        defaultGetoptPrinter("Weighted quantile benchmarks (also see tables --help and wide-window --help)", options.options);
         return;
     }
     enforce(args.length == 1 && rows && queries && rounds, "Expected positive rows, queries and rounds");
@@ -37,21 +39,7 @@ void main(string[] args)
         value = uniform(0, int.max, rng) % (rows / 2 + 1);
         weights[i] = i % 8 == 0 && i != 0 ? 0 : uniform(1u, 9u, rng);
     }
-    auto levels = new double[queries];
-    foreach (i, ref p; levels)
-    {
-        switch (pattern)
-        {
-            case "repeat": p = 0.5; break;
-            case "cluster": p = uniform(0.497, 0.503, rng); break;
-            case "random": p = uniform(0.0, 1.0, rng); break;
-            case "ascending", "shuffled": p = (i + 1.0) / (queries + 1.0); break;
-            default: throw new Exception("Unknown probability pattern: " ~ pattern);
-        }
-    }
-    if (pattern == "shuffled")
-        foreach_reverse (i; 1 .. levels.length)
-            swap(levels[i], levels[uniform(size_t(0), i + 1, rng)]);
+    auto levels = probabilities(queries, pattern, rng);
 
     void measure(alias query, alias sortedTable, W)(W[] masses)
     {
