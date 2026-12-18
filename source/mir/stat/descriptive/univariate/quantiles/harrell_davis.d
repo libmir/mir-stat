@@ -428,7 +428,7 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
         }
         else return cast(F)valueAt(0);
     }
-    enum ordinary = is(Workspace == OrdinaryHarrellDavisRows!V, V);
+    enum ordinary = is(Workspace == OrdinaryHarrellDavisRows!Args, Args...);
     real scale = 0;
     const a = (effectiveSize + 1) * probability;
     const b = (effectiveSize + 1) * (1 - probability);
@@ -588,6 +588,8 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
             }
             first = bound!false(0);
             end = bound!true(first);
+            static if (__traits(hasMember, Workspace, "orderWindow"))
+                workspace.orderWindow(first, end);
         }
         // Only exterior rows very close to either edge risk losing their
         // entire contribution. Both passes must agree on their support.
@@ -790,9 +792,54 @@ version(mir_stat_test)
 }
 
 // Present ordinary order statistics to the beta kernel without storing unit weights.
-package struct OrdinaryHarrellDavisRows(V)
+package struct OrdinaryHarrellDavisRows(V, bool cached = false)
 {
     V values;
+    static if (cached)
+    {
+        import mir.stat.descriptive.univariate.internal.partition: partitionAtWithCache;
+
+        ulong[] established;
+
+        this(V values, ulong[] established)
+        {
+            this.values = values;
+            this.established = established;
+            // The kernel checks the extrema for a constant sample before
+            // finding the window. Both ranks are shared with later queries.
+            partitionAtWithCache(values, 0, established);
+            partitionAtWithCache(values, length - 1, established);
+        }
+
+        void orderWindow(size_t first, size_t end)
+        {
+            import mir.ndslice.sorting: sort;
+            // Boundary searches use only ranks. Order the contributing
+            // interval before the scale and coefficient passes read values.
+            assert(first < end && end <= length);
+            partitionAtWithCache(values, first, established);
+            partitionAtWithCache(values, end - 1, established);
+
+            // Never move a cached pivot, even within a run of equal values.
+            size_t i = first + 1;
+            while (i < end - 1)
+            {
+                if (established[i / 64] & (1UL << (i % 64)))
+                {
+                    ++i;
+                    continue;
+                }
+                size_t j = i + 1;
+                while (j < end - 1 && !(established[j / 64] & (1UL << (j % 64))))
+                    ++j;
+                if (j > i + 1)
+                    sort(values[i .. j]);
+                for (; i < j; ++i)
+                    established[i / 64] |= 1UL << (i % 64);
+            }
+        }
+    }
+
     struct Row
     {
         typeof(V.init[0]) value;
