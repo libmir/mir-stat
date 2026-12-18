@@ -2495,9 +2495,9 @@ AssumeWeights.sumToOne skips that division and its nonzero-total check; it is a
 caller assumption, not a normalization or validation step. No finite or
 nonnegative-weight validation is performed.
 
-Zero-weight observations are still multiplied, so a floating-point NaN or
-infinity multiplied by zero propagates NaN. Unlike weighted quantiles,
-zero weights do not exclude observations.
+Zero weights do not exclude observations. Under IEEE arithmetic, multiplying
+NaN or infinity by zero contributes NaN. With `Summation.fast`, optimizations
+may assume finite operands and results, so NaN propagation is not guaranteed.
 
 Summation and AssumeWeights may appear in either order, with an explicit result
 type first when supplied. For example, wmean!(Summation.kbn, AssumeWeights.sumToOne)
@@ -2996,27 +2996,27 @@ version(mir_stat_test)
 unittest
 {
     import mir.ndslice.slice: sliced;
-    import mir.stat.descriptive.univariate.sums: WSummator;
+    import mir.stat.summation: ProductSummator;
     import std.algorithm: filter;
     import std.meta: AliasSeq;
     double[] empty;
     static foreach (summation; AliasSeq!(Summation.naive, Summation.pairwise))
     {{
         WMeanAccumulator!(double, summation, AssumeWeights.primary) mean;
-        WSummator!(double, summation) sum;
+        ProductSummator!(double, summation) products;
         mean.put(empty.sliced, empty.sliced);
-        sum.put(empty.sliced, empty.sliced);
-        assert(mean.weight == 0 && mean.wsum == 0 && sum.wsum == 0);
+        products.put(empty.sliced, empty.sliced);
+        assert(mean.weight == 0 && mean.wsum == 0 && products.sum == 0);
         mean.put(4.0, 2.0);
-        sum.put(4.0, 2.0);
+        products.put(4.0, 2.0);
         mean.put(empty.sliced, empty.sliced);
         mean.put(empty.sliced(2, 0), empty.sliced(2, 0));
         mean.put(empty.filter!(x => true), empty.filter!(x => true));
-        sum.put(empty.sliced, empty.sliced);
-        sum.put(empty.sliced(2, 0), empty.sliced(2, 0));
-        sum.put(empty.filter!(x => true), empty.filter!(x => true));
+        products.put(empty.sliced, empty.sliced);
+        products.put(empty.sliced(2, 0), empty.sliced(2, 0));
+        products.put(empty.filter!(x => true), empty.filter!(x => true));
         assert(mean.weight == 2 && mean.wmean == 4 && mean.wsum == 8);
-        assert(sum.wsum == 8);
+        assert(products.sum == 8);
     }}
 }
 
@@ -3024,14 +3024,14 @@ unittest
 version(mir_stat_test)
 @system unittest
 {
-    import mir.stat.descriptive.univariate.sums: WSummator;
+    import mir.stat.summation: ProductSummator;
     import std.algorithm: filter;
     import std.exception: assertThrown;
     import core.exception: AssertError;
     double[] empty;
     double[2] data = [1, 2];
     WMeanAccumulator!(double, Summation.naive, AssumeWeights.primary) mean;
-    WSummator!(double, Summation.naive) sum;
+    ProductSummator!(double, Summation.naive) sum;
     assertThrown!AssertError(mean.put(empty.filter!(x => true), data[].filter!(x => true)));
     assertThrown!AssertError(mean.put(data[].filter!(x => true), empty.filter!(x => true)));
     assertThrown!AssertError(sum.put(empty.filter!(x => true), data[].filter!(x => true)));
