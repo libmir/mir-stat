@@ -1,5 +1,10 @@
 /++
-Internal summator merging for statistical accumulators.
+Internal reductions and summator merging for statistical accumulators.
+
+`pairwiseSum` reduces a fresh sequence of stable indexed values, including
+lazy views, in the addition order of individual pairwise summator insertions.
+Do not use its result to append a batch to an existing summator. Pending
+partial sums change which elements pair across the batch boundary.
 
 `mergeSummator` combines accumulated summation state. Matching summator types
 are merged directly when supported, preserving partial sums and compensation
@@ -7,8 +12,7 @@ terms. Otherwise, the source sum is converted to the destination element type
 before being added. Callers manage observation counts and any additional
 statistical corrections.
 
-The helper has `package(mir.stat)` visibility and is intended for use inside
-mir.stat; it is not a public application API. See
+These helpers have `package(mir.stat)` visibility. See
 $(MREF mir,stat,descriptive,univariate) for the public statistical functions.
 
 License: $(HTTP www.apache.org/licenses/LICENSE-2.0, Apache-2.0)
@@ -18,6 +22,90 @@ Copyright: 2026 Mir Stat Authors.
 module mir.stat.internal.summation;
 
 import mir.math.sum : Summator, Summation;
+
+private enum blockLevels = 5;
+private enum pairwiseBlockSize = 1 << blockLevels;
+
+// A complete subtree of the scalar pairwise reduction. Read adjacent
+// elements together, preserving the operand order at every level.
+private T pairwiseBlock(T, size_t width, R)(scope ref R values, size_t start)
+{
+    static if (width == 1)
+        return cast(T) values[start];
+    else
+        return pairwiseBlock!(T, width / 2)(values, start) +
+            pairwiseBlock!(T, width / 2)(values, start + width / 2);
+}
+
+// Reduce a fresh sequence of stable indexed values. Summator.put(range)
+// can use a different tree for arrays, so use only scalar insertions.
+package(mir.stat) T pairwiseSum(T, R)(scope R values)
+    if (is(T == float) || is(T == double) || is(T == real))
+{
+    // Keep the short scalar loop small enough to inline into the caller.
+    if (values.length >= pairwiseBlockSize)
+        return pairwiseBlocks!T(values);
+
+    Summator!(T, Summation.pairwise) sums;
+    foreach (i; 0 .. values.length)
+        sums.put(cast(T) values[i]);
+    return sums.sum;
+}
+
+private T pairwiseBlocks(T, R)(scope ref R values)
+{
+    enum width = pairwiseBlockSize;
+    Summator!(T, Summation.pairwise) sums;
+    const n = values.length;
+    size_t i;
+    for (; n - i >= width; i += width)
+        sums.put(pairwiseBlock!(T, width)(values, i));
+
+    // Fold the incomplete block from the smallest (rightmost) subtree
+    // to the largest, just as Summator.sum visits its pending partials.
+    // Inserting that result last continues the same fold over whole blocks.
+    if (i < n)
+    {
+        T tail = 0;
+        size_t end = n;
+        static foreach (level; 0 .. blockLevels)
+        {{
+            enum step = 1 << level;
+            if (end & step)
+            {
+                end -= step;
+                tail += pairwiseBlock!(T, step)(values, end);
+            }
+        }}
+        sums.put(tail);
+    }
+    return sums.sum;
+}
+
+version(mir_stat_test) version = mir_stat_test_pairwise_sum;
+version(mir_stat_test_moment_matrices) version = mir_stat_test_pairwise_sum;
+version(mir_stat_test_pairwise_sum)
+@safe pure nothrow @nogc unittest
+{
+    import std.meta: AliasSeq;
+
+    // Check every tail length after both odd and even numbers of blocks.
+    // Cancellation makes a change in the addition order observable.
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        T[257] values;
+        const T large = 4 / T.epsilon;
+        const T[7] pattern = [large, 1, -large, 2, -3, 5, -1];
+        Summator!(T, Summation.pairwise) reference;
+        assert(pairwiseSum!T(values[0 .. 0]) is reference.sum);
+        foreach (i, ref value; values)
+        {
+            value = pattern[i % pattern.length];
+            reference.put(value);
+            assert(pairwiseSum!T(values[0 .. i + 1]) is reference.sum);
+        }
+    }}
+}
 
 /*
 Preserve partial sums and corrections when matching summator types support a
