@@ -1247,8 +1247,17 @@ $(LREF makeQuantileTable). Construction copies the observations without
 sorting them. A query selects the required ranks and remembers intermediate
 pivots established along the way. Later queries search only unresolved
 intervals; querying an established rank again requires no selection.
-Interpolation may require two ranks. Quantile algorithms and result types
-follow $(LREF quantile); the default is type7.
+Interpolation may require two ranks. Quantiles and IQR support types 1
+through 9 (default type 7) and both trimmed Harrell-Davis estimators.
+For a trimmed median, query the chosen estimator at 0.5. The median method
+continues to use the middle observation or the midpoint of the middle pair.
+
+An interior trimmed query establishes both extrema and orders the ranks
+in its trimming window, reusing any earlier partitions. The direct and
+corrected midpoint estimators share this work with each other and with
+rank queries. Each estimate still evaluates its own beta weights. For
+untrimmed Harrell-Davis, use $(LREF quantileAssumeSorted) on sorted data
+or $(LREF quantile) to sort a copy.
 
 For example, after finding the median of 1,001 observations, a query for the
 90th percentile searches only the upper 500 observations. A second median
@@ -1272,7 +1281,10 @@ Custom tables require explicit disposal with their allocator.
 
 Inputs must be nonempty and numeric, and must not contain NaNs. Infinities
 are accepted; interpolation and subtraction follow the existing quantile
-rules. Singleton tables return their observation for every quantile; their
+rules. Positive and negative zero compare equal. When both occur, the
+sign of a selected zero can depend on prior queries and can differ from
+a full sort. An established rank retains its selected zero across queries.
+Singleton tables return their observation for every quantile; their
 IQR is zero for finite values and NaN for an infinite value.
 +/
 struct QuantileTable(Iterator, BitmapIterator, bool customAllocated = false)
@@ -1281,6 +1293,9 @@ struct QuantileTable(Iterator, BitmapIterator, bool customAllocated = false)
     private Slice!Iterator observations;
     private Slice!BitmapIterator established;
     private alias Element = Unqual!(typeof(observations).DeepElement);
+
+    private enum supports(QuantileAlgo algorithm) =
+        isHyndmanFanQuantile!algorithm || isTrimmedHarrellDavis!algorithm;
 
     private this(Slice!Iterator values, Slice!BitmapIterator bitmap)
     {
@@ -1292,23 +1307,44 @@ struct QuantileTable(Iterator, BitmapIterator, bool customAllocated = false)
     /// Number of retained observations.
     @property size_t length() const @safe pure nothrow @nogc { return observations.length; }
 
-    /++ Query a scalar floating-point probability in [0, 1]. F optionally
-    specifies the result type. Type 1 and type 3 preserve the observation type
-    by default; other algorithms return a floating-point result. +/
+    /++ Query a nonempty table, retaining established ranks for subsequent queries.
+    Params:
+        F = optional result type, floating-point except for types 1 and 3
+        algorithm = type 1 through 9 (default type 7) or either trimmed Harrell-Davis estimator
+        probability = scalar floating-point probability in [0, 1]
+    Returns:
+        The estimate at probability, defaulting to the observation type for types 1 and 3
+        and the mean type otherwise. Zero and one select the extrema.
+    +/
     auto quantile(F, QuantileAlgo algorithm = QuantileAlgo.type7, P)(P probability)
-        if (isHyndmanFanQuantile!algorithm && isNumeric!F && isFloatingPoint!P &&
+        if (supports!algorithm && isNumeric!F && isFloatingPoint!P &&
             (isFloatingPoint!F || algorithm == QuantileAlgo.type1 || algorithm == QuantileAlgo.type3))
     {
         assert(length > 0, "QuantileTable: table must not be empty");
         assert(probability >= 0 && probability <= 1, "QuantileTable: probability must be in [0, 1]");
         if (length == 1) return cast(F) observations[0];
-        return selectQuantileImpl!(algorithm, F, true)(
-            observations.lightScope, probability, established.lightScope.field);
+        static if (isTrimmedHarrellDavis!algorithm)
+        {
+            scope auto values = observations.lightScope;
+            scope auto marks = established.lightScope.field;
+            if (probability == 0 || probability == 1)
+            {
+                const rank = probability == 0 ? 0 : length - 1;
+                partitionQuantileRank!true(values, marks, rank, length);
+                return cast(F) values[rank];
+            }
+            scope auto rows = OrdinaryHarrellDavisRows!(typeof(values), true)(values, marks);
+            return weightedHarrellDavisAt!(F, true, false, usesHDMidpoint!algorithm)(
+                rows, probability, length, length);
+        }
+        else
+            return selectQuantileImpl!(algorithm, F, true)(
+                observations.lightScope, probability, established.lightScope.field);
     }
 
     /// ditto
     auto quantile(QuantileAlgo algorithm = QuantileAlgo.type7, P)(P probability)
-        if (isHyndmanFanQuantile!algorithm && isFloatingPoint!P)
+        if (supports!algorithm && isFloatingPoint!P)
     {
         return quantile!(quantileType!(Element, algorithm), algorithm)(probability);
     }
@@ -1324,20 +1360,34 @@ struct QuantileTable(Iterator, BitmapIterator, bool customAllocated = false)
         return parts.fraction == 0 ? cast(Result) parts.low : medianMidpoint!Result(parts.low, parts.high);
     }
 
-    /// Difference between the 75th and 25th percentiles, matching interquartileRange.
+    /++ Query the interquartile range of a nonempty table.
+    Params:
+        F = numeric type used to infer the result type, defaulting to the observation type
+        algorithm = type 1 through 9 (default type 7) or either trimmed Harrell-Davis estimator
+    Returns:
+        The third quartile minus the first, using F for types 1 and 3 and its mean type
+        otherwise. A singleton returns the observation minus itself.
+    +/
     auto interquartileRange(F, QuantileAlgo algorithm = QuantileAlgo.type7)()
-        if (isHyndmanFanQuantile!algorithm && isNumeric!F)
+        if (supports!algorithm && isNumeric!F)
     {
         alias Result = quantileType!(F, algorithm);
         assert(length > 0, "QuantileTable: table must not be empty");
         if (length == 1) return cast(Result)(observations[0] - observations[0]);
-        return cast(Result) preparedQuantileSpread!(Result, algorithm, true)(
-            observations.lightScope, 0.25, 0.75, established.lightScope.field);
+        static if (isTrimmedHarrellDavis!algorithm)
+        {
+            scope auto values = observations.lightScope;
+            scope auto rows = OrdinaryHarrellDavisRows!(typeof(values), true)(values, established.lightScope.field);
+            return harrellDavisSpread!(Result, algorithm, false)(rows, 0.25, 0.75);
+        }
+        else
+            return cast(Result) preparedQuantileSpread!(Result, algorithm, true)(
+                observations.lightScope, 0.25, 0.75, established.lightScope.field);
     }
 
     /// ditto
     auto interquartileRange(QuantileAlgo algorithm = QuantileAlgo.type7)()
-        if (isHyndmanFanQuantile!algorithm)
+        if (supports!algorithm)
     {
         return interquartileRange!(quantileType!(Element, algorithm), algorithm)();
     }
@@ -1367,6 +1417,20 @@ struct QuantileTable(Iterator, BitmapIterator, bool customAllocated = false)
     assert(table.quantile(0.25) == 1.5);
     assert(table.quantile!(QuantileAlgo.type1)(0.25) == 0);
     assert(table.median == 4);
+}
+
+/// Share partitions between ordinary ranks and trimmed Harrell-Davis windows.
+@safe pure nothrow unittest
+{
+    alias A = QuantileAlgo;
+    const int[5] values = [8, 0, 6, 2, 4];
+    auto table = quantileTable(values);
+    assert(table.median == 4);
+    assert(table.quantile!(A.trimmedHarrellDavis)(0.75) ==
+        quantile!(A.trimmedHarrellDavis)(values, 0.75));
+    assert(table.interquartileRange!(A.trimmedHarrellDavisMidpoint) ==
+        interquartileRange!(A.trimmedHarrellDavisMidpoint)(values));
+    assert(table.quantile(0.25) == 2);
 }
 
 /++ Copy observations into a GC-managed $(LREF QuantileTable).
@@ -1450,6 +1514,103 @@ private auto allocatedQuantileTable(QuantileAllocation allocation, Context, Data
     values.lightScope[] = flat;
     return QuantileTable!(IteratorOf!(typeof(values)), IteratorOf!(typeof(bitmap)),
         allocation == QuantileAllocation.custom)(values.move, bitmap.move);
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.math: nextDown, nextUp;
+    alias A = QuantileAlgo;
+    enum direct = A.trimmedHarrellDavis;
+    enum midpoint = A.trimmedHarrellDavisMidpoint;
+    // The middle window crosses a bitmap word and contains a cached rank.
+    // Ties and overlapping windows exercise reuse through a second owner.
+    double[1024] values, ordered;
+    foreach (i, ref x; ordered) x = i / 3;
+    foreach (i, ref x; values) x = ordered[(i * 379 + 17) % values.length];
+    auto table = rcQuantileTable(values);
+    auto copy = table;
+    static assert(!__traits(compiles, table.quantile!(A.harrellDavis)(0.5)));
+    static assert(!__traits(compiles, table.interquartileRange!(A.harrellDavisMidpoint)()));
+    static assert(!__traits(compiles, table.quantile!(int, direct)(0.5)));
+    assert(table.quantile!(A.type1)(0.5) == ordered[511]);
+    // Only the central window needs to be ordered. Check the observations
+    // too, since a full sort could leave the bitmap partially marked.
+    const center = copy.quantile!direct(0.5);
+    assert(center is quantileAssumeSorted!direct(ordered, 0.5));
+    foreach (i; 496 .. 528)
+        assert(table.established[i / 64] & (1UL << (i % 64)));
+    bool unordered;
+    foreach (i; 1 .. values.length)
+        if (table.observations[i] < table.observations[i - 1])
+            unordered = true;
+    assert(unordered);
+    ulong[quantileScratchLength(values.length)] cached;
+    bool unresolved;
+    foreach (i; 0 .. cached.length)
+    {
+        cached[i] = table.established[i];
+        if (cached[i] != ulong.max) unresolved = true;
+    }
+    assert(unresolved);
+    assert(table.quantile!direct(0.5) is center);
+    foreach (i; 0 .. cached.length) assert(table.established[i] == cached[i]);
+    assert(copy.quantile!midpoint(0.5) is quantileAssumeSorted!midpoint(ordered, 0.5));
+    foreach (i; 0 .. cached.length) assert(table.established[i] == cached[i]);
+
+    foreach (p; [0.5, nextDown(0.5), nextUp(0.5), 0.51, 0.125, 0.99, 0., 1., 0.5])
+    {
+        assert(copy.quantile!(real, direct)(p) is quantileAssumeSorted!(real, direct)(ordered, p));
+        assert(table.quantile!midpoint(p) is quantileAssumeSorted!midpoint(ordered, p));
+        assert(copy.quantile(p) == quantileAssumeSorted(ordered, p));
+        foreach (i; 0 .. values.length)
+        {
+            if (table.established[i / 64] & (1UL << (i % 64)))
+                assert(table.observations[i] == ordered[i]);
+            assert(values[i] == ordered[(i * 379 + 17) % values.length]);
+        }
+    }
+    assert(table.interquartileRange!midpoint is interquartileRangeAssumeSorted!midpoint(ordered));
+    assert(copy.median == medianAssumeSorted(ordered));
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    alias A = QuantileAlgo;
+    const ulong[4] values = [ulong.max, ulong.max - 2, ulong.max - 3, ulong.max - 1];
+    const ulong[4] ordered = [ulong.max - 3, ulong.max - 2, ulong.max - 1, ulong.max];
+    auto table = rcQuantileTable(values);
+    static foreach (a; [A.trimmedHarrellDavis, A.trimmedHarrellDavisMidpoint])
+    {{
+        const spread = table.interquartileRange!a;
+        assert(spread > 0 && spread == interquartileRangeAssumeSorted!a(ordered));
+    }}
+    // Unordered endpoints can agree even when the sample is not constant.
+    const double[4] tails = [0, double.infinity, -double.infinity, 0];
+    auto extremes = rcQuantileTable(tails);
+    assert(extremes.quantile!(A.trimmedHarrellDavis)(0.5) == 0);
+    assert(extremes.quantile!(A.trimmedHarrellDavis)(0.01) == -double.infinity);
+    assert(extremes.quantile!(A.trimmedHarrellDavis)(0.99) == double.infinity);
+    // Keep a previously selected zero in place even across a full window.
+    const double[4] zeros = [-0.0, 1, -1, 0.0];
+    auto tied = rcQuantileTable(zeros);
+    const selected = tied.quantile!(A.type1)(0.5);
+    assert(tied.quantile!(A.trimmedHarrellDavis)(0.5) == 0);
+    assert(tied.quantile!(A.type1)(0.5) is selected);
+    // A constant sample returns the established minimum, whichever sign
+    // the preceding rank selection left there.
+    const double[3] mixed = [0.0, 0.0, -0.0];
+    auto constant = rcQuantileTable(mixed);
+    const middle = constant.quantile!(A.type1)(0.5);
+    const center = constant.quantile!(A.trimmedHarrellDavis)(0.5);
+    assert(center == 0 && center is constant.quantile!(A.type1)(0.0));
+    assert(constant.quantile!(A.trimmedHarrellDavisMidpoint)(0.5) is center);
+    assert(constant.quantile!(A.type1)(0.5) is middle);
+    const float[1] singleton = [-0.0f];
+    auto one = rcQuantileTable(singleton);
+    assert(one.quantile!(A.trimmedHarrellDavis)(0.5) is -0.0f);
+    assert(one.interquartileRange!(A.trimmedHarrellDavis) == 0);
 }
 
 // Selecting the median also fixes the next quartile's rank in this workspace.
@@ -1653,6 +1814,8 @@ version(mir_stat_test)
     // A custom table copy does not become a second allocation owner.
     first = typeof(first).init;
     assert(second.quantile(0.75) == 6);
+    assert(second.quantile!(QuantileAlgo.trimmedHarrellDavis)(0.0) == 0);
+    assert(second.interquartileRange!(QuantileAlgo.trimmedHarrellDavisMidpoint) > 0);
     assert(allocator.allocations == 2 && allocator.releases == 0);
     second.dispose(allocator);
     assert(allocator.releases == 2);
