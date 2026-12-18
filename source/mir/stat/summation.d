@@ -47,6 +47,29 @@ struct ProductSummator(T, Summation summation, U = T)
         return cast(T) a * cast(U) b;
     }
 
+    // Reduce two stable indexed vectors from an empty state. Pending
+    // partial sums in put would change the pairwise block boundaries.
+    package(mir.stat) static T reduce(X, Y)(X x, Y y)
+        if (isSlice!X && isSlice!Y && X.N == 1 && Y.N == 1 && kindOf!X == kindOf!Y)
+    {
+        import std.traits: isFloatingPoint;
+
+        static if (summation == Summation.pairwise && isFloatingPoint!T)
+        {
+            import mir.ndslice.topology: map, zip;
+            import mir.stat.internal.summation: pairwiseSum;
+
+            assert(x.length == y.length, "ProductSummator.reduce: lengths must match");
+            return pairwiseSum!T(x.zip(y).map!productOf);
+        }
+        else
+        {
+            ProductSummator products;
+            products.put(x, y);
+            return products.sum;
+        }
+    }
+
     /++
     Read the accumulated sum without resetting it.
 
@@ -233,6 +256,53 @@ unittest
     x.sum.should == 10;
     x.put(5);
     x.sum.should == 15;
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: universal;
+
+    double[2] data = [1, 2];
+    auto x = data[].sliced;
+    auto y = x.universal;
+    static foreach (mode; [Summation.pairwise, Summation.kbn, Summation.fast])
+    {{
+        alias Products = ProductSummator!(double, mode);
+        assert(Products.reduce(x, x) == 5);
+        assert(Products.reduce(y, y) == 5);
+        static assert(!__traits(compiles, Products.reduce(x, y)));
+        static assert(!__traits(compiles, Products.reduce(y, x)));
+    }}
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+
+    // A fresh reduction must agree with scalar insertions at each length,
+    // including partial blocks. KBN keeps terms lost by pairwise addition.
+    double[67] x;
+    int[67] y;
+    immutable double[4] terms = [0x1p54, 1, -0x1p54, 1];
+    foreach (i; 0 .. x.length)
+    {
+        x[i] = terms[i % terms.length];
+        y[i] = i % 2 ? -1 : 1;
+    }
+    static foreach (mode; [Summation.pairwise, Summation.kbn])
+    {{
+        alias Products = ProductSummator!(double, mode, int);
+        Products reference;
+        foreach (n; 0 .. x.length + 1)
+        {
+            assert(Products.reduce(x[0 .. n].sliced, y[0 .. n].sliced) is reference.sum);
+            if (n < x.length)
+                reference.put(x[n], y[n]);
+        }
+    }}
 }
 
 version(mir_stat_test)
