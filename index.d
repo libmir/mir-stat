@@ -19,6 +19,7 @@ $(BOOKTABLE ,
     $(TR $(TDNW $(MREF mir,stat,descriptive,univariate)★) $(TD Univariate Descriptive statistics ))
     $(TR $(TDNW $(MREF mir,stat,descriptive,weighted)) $(TD Descriptive statistics with weights ))
     $(LEADINGROW Other Statistical Modules)
+    $(TR $(TDNW $(MREF mir,stat,summation)) $(TD Accumulators for transformed values and paired products ))
     $(TR $(TDNW $(MREF mir,stat,transform)) $(TD Algorithms for transforming data ))
     $(TR $(TDNW $(MREF mir,stat,inference)) $(TD Algorithms for statistical inference ))
     $(TR $(TDNW $(MREF mir,stat,constant)) $(TD Constants used in other statistical modules ))

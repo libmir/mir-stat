@@ -153,7 +153,7 @@ $(TR $(TH Module) $(TH Public declarations))
         $(REF weightedCumulativeSumInto, mir, stat, descriptive, univariate, sums)$(NBSP)
         $(BR)
         $(B Accumulator:)
-        $(REF WSummator, mir, stat, descriptive, univariate, sums)$(NBSP)))
+        $(REF ProductSummator, mir, stat, summation)$(NBSP)))
     $(TR $(TD $(MREF mir,stat,descriptive,univariate,quantiles) $(BR)
         $(SMALL Medians, quantiles, and robust measures of spread.))
         $(TD
@@ -345,11 +345,10 @@ $(TR $(TH Module) $(TH Public declarations))
     )
 ))
 
-$(B Summation utility)
+$(B Summation utilities)
 
 $(LEGACY_ANCHOR MapSummator)$(REF MapSummator, mir, stat, descriptive, univariate, internal, summation) applies a function to each input before summing.
-It remains publicly available through this package; its implementation is in
-$(MREF mir,stat,descriptive,univariate,internal,summation).
+$(REF ProductSummator, mir, stat, summation) sums paired products. Both accumulators are available through $(MREF mir,stat,summation).
 
 $(B Internal type helpers)
 

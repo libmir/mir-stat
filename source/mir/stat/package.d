@@ -12,6 +12,7 @@ $(BOOKTABLE ,
     $(TR $(TDNW $(MREF mir,stat,distance)) $(TD Mahalanobis distance and squared distance ))
     $(TR $(TDNW $(MREF mir,stat,distribution)) $(TD Statistical Distributions ))
     $(TR $(TDNW $(MREF mir,stat,inference)) $(TD Algorithms for statistical inference ))
+    $(TR $(TDNW $(MREF mir,stat,summation)) $(TD Accumulators for transformed values and paired products ))
     $(TR $(TDNW $(MREF mir,stat,transform)) $(TD Data transformations ))
 )
 
@@ -68,6 +69,8 @@ public import mir.stat.distance;
 ///
 public import mir.stat.inference;
 ///
+public import mir.stat.summation;
+///
 public import mir.stat.transform;
 
 // Match comment above to ensure no errors
@@ -96,6 +99,22 @@ unittest
               2.0, 7.5, 5.0, 1.0, 1.5, 0.0];
     double p;
     y.dAgostinoPearsonTest(p).shouldApprox == 4.151936053369771;
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import aggregate = mir.stat;
+    import stats = mir.stat.descriptive.univariate;
+    import sums = mir.stat.summation;
+
+    static foreach (name; ["ProductSummator", "MapSummator"])
+    {
+        static assert(__traits(isSame, __traits(getMember, aggregate, name),
+                                      __traits(getMember, sums, name)));
+        static assert(__traits(isSame, __traits(getMember, stats, name),
+                                      __traits(getMember, sums, name)));
+    }
 }
 
 // Categorical functions must also be available through the top-level package.

@@ -132,6 +132,7 @@ sources_list = [
     'mir/stat/internal/mahalanobis',
     'mir/stat/distance',
     'mir/stat/inference',
+    'mir/stat/summation',
     'mir/stat/transform',
     'mir/stat/package',
     'mir/stat/distribution/bernoulli',

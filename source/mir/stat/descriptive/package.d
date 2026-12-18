@@ -108,8 +108,9 @@ and $(REF QuantileAlgo, mir, stat, descriptive, univariate, quantiles, common)
 for each estimator's assumptions.
 
 Weight validity also depends on the function. Weighted means and sums allow
-signed algebraic weights and evaluate zero-weight products: NaN times zero
-still contributes NaN. Weighted raw, central, and standardized moments, skewness, kurtosis, variance, covariance, correlation, and quantiles require finite,
+signed algebraic weights and evaluate zero-weight products. Under IEEE arithmetic,
+NaN times zero contributes NaN. `Summation.fast` does not guarantee NaN propagation.
+Weighted raw, central, and standardized moments, skewness, kurtosis, variance, covariance, correlation, and quantiles require finite,
 nonnegative weights and exclude zero-weight observations, even nonfinite ones.
 Numeric histograms require finite, nonnegative weights; accumulator cells
 decide their own rules. AssumeWeights.sumToOne in the mean API is only a

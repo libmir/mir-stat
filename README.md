@@ -14,6 +14,7 @@ This package includes statistical algorithms, including but not limited to:
 - [Descriptive statistics](http://mir-stat.libmir.org/mir_stat_descriptive.html)
 - [Probability distributions](http://mir-stat.libmir.org/mir_stat_distribution.html)
 - [Statistical inference](http://mir-stat.libmir.org/mir_stat_inference.html)
+- [Summation](http://mir-stat.libmir.org/mir_stat_summation.html)
 - [Data Transformations](http://mir-stat.libmir.org/mir_stat_transform.html)
 
 #### Full Documentation
