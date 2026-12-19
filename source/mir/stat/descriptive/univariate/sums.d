@@ -1,19 +1,19 @@
 /++
 Weighted sums, cumulative sums, and their accumulators.
 
-Use `wsum(values, weights)` to sum observation-weight products without
+Use `weightedSum(values, weights)` to sum observation-weight products without
 normalization, or $(REF ProductSummator, mir, stat, summation) to accumulate them through `put`.
 When migrating from `WSummator`, use `ProductSummator` with the same template
 arguments and replace `.wsum` and `.wsummator` with `.sum` and `.summator`.
 For ordinary sums and summation algorithms, see $(GMREF mir-algorithm, mir, math, sum).
-For weighted means, see $(REF wmean, mir, stat, descriptive, univariate, means).
+For weighted means, see $(REF weightedMean, mir, stat, descriptive, univariate, means).
 
 Import `mir.stat.descriptive.univariate.sums` directly, or use
 $(MREF mir,stat,descriptive,univariate) for the complete univariate API.
 
 $(BOOKTABLE,
 $(TR $(TH Task) $(TH Declaration))
-$(TR $(TD Weighted sum) $(TD $(LREF wsum)))
+$(TR $(TD Weighted sum) $(TD $(LREF weightedSum)))
 $(TR $(TD Cumulative sum into caller storage) $(TD $(LREF cumulativeSumInto)))
 $(TR $(TD Cumulative weighted sum into caller storage) $(TD $(LREF weightedCumulativeSumInto)))
 $(TR $(TD Accumulator) $(TD $(REF ProductSummator, mir, stat, summation)))
@@ -38,7 +38,7 @@ import mir.ndslice.slice: isConvertibleToSlice;
 import std.traits: isStaticArray;
 
 /++
-Computes the weighted sum of the input.
+Computes the weighted sum of the input. $(LREF wsum) is a short alias.
 
 See $(REF descriptive, mir, stat) for guidance on choosing frequency or relative
 weights and on how scaling weights affects different statistics.
@@ -50,16 +50,19 @@ NaN or infinity by zero contributes NaN. With `Summation.fast`, optimizations
 may assume finite operands and results, so NaN propagation is not guaranteed.
 
 Params:
-    F = controls type of output
+    F = explicit result type before `sumType` promotion. By default the
+        result type is inferred from the observations.
     summation = algorithm for calculating sums (default: Summation.appropriate)
-    G = controls the type of weights
+    G = weight conversion type, defaulting to `F` when supplied or
+        inferred from the weights using `sumType` otherwise
 Returns:
-    The weighted sum of all the elements in the input
+    The sum of observation-weight products, or zero for empty input.
+    The result has type `sumType!F` or the inferred sum type.
 
 See_also:
     $(MATHREF sum, Summation)
 +/
-template wsum(F, Summation summation = Summation.appropriate, G = F)
+template weightedSum(F, Summation summation = Summation.appropriate, G = F)
 {
     import mir.math.common: fmamath;
     import mir.math.sum: sumType;
@@ -68,10 +71,13 @@ template wsum(F, Summation summation = Summation.appropriate, G = F)
 
     /++
     Params:
-        s = slice-like
-        w = weights
+        s = observations as an array or Mir slice
+        w = weights with the same shape and slice kind as `s`. Multidimensional
+            strided slices must also have matching strides.
+    Returns:
+        The sum of observation-weight products using the selected summation policy.
     +/
-    @fmamath sumType!F wsum(SliceA, SliceB)(SliceA s, SliceB w)
+    @fmamath sumType!F weightedSum(SliceA, SliceB)(SliceA s, SliceB w)
         if (isConvertibleToSlice!SliceA && isConvertibleToSlice!SliceB)
     {
         import core.lifetime: move;
@@ -84,9 +90,11 @@ template wsum(F, Summation summation = Summation.appropriate, G = F)
 
     /++
     Params:
-        r = range, must be finite iterable
+        r = finite iterable of observations with implicit unit weights
+    Returns:
+        The sum of the observations, or zero for empty input.
     +/
-    @fmamath sumType!F wsum(Range)(Range r)
+    @fmamath sumType!F weightedSum(Range)(Range r)
         if (isIterable!Range)
     {
         import core.lifetime: move;
@@ -99,7 +107,7 @@ template wsum(F, Summation summation = Summation.appropriate, G = F)
 }
 
 /// ditto
-template wsum(Summation summation = Summation.appropriate)
+template weightedSum(Summation summation = Summation.appropriate)
 {
     import mir.math.common: fmamath;
     import mir.math.sum: sumType;
@@ -108,43 +116,48 @@ template wsum(Summation summation = Summation.appropriate)
 
     /++
     Params:
-        s = slice-like
-        w = weights
+        s = observations as an array or Mir slice
+        w = weights with the same shape and slice kind as `s`. Multidimensional
+            strided slices must also have matching strides.
+    Returns:
+        The sum of observation-weight products using the selected summation policy.
     +/
-    @fmamath sumType!SliceA wsum(SliceA, SliceB)(SliceA s, SliceB w)
+    @fmamath sumType!SliceA weightedSum(SliceA, SliceB)(SliceA s, SliceB w)
         if (isConvertibleToSlice!SliceA && isConvertibleToSlice!SliceB)
     {
         import core.lifetime: move;
         import mir.math.sum: sumType;
 
         alias F = typeof(return);
-        return .wsum!(F, summation, sumType!SliceB)(s.move, w.move);
+        return .weightedSum!(F, summation, sumType!SliceB)(s.move, w.move);
     }
 
     /++
     Params:
-        r = range, must be finite iterable
+        r = finite iterable of observations with implicit unit weights
+    Returns:
+        The sum of the observations, or zero for empty input.
     +/
-    @fmamath sumType!Range wsum(Range)(Range r)
+    @fmamath sumType!Range weightedSum(Range)(Range r)
         if (isIterable!Range)
     {
         import core.lifetime: move;
 
         alias F = typeof(return);
-        return .wsum!(F, summation, F)(r.move);
+        return .weightedSum!(F, summation, F)(r.move);
     }
 }
 
 /// ditto
-template wsum(F, string summation, G = F)
+template weightedSum(F, string summation, G = F)
 {
-    mixin("alias wsum = .wsum!(F, Summation." ~ summation ~ ", G);");
+    mixin("alias weightedSum = .weightedSum!(F, Summation." ~ summation ~ ", G);");
 }
 
 /// ditto
-template wsum(string summation)
+template weightedSum(string summation)
 {
-    mixin("alias wsum = .wsum!(Summation." ~ summation ~ ");");
+    mixin("alias weightedSum = .weightedSum!(Summation." ~ summation ~ ");");
 }
 
 ///
@@ -158,12 +171,12 @@ unittest
     import mir.test: should;
     alias C = Complex!double;
 
-    wsum([1, 2, 3], [1, 2, 3]).should == (1 + 4 + 9);
-    wsum([C(1, 3), C(2), C(3)], [1, 2, 3]).should == C((1 + 4 + 9), 3);
+    weightedSum([1, 2, 3], [1, 2, 3]).should == (1 + 4 + 9);
+    weightedSum([C(1, 3), C(2), C(3)], [1, 2, 3]).should == C((1 + 4 + 9), 3);
 
-    wsum!float([0, 1, 2, 3, 4, 5].sliced(3, 2), [1, 2, 3, 4, 5, 6].sliced(3, 2)).should == 70;
+    weightedSum!float([0, 1, 2, 3, 4, 5].sliced(3, 2), [1, 2, 3, 4, 5, 6].sliced(3, 2)).should == 70;
 
-    static assert(is(typeof(wsum!float([1, 2, 3], [1, 2, 3])) == float));
+    static assert(is(typeof(weightedSum!float([1, 2, 3], [1, 2, 3])) == float));
 }
 
 /// Signed weights contribute algebraically; zero weights do not filter NaNs.
@@ -172,9 +185,9 @@ version(mir_stat_test)
 unittest
 {
     import std.math: isNaN;
-    assert(wsum([2.0, 8.0], [-1.0, 2.0]) == 14);
-    assert(wsum([2.0, 8.0], [0.0, 0.0]) == 0);
-    assert(wsum([double.nan, 8.0], [0.0, 1.0]).isNaN);
+    assert(weightedSum([2.0, 8.0], [-1.0, 2.0]) == 14);
+    assert(weightedSum([2.0, 8.0], [0.0, 0.0]) == 0);
+    assert(weightedSum([double.nan, 8.0], [0.0, 1.0]).isNaN);
 }
 
 // Optimized batch multiplication must not fold NaN * 0 or infinity * 0 to zero.
@@ -202,12 +215,12 @@ unittest
     import mir.test: should;
     alias C = Complex!double;
 
-    wsum([1.0, 2, 3]).should == 6;
-    wsum([C(1, 3), C(2), C(3)]).should == C(6, 3);
+    weightedSum([1.0, 2, 3]).should == 6;
+    weightedSum([C(1, 3), C(2), C(3)]).should == C(6, 3);
 
-    wsum!float([0, 1, 2, 3, 4, 5].sliced(3, 2)).should == 15;
+    weightedSum!float([0, 1, 2, 3, 4, 5].sliced(3, 2)).should == 15;
 
-    static assert(is(typeof(wsum!float([1, 2, 3])) == float));
+    static assert(is(typeof(weightedSum!float([1, 2, 3])) == float));
 }
 
 /// Weighted sum of vector
@@ -223,8 +236,8 @@ unittest
               2.0, 7.5, 5.0, 1.0, 1.5, 0.0].sliced;
     auto w = iota([12], 1);
 
-    x.wsum.should == 29.25;
-    x.wsum(w).should == 203;
+    x.weightedSum.should == 29.25;
+    x.weightedSum(w).should == 203;
 }
 
 /// Weighted sum of matrix
@@ -242,8 +255,8 @@ unittest
     ].fuse;
     auto w = iota([2, 6], 1);
 
-    x.wsum.should == 29.25;
-    x.wsum(w).should == 203;
+    x.weightedSum.should == 29.25;
+    x.weightedSum(w).should == 203;
 }
 
 /// Column sum of matrix.
@@ -266,8 +279,8 @@ unittest
     auto result = [4, 16, 11.5, 4, 6.5, 4.25];
 
     // Apply the same row weights to each column separately.
-    assert(x.byDim!1.map!(a => a.wsum(w)).all!approxEqual(result));
-    assert(x.alongDim!0.map!(a => a.wsum(w)).all!approxEqual(result));
+    assert(x.byDim!1.map!(a => a.weightedSum(w)).all!approxEqual(result));
+    assert(x.alongDim!0.map!(a => a.weightedSum(w)).all!approxEqual(result));
 }
 
 /// Can also set algorithm or output type
@@ -287,14 +300,14 @@ unittest
     auto w1 = [1, 1, 1, 1].sliced;
     auto w2 = [0.25, 0.25, 0.25, 0.25].sliced;
 
-    x.wsum!"kbn"(w1).should == 20_000;
-    x.wsum!"kbn"(w2).should == 20_000 / 4;
-    x.wsum!"kb2"(w1).should == 20_000;
-    x.wsum!"precise"(w1).should == 20_000;
-    x.wsum!(double, "precise")(w1).should == 20_000;
+    x.weightedSum!"kbn"(w1).should == 20_000;
+    x.weightedSum!"kbn"(w2).should == 20_000 / 4;
+    x.weightedSum!"kb2"(w1).should == 20_000;
+    x.weightedSum!"precise"(w1).should == 20_000;
+    x.weightedSum!(double, "precise")(w1).should == 20_000;
 
     auto y = uint.max.repeat(3);
-    y.wsum!ulong([1, 1, 1].sliced.universal).should == 12884901885;
+    y.weightedSum!ulong([1, 1, 1].sliced.universal).should == 12884901885;
 }
 
 /++
@@ -337,15 +350,15 @@ unittest
     auto w1 = [1, 2].sliced.universal;
     auto w2 = [1, 2, 3].sliced;
 
-    assert(x.wsum(w) == 70);
+    assert(x.weightedSum(w) == 70);
 
     auto m0 = [(0 + 6), (1 + 8), (2 + 10)];
-    assert(x.alongDim!0.map!(a => a.wsum(w1)) == m0);
-    assert(x.alongDim!(-2).map!(a => a.wsum(w1)) == m0);
+    assert(x.alongDim!0.map!(a => a.weightedSum(w1)) == m0);
+    assert(x.alongDim!(-2).map!(a => a.weightedSum(w1)) == m0);
 
     auto m1 = [(0 + 2 + 6), (3 + 8 + 15)];
-    assert(x.alongDim!1.map!(a => a.wsum(w2)) == m1);
-    assert(x.alongDim!(-1).map!(a => a.wsum(w2)) == m1);
+    assert(x.alongDim!1.map!(a => a.weightedSum(w2)) == m1);
+    assert(x.alongDim!(-1).map!(a => a.weightedSum(w2)) == m1);
 }
 
 // test chaining
@@ -476,6 +489,8 @@ unittest
     }
 }
 
+/// Short alias for $(LREF weightedSum).
+alias wsum = weightedSum;
 
 /++
 Writes inclusive cumulative sums into caller-provided storage.
@@ -568,9 +583,9 @@ For values `[2, 3, 1]` and weights `[1, 2, 4]`, writes `[2, 8, 12]`.
 There is no division by total weight. For cumulative weights themselves,
 use `cumulativeSumInto(weights, destination)` instead.
 
-Weights have the same meaning as for $(LREF wsum): signed weights are allowed,
+Weights have the same meaning as for $(LREF weightedSum): signed weights are allowed,
 and no finite/nonnegative validation is performed. Zero weights do not exclude
-observations. As with `wsum`, `Summation.fast` does not guarantee NaN propagation.
+observations. As with `weightedSum`, `Summation.fast` does not guarantee NaN propagation.
 
 Input, weights, and destination must be one-dimensional arrays or Mir slices
 with equal lengths. Strided slices are supported. Each product is inserted into
@@ -579,7 +594,7 @@ The destination element type does not determine accumulator precision.
 
 The inferred overload uses ordinary sum promotion separately for observations
 and weights. With explicit `F`, the weight type `G` defaults to `F`, as in
-$(LREF wsum). The overload taking a caller-owned accumulator retains all state
+$(LREF weightedSum). The overload taking a caller-owned accumulator retains all state
 between chunks. Empty input writes nothing and leaves supplied state unchanged.
 
 No output storage is allocated. The destination may be disjoint from either

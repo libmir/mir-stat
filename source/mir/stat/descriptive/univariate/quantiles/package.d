@@ -15,8 +15,8 @@ $(LINK2 https://github.com/libmir/mir-stat/blob/master/design/quantile-selection
 These describe internal choices rather than API guarantees.
 
 For weighted means and sums, see
-$(REF wmean, mir, stat, descriptive, univariate, means) and
-$(REF wsum, mir, stat, descriptive, univariate, sums). These functions and weighted quantiles
+$(REF weightedMean, mir, stat, descriptive, univariate, means) and
+$(REF weightedSum, mir, stat, descriptive, univariate, sums). These functions and weighted quantiles
 take observations before weights. Their normalization and weight requirements
 depend on the selected statistic; see each function's documentation.
 

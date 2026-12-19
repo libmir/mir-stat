@@ -12,7 +12,7 @@ The former `WSummator` type has been replaced by `ProductSummator`.
 
 $(SCRIPT
 (function () {
-    var owners = {"wmean": "means", "WMeanAccumulator": "means", "AssumeWeights": "means", "wsum": "sums"};
+    var owners = {"weightedMean": "means", "wmean": "means", "WMeanAccumulator": "means", "AssumeWeights": "means", "weightedSum": "sums", "wsum": "sums"};
     var anchor = window.location.hash.substring(1);
     var symbol = anchor.replace(/^\./, '').split('.')[0];
     if (Object.prototype.hasOwnProperty.call(owners, symbol)) {
@@ -28,32 +28,43 @@ Copyright: 2022 Mir Stat Authors.
 module mir.stat.descriptive.weighted;
 
 ///
-public import mir.stat.descriptive.univariate.means: wmean, WMeanAccumulator, AssumeWeights;
+public import mir.stat.descriptive.univariate.means: weightedMean, wmean, WMeanAccumulator, AssumeWeights;
 ///
-public import mir.stat.descriptive.univariate.sums: wsum, ProductSummator;
+public import mir.stat.descriptive.univariate.sums: weightedSum, wsum, ProductSummator;
 
 // Preserve identity through legacy, family, and umbrella imports.
 version(mir_stat_test)
 @safe pure nothrow
 unittest
 {
+    import mir.math.sum: Summation;
+    import mir.stat.descriptive.univariate.means: weightedMean, wmean, AssumeWeights;
+    import mir.stat.descriptive.univariate.sums: weightedSum, wsum;
     import old = mir.stat.descriptive.weighted;
     import means = mir.stat.descriptive.univariate.means;
     import sums = mir.stat.descriptive.univariate.sums;
     import all = mir.stat.descriptive;
     import uni = mir.stat.descriptive.univariate;
-    static foreach (name; ["wmean", "WMeanAccumulator", "AssumeWeights"])
+    static foreach (name; ["weightedMean", "wmean", "WMeanAccumulator", "AssumeWeights"])
     {
         static assert(__traits(isSame, __traits(getMember, old, name), __traits(getMember, means, name)));
         static assert(__traits(isSame, __traits(getMember, all, name), __traits(getMember, means, name)));
         static assert(__traits(isSame, __traits(getMember, uni, name), __traits(getMember, means, name)));
     }
-    static foreach (name; ["wsum", "ProductSummator"])
+    static foreach (name; ["weightedSum", "wsum", "ProductSummator"])
     {
         static assert(__traits(isSame, __traits(getMember, old, name), __traits(getMember, sums, name)));
         static assert(__traits(isSame, __traits(getMember, all, name), __traits(getMember, sums, name)));
         static assert(__traits(isSame, __traits(getMember, uni, name), __traits(getMember, sums, name)));
     }
+    static assert(__traits(isSame, old.wmean, means.weightedMean));
+    static assert(__traits(isSame, old.wsum, sums.weightedSum));
+
+    auto x = [2.0, 8.0];
+    auto w = [0.25, 0.75];
+    assert(x.wsum!"kbn"(w) == x.weightedSum!(Summation.kbn)(w));
+    assert(x.wmean!(double, true, "kbn")(w) ==
+        x.weightedMean!(double, AssumeWeights.sumToOne, Summation.kbn)(w));
     assert(old.wmean([2.0, 8.0], [1.0, 3.0]) == 6.5);
     assert(old.wsum([2.0, 8.0], [1.0, 3.0]) == 26);
 }

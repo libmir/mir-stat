@@ -7,10 +7,10 @@ provide the corresponding arithmetic, geometric, and weighted mean operations th
 Import `mir.stat.descriptive.univariate.means` directly, or use
 $(MREF mir,stat,descriptive,univariate) for the complete univariate API.
 
-Weighted means use `wmean(values, weights)` and divide by total weight by
+Weighted means use `weightedMean(values, weights)` and divide by total weight by
 default. $(REF AssumeWeights, mir, stat, descriptive, univariate, means)
 can skip normalization when callers guarantee that weights sum to one.
-For unnormalized weighted sums, see $(REF wsum, mir, stat, descriptive, univariate, sums).
+For unnormalized weighted sums, see $(REF weightedSum, mir, stat, descriptive, univariate, sums).
 
 $(SCRIPT inhibitQuickIndex = 1;)
 
@@ -22,7 +22,7 @@ $(TR $(TH Category) $(TH Declarations))
         $(REF midpoint, mir, stat, descriptive, univariate, means)$(NBSP)
         $(REF gmean, mir, stat, descriptive, univariate, means)$(NBSP)
         $(REF hmean, mir, stat, descriptive, univariate, means)$(NBSP)
-        $(REF wmean, mir, stat, descriptive, univariate, means)$(NBSP)
+        $(REF weightedMean, mir, stat, descriptive, univariate, means)$(NBSP)
     ))
     $(TR $(TD Accumulators) $(TD
         $(REF MeanAccumulator, mir, stat, descriptive, univariate, means)$(NBSP)
@@ -1866,7 +1866,7 @@ enum AssumeWeights : bool
 }
 
 /++
-Output range for $(LREF wmean).
+Output range for $(LREF weightedMean).
 
 Merging another accumulator through `put` adds its rounded weighted sum and
 rounded total weight. Low-order corrections retained by compensated or precise
@@ -2484,7 +2484,7 @@ unittest
 }
 
 /++
-Computes the weighted mean of the input.
+Computes the weighted mean of the input. $(LREF wmean) is a short alias.
 
 See $(REF descriptive, mir, stat) for guidance on choosing frequency or relative
 weights and on how scaling weights affects different statistics.
@@ -2500,30 +2500,33 @@ NaN or infinity by zero contributes NaN. With `Summation.fast`, optimizations
 may assume finite operands and results, so NaN propagation is not guaranteed.
 
 Summation and AssumeWeights may appear in either order, with an explicit result
-type first when supplied. For example, wmean!(Summation.kbn, AssumeWeights.sumToOne)
-and wmean!(AssumeWeights.sumToOne, Summation.kbn) make the same calculation.
+type first when supplied. For example, weightedMean!(Summation.kbn, AssumeWeights.sumToOne)
+and weightedMean!(AssumeWeights.sumToOne, Summation.kbn) make the same calculation.
 
 By default, if `F` is not floating point type or complex type, then the result
 will have a `double` type if `F` is implicitly convertible to a floating point
 type or a type for which `isComplex!F` is true.
 
 Params:
-    F = controls type of output
+    F = explicit result type before `meanType` promotion. By default the
+        result type is inferred from the observations.
     summation = algorithm for calculating sums (default: Summation.appropriate)
     assumeWeights = whether weights are assumed to sum to one (default: AssumeWeights.primary)
-    G = controls the type of weights
+    G = weight conversion type, defaulting to `F` when supplied or
+        inferred from the weights using `sumType` otherwise
     weightsSummation = algorithm for summing weights (default: Summation.appropriate)
 Returns:
-    The weighted mean of all the elements in the input, must be floating point or complex type
+    The weighted mean as `meanType!F` or the inferred mean type.
+    The default normalization requires a nonempty input with nonzero total weight.
 
 See_also:
     $(MATHREF sum, Summation),
     $(SUB2REF univariate, mean),
     $(SUB2REF univariate, meanType)
 +/
-template wmean(F, Summation summation = Summation.appropriate,
-               AssumeWeights assumeWeights = AssumeWeights.primary,
-               G = F, Summation weightsSummation = Summation.appropriate)
+template weightedMean(F, Summation summation = Summation.appropriate,
+                      AssumeWeights assumeWeights = AssumeWeights.primary,
+                      G = F, Summation weightsSummation = Summation.appropriate)
     if (!is(F : AssumeWeights))
 {
     import mir.math.common: fmamath;
@@ -2533,41 +2536,47 @@ template wmean(F, Summation summation = Summation.appropriate,
 
     /++
     Params:
-        s = slice-like
-        w = weights
+        s = observations as an array or Mir slice
+        w = weights with the same shape and slice kind as `s`. Multidimensional
+            strided slices must also have matching strides.
+    Returns:
+        The weighted mean using the selected summation policy.
     +/
-    @fmamath meanType!F wmean(SliceA, SliceB)(SliceA s, SliceB w)
+    @fmamath meanType!F weightedMean(SliceA, SliceB)(SliceA s, SliceB w)
         if (isConvertibleToSlice!SliceA && isConvertibleToSlice!SliceB)
     {
         import core.lifetime: move;
 
         alias H = typeof(return);
         WMeanAccumulator!(H, ResolveSummationType!(summation, SliceA, H), assumeWeights,
-                          G, ResolveSummationType!(weightsSummation, SliceB, G)) wmean;
-        wmean.put(s.move, w.move);
-        return wmean.wmean;
+                          G, ResolveSummationType!(weightsSummation, SliceB, G)) accumulator;
+        accumulator.put(s.move, w.move);
+        return accumulator.wmean;
     }
 
     /++
     Params:
-        r = range, must be finite iterable
+        r = finite iterable of observations with implicit unit weights
+    Returns:
+        The arithmetic mean of the observations.
     +/
-    @fmamath meanType!F wmean(Range)(Range r)
+    @fmamath meanType!F weightedMean(Range)(Range r)
         if (isIterable!Range)
     {
         import core.lifetime: move;
 
         alias H = typeof(return);
-        WMeanAccumulator!(H, ResolveSummationType!(summation, Range, H), assumeWeights, G, ResolveSummationType!(weightsSummation, Range, G)) wmean;
-        wmean.put(r.move);
-        return wmean.wmean;
+        WMeanAccumulator!(H, ResolveSummationType!(summation, Range, H), assumeWeights,
+                          G, ResolveSummationType!(weightsSummation, Range, G)) accumulator;
+        accumulator.put(r.move);
+        return accumulator.wmean;
     }
 }
 
 /// ditto
-template wmean(Summation summation = Summation.appropriate,
-               AssumeWeights assumeWeights = AssumeWeights.primary,
-               Summation weightsSummation = Summation.appropriate)
+template weightedMean(Summation summation = Summation.appropriate,
+                      AssumeWeights assumeWeights = AssumeWeights.primary,
+                      Summation weightsSummation = Summation.appropriate)
 {
     import mir.math.common: fmamath;
     import mir.ndslice.slice: isConvertibleToSlice;
@@ -2576,103 +2585,108 @@ template wmean(Summation summation = Summation.appropriate,
 
     /++
     Params:
-        s = slice-like
-        w = weights
+        s = observations as an array or Mir slice
+        w = weights with the same shape and slice kind as `s`. Multidimensional
+            strided slices must also have matching strides.
+    Returns:
+        The weighted mean using the selected summation policy.
     +/
-    @fmamath meanType!SliceA wmean(SliceA, SliceB)(SliceA s, SliceB w)
+    @fmamath meanType!SliceA weightedMean(SliceA, SliceB)(SliceA s, SliceB w)
         if (isConvertibleToSlice!SliceA && isConvertibleToSlice!SliceB)
     {
         import core.lifetime: move;
         import mir.math.sum: sumType;
 
         alias F = typeof(return);
-        return .wmean!(F, summation, assumeWeights, sumType!SliceB, weightsSummation)(s.move, w.move);
+        return .weightedMean!(F, summation, assumeWeights, sumType!SliceB, weightsSummation)(s.move, w.move);
     }
 
     /++
     Params:
-        r = range, must be finite iterable
+        r = finite iterable of observations with implicit unit weights
+    Returns:
+        The arithmetic mean of the observations.
     +/
-    @fmamath meanType!Range wmean(Range)(Range r)
+    @fmamath meanType!Range weightedMean(Range)(Range r)
         if (isIterable!Range)
     {
         import core.lifetime: move;
 
         alias F = typeof(return);
-        return .wmean!(F, summation, assumeWeights, F, weightsSummation)(r.move);
+        return .weightedMean!(F, summation, assumeWeights, F, weightsSummation)(r.move);
     }
 }
 
 /// ditto
-template wmean(AssumeWeights assumeWeights, Summation summation,
-               Summation weightsSummation = Summation.appropriate)
+template weightedMean(AssumeWeights assumeWeights, Summation summation,
+                      Summation weightsSummation = Summation.appropriate)
 {
-    alias wmean = .wmean!(summation, assumeWeights, weightsSummation);
+    alias weightedMean = .weightedMean!(summation, assumeWeights, weightsSummation);
 }
 
 /// ditto
-template wmean(F, AssumeWeights assumeWeights, Summation summation = Summation.appropriate,
-               G = F, Summation weightsSummation = Summation.appropriate)
+template weightedMean(F, AssumeWeights assumeWeights, Summation summation = Summation.appropriate,
+                      G = F, Summation weightsSummation = Summation.appropriate)
     if (!is(F : AssumeWeights))
 {
-    alias wmean = .wmean!(F, summation, assumeWeights, G, weightsSummation);
+    alias weightedMean = .weightedMean!(F, summation, assumeWeights, G, weightsSummation);
 }
 
 // AssumeWeights has a bool base type. Preserve the original argument type so
 // enum calls select the enum overload, while boolean-compatible constants retain
 // the legacy string-summation form.
 /// ditto
-template wmean(F, alias assumeWeights, string summation = "appropriate",
-               G = F, string weightsSummation = "appropriate")
+template weightedMean(F, alias assumeWeights, string summation = "appropriate",
+                      G = F, string weightsSummation = "appropriate")
     if (!is(F : AssumeWeights) && !is(typeof(assumeWeights) == AssumeWeights) &&
         __traits(compiles, { enum bool value = assumeWeights; }))
 {
-    mixin("alias wmean = .wmean!(F, Summation." ~ summation ~ ", cast(AssumeWeights) assumeWeights, G, Summation." ~ weightsSummation ~ ");");
+    mixin("alias weightedMean = .weightedMean!(F, Summation." ~ summation ~ ", cast(AssumeWeights) assumeWeights, G, Summation." ~ weightsSummation ~ ");");
 }
 
 // Preserve enum calls that previously used the bool overload with an explicit
 // string summation argument. Requiring that argument avoids the short-form clash.
 /// ditto
-template wmean(F, AssumeWeights assumeWeights, string summation,
-               G = F, string weightsSummation = "appropriate")
+template weightedMean(F, AssumeWeights assumeWeights, string summation,
+                      G = F, string weightsSummation = "appropriate")
     if (!is(F : AssumeWeights))
 {
-    mixin("alias wmean = .wmean!(F, Summation." ~ summation ~ ", assumeWeights, G, Summation." ~ weightsSummation ~ ");");
+    mixin("alias weightedMean = .weightedMean!(F, Summation." ~ summation ~ ", assumeWeights, G, Summation." ~ weightsSummation ~ ");");
 }
 
 /// ditto
-template wmean(bool assumeWeights, string summation = "appropriate",
-               string weightsSummation = "appropriate")
+template weightedMean(bool assumeWeights, string summation = "appropriate",
+                      string weightsSummation = "appropriate")
 {
-    mixin("alias wmean = .wmean!(Summation." ~ summation ~ ", cast(AssumeWeights) assumeWeights, Summation." ~ weightsSummation ~ ");");
+    mixin("alias weightedMean = .weightedMean!(Summation." ~ summation ~ ", cast(AssumeWeights) assumeWeights, Summation." ~ weightsSummation ~ ");");
 }
 
 /// ditto
-template wmean(F, string summation, bool assumeWeights = false,
-               G = F, string weightsSummation = "appropriate")
+template weightedMean(F, string summation, bool assumeWeights = false,
+                      G = F, string weightsSummation = "appropriate")
     if (!is(F : AssumeWeights))
 {
-    mixin("alias wmean = .wmean!(F, Summation." ~ summation ~ ", cast(AssumeWeights) assumeWeights, G, Summation." ~ weightsSummation ~ ");");
+    mixin("alias weightedMean = .weightedMean!(F, Summation." ~ summation ~ ", cast(AssumeWeights) assumeWeights, G, Summation." ~ weightsSummation ~ ");");
 }
 
 /// ditto
-template wmean(string summation, bool assumeWeights = false,
-               string weightsSummation = "appropriate")
+template weightedMean(string summation, bool assumeWeights = false,
+                      string weightsSummation = "appropriate")
 {
-    mixin("alias wmean = .wmean!(Summation." ~ summation ~ ", cast(AssumeWeights) assumeWeights, Summation." ~ weightsSummation ~ ");");
+    mixin("alias weightedMean = .weightedMean!(Summation." ~ summation ~ ", cast(AssumeWeights) assumeWeights, Summation." ~ weightsSummation ~ ");");
 }
 
 /// ditto
-template wmean(F, string summation, G, string weightsSummation, bool assumeWeights)
+template weightedMean(F, string summation, G, string weightsSummation, bool assumeWeights)
     if (!is(F : AssumeWeights))
 {
-    mixin("alias wmean = .wmean!(F, Summation." ~ summation ~ ", cast(AssumeWeights) assumeWeights, G, Summation." ~ weightsSummation ~ ");");
+    mixin("alias weightedMean = .weightedMean!(F, Summation." ~ summation ~ ", cast(AssumeWeights) assumeWeights, G, Summation." ~ weightsSummation ~ ");");
 }
 
 /// ditto
-template wmean(string summation, string weightsSummation, bool assumeWeights = false)
+template weightedMean(string summation, string weightsSummation, bool assumeWeights = false)
 {
-    mixin("alias wmean = .wmean!(Summation." ~ summation ~ ", cast(AssumeWeights) assumeWeights, Summation." ~ weightsSummation ~ ");");
+    mixin("alias weightedMean = .weightedMean!(Summation." ~ summation ~ ", cast(AssumeWeights) assumeWeights, Summation." ~ weightsSummation ~ ");");
 }
 
 ///
@@ -2685,16 +2699,16 @@ unittest
     import mir.test: should, shouldApprox;
     alias C = Complex!double;
 
-    wmean([1.0, 2, 3], [1, 2, 3]).shouldApprox == (1.0 + 4.0 + 9.0) / 6;
-    wmean!true([1.0, 2, 3], [1.0 / 6, 2.0 / 6, 3.0 / 6]).shouldApprox == (1.0 + 4.0 + 9.0) / 6;
+    weightedMean([1.0, 2, 3], [1, 2, 3]).shouldApprox == (1.0 + 4.0 + 9.0) / 6;
+    weightedMean!true([1.0, 2, 3], [1.0 / 6, 2.0 / 6, 3.0 / 6]).shouldApprox == (1.0 + 4.0 + 9.0) / 6;
     // Optimization can change the last rounding bit of this fractional mean.
-    auto complexMean = wmean([C(1, 3), C(2), C(3)], [1, 2, 3]);
+    auto complexMean = weightedMean([C(1, 3), C(2), C(3)], [1, 2, 3]);
     complexMean.re.shouldApprox(1e-14, 1e-14) == 14.0 / 6;
     complexMean.im.shouldApprox(1e-14, 1e-14) == 3.0 / 6;
 
-    wmean!float([0, 1, 2, 3, 4, 5].sliced(3, 2), [1, 2, 3, 4, 5, 6].sliced(3, 2)).shouldApprox == 70.0 / 21;
+    weightedMean!float([0, 1, 2, 3, 4, 5].sliced(3, 2), [1, 2, 3, 4, 5, 6].sliced(3, 2)).shouldApprox == 70.0 / 21;
 
-    static assert(is(typeof(wmean!float([1, 2, 3], [1, 2, 3])) == float));
+    static assert(is(typeof(weightedMean!float([1, 2, 3], [1, 2, 3])) == float));
 }
 
 // Reversing enum options must preserve the canonical implementation and types.
@@ -2779,9 +2793,9 @@ version(mir_stat_test)
 unittest
 {
     import std.math: isNaN;
-    assert(wmean([2.0, 8.0], [-1.0, 2.0]) == 14);
-    assert(wmean([double.nan, 8.0], [0.0, 1.0]).isNaN);
-    assert(wmean!(double, AssumeWeights.sumToOne)([2.0, 8.0], [0.25, 0.75]) == 6.5);
+    assert(weightedMean([2.0, 8.0], [-1.0, 2.0]) == 14);
+    assert(weightedMean([double.nan, 8.0], [0.0, 1.0]).isNaN);
+    assert(weightedMean!(double, AssumeWeights.sumToOne)([2.0, 8.0], [0.25, 0.75]) == 6.5);
 }
 
 // Optimized batch multiplication must not fold NaN * 0 or infinity * 0 to zero.
@@ -2809,12 +2823,12 @@ unittest
     import mir.test: should;
     alias C = Complex!double;
 
-    wmean([1.0, 2, 3]).should == 2;
-    wmean([C(1, 3), C(2), C(3)]).should == C(2, 1);
+    weightedMean([1.0, 2, 3]).should == 2;
+    weightedMean([C(1, 3), C(2), C(3)]).should == C(2, 1);
 
-    wmean!float([0, 1, 2, 3, 4, 5].sliced(3, 2)).should == 2.5;
+    weightedMean!float([0, 1, 2, 3, 4, 5].sliced(3, 2)).should == 2.5;
 
-    static assert(is(typeof(wmean!float([1, 2, 3])) == float));
+    static assert(is(typeof(weightedMean!float([1, 2, 3])) == float));
 }
 
 /// Weighted mean of vector
@@ -2831,9 +2845,9 @@ unittest
     auto w = iota([12], 1);
     auto w_SumToOne = w.map!(a => a / 78.0);
 
-    x.wmean.shouldApprox == 29.25 / 12;
-    x.wmean(w).shouldApprox == 203.0 / 78;
-    x.wmean!true(w_SumToOne).shouldApprox == 203.0 / 78;
+    x.weightedMean.shouldApprox == 29.25 / 12;
+    x.weightedMean(w).shouldApprox == 203.0 / 78;
+    x.weightedMean!true(w_SumToOne).shouldApprox == 203.0 / 78;
 }
 
 /// Weighted mean of matrix
@@ -2852,9 +2866,9 @@ unittest
     auto w = iota([2, 6], 1);
     auto w_SumToOne = w.map!(a => a / 78.0);
 
-    x.wmean.shouldApprox == 29.25 / 12;
-    x.wmean(w).shouldApprox == 203.0 / 78;
-    x.wmean!true(w_SumToOne).shouldApprox == 203.0 / 78;
+    x.weightedMean.shouldApprox == 29.25 / 12;
+    x.weightedMean(w).shouldApprox == 203.0 / 78;
+    x.weightedMean!true(w_SumToOne).shouldApprox == 203.0 / 78;
 }
 
 /// Column mean of matrix.
@@ -2877,8 +2891,8 @@ unittest
     auto result = [4.0 / 3, 16.0 / 3, 11.5 / 3, 4.0 / 3, 6.5 / 3, 4.25 / 3];
 
     // Apply the same row weights to each column separately.
-    assert(x.byDim!1.map!(a => a.wmean(w)).all!approxEqual(result));
-    assert(x.alongDim!0.map!(a => a.wmean(w)).all!approxEqual(result));
+    assert(x.byDim!1.map!(a => a.weightedMean(w)).all!approxEqual(result));
+    assert(x.alongDim!0.map!(a => a.weightedMean(w)).all!approxEqual(result));
 }
 
 /// Can also set algorithm or output type
@@ -2898,17 +2912,17 @@ unittest
     auto w1 = [1, 1, 1, 1].sliced;
     auto w2 = [0.25, 0.25, 0.25, 0.25].sliced;
 
-    x.wmean!"kbn"(w1).shouldApprox == 20_000 / 4;
-    x.wmean!(true, "kbn")(w2).shouldApprox == 20_000 / 4;
-    x.wmean!("kbn", true)(w2).shouldApprox == 20_000 / 4;
-    x.wmean!("kbn", true, "pairwise")(w2).shouldApprox == 20_000 / 4;
-    x.wmean!(true, "kbn", "pairwise")(w2).shouldApprox == 20_000 / 4;
-    x.wmean!"kb2"(w1).shouldApprox == 20_000 / 4;
-    x.wmean!"precise"(w1).shouldApprox == 20_000 / 4;
-    x.wmean!(double, "precise")(w1).shouldApprox == 20_000.0 / 4;
+    x.weightedMean!"kbn"(w1).shouldApprox == 20_000 / 4;
+    x.weightedMean!(true, "kbn")(w2).shouldApprox == 20_000 / 4;
+    x.weightedMean!("kbn", true)(w2).shouldApprox == 20_000 / 4;
+    x.weightedMean!("kbn", true, "pairwise")(w2).shouldApprox == 20_000 / 4;
+    x.weightedMean!(true, "kbn", "pairwise")(w2).shouldApprox == 20_000 / 4;
+    x.weightedMean!"kb2"(w1).shouldApprox == 20_000 / 4;
+    x.weightedMean!"precise"(w1).shouldApprox == 20_000 / 4;
+    x.weightedMean!(double, "precise")(w1).shouldApprox == 20_000.0 / 4;
 
     auto y = uint.max.repeat(3);
-    y.wmean!ulong([1, 1, 1].sliced.universal).shouldApprox == 12884901885 / 3;
+    y.weightedMean!ulong([1, 1, 1].sliced.universal).shouldApprox == 12884901885 / 3;
 }
 
 /++
@@ -2976,17 +2990,17 @@ unittest
     auto w1 = [1, 2].sliced.universal;
     auto w2 = [1, 2, 3].sliced;
 
-    assert(x.wmean(w) == (70.0 / 21));
+    assert(x.weightedMean(w) == (70.0 / 21));
 
     auto m0 = [(0.0 + 6.0) / 3, (1.0 + 8.0) / 3, (2.0 + 10.0) / 3];
-    assert(x.alongDim!0.map!(a => a.wmean(w1)) == m0);
-    assert(x.alongDim!(-2).map!(a => a.wmean(w1)) == m0);
+    assert(x.alongDim!0.map!(a => a.weightedMean(w1)) == m0);
+    assert(x.alongDim!(-2).map!(a => a.weightedMean(w1)) == m0);
 
     auto m1 = [(0.0 + 2.0 + 6.0) / 6, (3.0 + 8.0 + 15.0) / 6];
-    assert(x.alongDim!1.map!(a => a.wmean(w2)) == m1);
-    assert(x.alongDim!(-1).map!(a => a.wmean(w2)) == m1);
+    assert(x.alongDim!1.map!(a => a.weightedMean(w2)) == m1);
+    assert(x.alongDim!(-1).map!(a => a.weightedMean(w2)) == m1);
 
-    assert(iota(2, 3, 4, 5).as!double.alongDim!0.map!wmean == iota([3, 4, 5], 3 * 4 * 5 / 2));
+    assert(iota(2, 3, 4, 5).as!double.alongDim!0.map!weightedMean == iota([3, 4, 5], 3 * 4 * 5 / 2));
 }
 
 // Empty batches leave weighted accumulators unchanged, including shapes whose
@@ -3131,3 +3145,6 @@ unittest
             assert(a.wmean == 8 && b.wmean == 8);
     }}
 }
+
+/// Short alias for $(LREF weightedMean).
+alias wmean = weightedMean;
