@@ -5790,17 +5790,19 @@ private void pairCorrelationInto(CorrelationAlgo algorithm, Summation mode, X, D
                 dst[i, i] = xx / (norm * norm);
             else
             {
-                Summator!(T, mode) products;
+                import mir.stat.summation: ProductSummator;
+                alias Products = ProductSummator!(T, mode);
                 static if (centered)
-                    foreach (k; 0 .. x.length!1)
-                        products.put(x[i, k] * x[j, k]);
+                    const sum = Products.reduce(x[i], x[j]);
                 else
                 {
-                    const right = dst[j, j];
-                    foreach (k; 0 .. x.length!1)
-                        products.put((x[i, k] - left) * (x[j, k] - right));
+                    import mir.ndslice.internal: LeftOp;
+                    import mir.ndslice.topology: vmap;
+                    alias Shift = LeftOp!("-", T);
+                    const sum = Products.reduce(x[i].vmap(Shift(left)),
+                        x[j].vmap(Shift(dst[j, j])));
                 }
-                dst[i, j] = products.sum / (norm * sqrt(yy));
+                dst[i, j] = sum / (norm * sqrt(yy));
             }
         }
         // Mirroring now releases this row's first-column cache entry.
@@ -5944,8 +5946,11 @@ private T scaledCovariance(T, Summation mode, CovarianceAlgo algorithm, R)(R x, 
 
 private T centeredCovariance(T, Summation mode, R)(R x, R y, bool population)
 {
+    import mir.stat.summation: ProductSummator;
     import std.math: isFinite;
-    const value = covariance!(T, CovarianceAlgo.assumeZeroMean, mode)(x, y, population);
+
+    const sum = ProductSummator!(T, mode).reduce(x, y);
+    const value = sum / (x.length - (population ? 0 : 1));
     return isFinite(value) ? value :
         scaledCovariance!(T, mode, CovarianceAlgo.assumeZeroMean)(x, y, population);
 }
@@ -6456,6 +6461,79 @@ version(mir_stat_test_moment_matrices)
     correlationInto!(Summation.pairwise)(x, dst);
     assert(correlation(x) == dst);
     assert(correlation!(Summation.pairwise)(x) == dst);
+}
+
+version(mir_stat_test_moment_matrices)
+@safe @nogc unittest
+{
+    import mir.math.common: approxEqual;
+    import mir.ndslice.slice: sliced;
+
+    // One full block and a tail. The first mean rounds down by one.
+    // The last two rows have finite products but overflow their sum.
+    enum n = 34;
+    enum a = 0x1p53;
+    enum b = 0x1p511;
+    double[3 * n] data;
+    auto x = data[].sliced(3, n);
+    foreach (k; 0 .. n)
+    {
+        x[0, k] = k % 2 ? a + 2 : a;
+        x[1, k] = k % 2 ? b : -b;
+        x[2, k] = -x[1, k] / 2;
+    }
+
+    double[9] result;
+    auto dst = result[].sliced(3, 3);
+    foreach (population; [false, true])
+    {
+        const factor = population ? 1.0 : double(n) / (n - 1);
+        covarianceInto!(CovarianceAlgo.twoPass, Summation.pairwise)(x, dst, population);
+        assert(dst[0, 0] == factor);
+        assert(dst[0, 1] == b * factor && dst[1, 0] == dst[0, 1]);
+        assert(dst[1, 1] == 0x1p1022 * factor);
+        assert(dst[1, 2] == -0x1p1021 * factor && dst[2, 1] == dst[1, 2]);
+    }
+    correlationInto(x, dst);
+    assert(approxEqual(dst[0, 1], 1.0) && dst[1, 0] == dst[0, 1]);
+    assert(approxEqual(dst[1, 2], -1.0) && dst[2, 1] == dst[1, 2]);
+}
+
+version(mir_stat_test_moment_matrices)
+@safe @nogc unittest
+{
+    import mir.ndslice.dynamic: transposed;
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: universal;
+
+    // Each complete block cancels in the scalar pairwise tree. Only the
+    // final three observations contribute to the cross-product.
+    enum a = 0x1p60;
+    immutable double[8] pattern = [a, -a, 1, -1, -a, a, -1, 1];
+    double[67 * 2] data;
+    auto x = data[].sliced(67, 2).universal.transposed;
+    foreach (i; 0 .. 64)
+    {
+        x[0, i] = i % 2 ? -1 : 1;
+        x[1, i] = pattern[i % pattern.length];
+    }
+    x[0, 64] = 2;
+    x[0, 65] = -2;
+    x[1, 64] = 1;
+    x[1, 65] = -1;
+    x[0, 66] = x[1, 66] = 0;
+
+    double[4] result;
+    auto dst = result[].sliced(2, 2);
+    covarianceInto(x, dst);
+    assert(dst[0, 1] == 4.0 / 66 && dst[1, 0] == dst[0, 1]);
+    covarianceInto!(CovarianceAlgo.assumeZeroMean, Summation.pairwise)(x, dst, true);
+    assert(dst[0, 1] == 4.0 / 67 && dst[1, 0] == dst[0, 1]);
+    const expected = correlation!(CorrelationAlgo.assumeZeroMean, Summation.pairwise)(x[0], x[1]);
+    correlationInto(x, dst);
+    assert(dst[0, 1] == expected && dst[1, 0] == expected);
+    correlationInto!(CorrelationAlgo.assumeZeroMean, Summation.pairwise)(x, dst);
+    assert(dst[0, 1] == expected && dst[1, 0] == expected);
 }
 
 version(mir_stat_test_moment_matrices)
