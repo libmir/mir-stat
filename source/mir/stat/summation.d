@@ -6,7 +6,7 @@ $(REF MapSummator, mir, stat, descriptive, univariate, internal, summation)
 to apply a function before summing. Both accept successive inputs through
 `put` and expose the accumulated result through `sum`.
 
-For a weighted sum in one call, see $(REF wsum, mir, stat, descriptive, univariate, sums).
+For a weighted sum in one call, see $(REF weightedSum, mir, stat, descriptive, univariate, sums).
 
 License: $(HTTP www.apache.org/licenses/LICENSE-2.0, Apache-2.0)
 Authors: John Michael Hall

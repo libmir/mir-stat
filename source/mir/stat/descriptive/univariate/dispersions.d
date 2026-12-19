@@ -3167,7 +3167,7 @@ selects pairwise summation for the batch functions. Rescaling and
 merging transfer rounded sums, so low-order summator corrections are not preserved
 across those operations. Results need not be bitwise identical across partitions.
 
-Unlike wmean, signed weights are not accepted and zero weights exclude values.
+Unlike weightedMean, signed weights are not accepted and zero weights exclude values.
 +/
 struct WVarianceAccumulator(T,
     WeightInterpretation interpretation = WeightInterpretation.relative,

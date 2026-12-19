@@ -2313,7 +2313,7 @@ Counts, probabilities, and relative emphasis all use the same descriptive
 formula, so there is no weight-meaning or sample-correction selector. Counts
 match rawMoment on the expanded observations, up to rounding. Multiplying all
 weights by the same positive constant leaves the mathematical result unchanged.
-Weights need not sum to one. Unlike wmean, signed weights are not accepted.
+Weights need not sum to one. Unlike weightedMean, signed weights are not accepted.
 
 Weights must be finite and nonnegative, with at least one positive weight.
 Zero weights exclude observations, including NaN and infinity. Positive weights

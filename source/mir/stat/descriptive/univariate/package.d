@@ -71,7 +71,7 @@ assert(output[0] == 2.5);
 ------
 
 For weighted statistics, apply the weights explicitly within each group, for
-example `x.byDim!1.map!(group => group.wmean(w))`. Here `w` supplies one
+example `x.byDim!1.map!(group => group.weightedMean(w))`. Here `w` supplies one
 weight per row and is reused for each column; it is not implicitly broadcast
 over the matrix. The same storage choices apply to the mapped results.
 
@@ -134,7 +134,7 @@ $(TR $(TH Module) $(TH Public declarations))
             $(REF midpoint, mir, stat, descriptive, univariate, means)$(NBSP)
             $(LEGACY_ANCHOR gmean)$(REF gmean, mir, stat, descriptive, univariate, means)$(NBSP)
             $(LEGACY_ANCHOR hmean)$(REF hmean, mir, stat, descriptive, univariate, means)$(NBSP)
-            $(REF wmean, mir, stat, descriptive, univariate, means)$(NBSP)
+            $(REF weightedMean, mir, stat, descriptive, univariate, means)$(NBSP)
             $(BR)
             $(B Accumulators:)
             $(LEGACY_ANCHOR MeanAccumulator)$(REF MeanAccumulator, mir, stat, descriptive, univariate, means)$(NBSP)
@@ -148,7 +148,7 @@ $(TR $(TH Module) $(TH Public declarations))
     $(TR $(TD $(MREF mir,stat,descriptive,univariate,sums) $(BR)
         $(SMALL Weighted and cumulative sums.)) $(TD
         $(B Function:)
-        $(REF wsum, mir, stat, descriptive, univariate, sums)$(NBSP)
+        $(REF weightedSum, mir, stat, descriptive, univariate, sums)$(NBSP)
         $(REF cumulativeSumInto, mir, stat, descriptive, univariate, sums)$(NBSP)
         $(REF weightedCumulativeSumInto, mir, stat, descriptive, univariate, sums)$(NBSP)
         $(BR)
