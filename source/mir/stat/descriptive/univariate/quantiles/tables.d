@@ -928,7 +928,7 @@ version (mir_stat_test)
         static foreach (a; [QuantileAlgo.type7, QuantileAlgo.type8])
             assert(copy.quantile!(real, a)(p) is sorted.quantile!(real, a)(p));
     }
-    assert(copy.state.nodes.length == maxWeightedPartitions && copy.state.nodes[0].used == copy.state.nodes.length);
+    assert(copy.state.nodes.length == 64 && copy.state.nodes[0].used == copy.state.nodes.length);
     assert(copy.interquartileRange == sorted.interquartileRange);
 }
 
@@ -986,7 +986,69 @@ private bool hasOppositeZero(Rows, T)(Rows rows, T pivot)
     return false;
 }
 
-private enum maxWeightedPartitions = 64;
+// Preserve the small-table budget, then reserve one pivot per 32 positive
+// rows. Node links are one-based ubytes with zero reserved for a missing link.
+private size_t weightedPartitionCapacity(size_t count) @safe pure nothrow @nogc
+{
+    import std.algorithm.comparison : min, max;
+    return count < 2 ? 0 : min(count, ubyte.max, max(64, count / 32));
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    assert(weightedPartitionCapacity(1) == 0);
+    assert(weightedPartitionCapacity(2) == 2);
+    assert(weightedPartitionCapacity(64) == 64);
+    assert(weightedPartitionCapacity(2079) == 64);
+    assert(weightedPartitionCapacity(2080) == 65);
+    assert(weightedPartitionCapacity(4096) == 128);
+    assert(weightedPartitionCapacity(8159) == 254);
+    assert(weightedPartitionCapacity(8160) == 255);
+    assert(weightedPartitionCapacity(size_t.max) == 255);
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.descriptive.univariate.quantiles.frequency : rcFrequencyQuantileTableByPartition;
+    int[8192] values;
+    uint[8192] counts;
+    foreach (i, ref value; values)
+        value = cast(int)((113 * i) % values.length);
+
+    // Zero-count rows must not increase the cache budget.
+    counts[0 .. 4096] = 1;
+    auto partial = rcFrequencyQuantileTableByPartition(values, counts);
+    assert(partial.state.nodes.length == 128);
+
+    counts[] = 1;
+    auto table = rcFrequencyQuantileTableByPartition(values, counts);
+    auto nodes = table.state.nodes.lightScope;
+    assert(nodes.length == ubyte.max);
+    // With unit counts, the inverse CDF at (rank + 1) / n is exactly rank.
+    foreach (i; 0 .. 512)
+    {
+        const rank = (673 * i) % values.length;
+        assert(table.quantile!(QuantileAlgo.type1)((rank + 1.0) / values.length) == rank);
+    }
+    assert(nodes[0].used == ubyte.max);
+    // A missing link could still give the right answer by repartitioning.
+    // Follow the last pivot's rank from the root. Children are appended
+    // after their parents, so each link must advance to a larger ID.
+    const last = nodes[$ - 1].first;
+    size_t id = 1;
+    while (id < nodes.length)
+    {
+        const node = nodes[id - 1];
+        const next = last < node.first ? node.left : node.right;
+        assert(next > id);
+        id = next;
+    }
+    assert(id == ubyte.max);
+    assert(table.quantile!(QuantileAlgo.type1)((last + 1.0) / values.length) == last);
+    assert(nodes[0].used == ubyte.max);
+}
 
 private auto findWeightedPartition(bool byIndex = false, bool orderTies = false, Rows, Nodes, Mass, Target)(
     Rows rows, Nodes nodes, Mass total, scope Target target, size_t firstAllowed = 0, Mass massBefore = 0)
@@ -1179,6 +1241,7 @@ private bool unambiguousFrequencyZeros(Rows)(Rows rows)
 /++ Owning relative-weight table with shared mutable partition storage.
 The default table supports types 1 and 2. Selecting a trimmed Harrell-Davis
 estimator at construction supports both direct and corrected midpoint queries.
+The cache grows with the number of positive-weight rows up to 255 pivots.
 Serialize queries through all copies.
 Params:
     Iterator = iterator over positive-weight rows
@@ -1298,7 +1361,7 @@ version (mir_stat_test)
         assert(table.quantile!real(p) is sorted.quantile!(real, midpoint)(p));
         assert(copy.quantile!(real, direct)(p) is sorted.quantile!(real, direct)(p));
     }
-    assert(table.state.nodes[0].used == maxWeightedPartitions);
+    assert(table.state.nodes[0].used == table.state.nodes.length);
     assert(table.median is sorted.quantile!midpoint(0.5));
     assert(copy.interquartileRange is rcWeightedInterquartileRange!midpoint(values, weights));
     assert(table.interquartileRange!(real, direct)() is rcWeightedInterquartileRange!(real, direct)(values, weights));
@@ -1400,7 +1463,8 @@ when ordered accumulation is needed.
 Queries partition rows by value and then by weight. They allocate no memory.
 A few nearby queries can reuse partitions. Wide windows order the contributing
 rows and their immediate neighbors in place. Many scattered queries can
-require repeated partitioning after the bounded cache fills.
+require repeated partitioning after the cache fills. Its capacity depends
+on the number of positive-weight rows and is at most 255 pivots.
 Copies share mutable storage. Serialize queries through all copies.
 Params:
     Iterator = iterator over positive-weight rows
@@ -1547,7 +1611,7 @@ version (mir_stat_test)
         foreach (p; [nextUp(0.0), 1e-22, nextDown(0.5), 0.5, nextUp(0.5), nextDown(1.0)])
             assert(table.quantile!a(p) is sorted.quantile!a(p));
     }
-    assert(table.state.nodes[0].used == maxWeightedPartitions);
+    assert(table.state.nodes[0].used == table.state.nodes.length);
 }
 
 version (mir_stat_test)
@@ -1582,20 +1646,20 @@ version (mir_stat_test)
             assert(!candidate.isNull);
             auto table = candidate.get;
             assert((table.expansionScale != 0) == (n == m - 1));
-            assert(table.state.nodes[0].used < maxWeightedPartitions);
+            assert(table.state.nodes[0].used < table.state.nodes.length);
             if (prefill)
             {
                 // Fill the cache from the opposite end so both selected
                 // edges can fall inside the same uncached interval.
                 auto rows = table.state.entries.lightScope;
                 auto nodes = table.state.nodes.lightScope;
-                for (size_t i; nodes[0].used < maxWeightedPartitions; ++i)
+                for (size_t i; nodes[0].used < nodes.length; ++i)
                     findWeightedPartition!(true, true)(rows, nodes, table.state.total,
                         reflected ? i : n - 1 - i);
             }
             assert(table.quantile(p) is expected);
             if (!prefill && n == m)
-                assert(table.state.nodes[0].used < maxWeightedPartitions);
+                assert(table.state.nodes[0].used < table.state.nodes.length);
             assert(table.quantile(p) is expected);
             // Previously cached pivots must still describe their original ranks.
             foreach (i; 1 .. 20)
@@ -1783,7 +1847,8 @@ private F equalWeightQuantile(F, QuantileAlgo algorithm, View, P)(scope View vie
 
 /++ Owning relative-weight table for fractional ranks of types 3 through 9.
 Queries partition rows on demand, ordering ties by weight. Copies share
-mutable rows and a bounded cache. Serialize queries through all copies.
+mutable rows and a cache of up to 255 pivots, depending on the number of
+positive-weight rows. Serialize queries through all copies.
 Params:
     Iterator = iterator over positive-weight rows
     StateIterator = iterator over cached partitions
@@ -2018,7 +2083,7 @@ version (mir_stat_test)
         static foreach (a; [A.type4, A.type5, A.type6, A.type7, A.type8, A.type9])
             assert(table.quantile!(real, a)(p) is sorted.quantile!(real, a)(p));
     }
-    assert(table.state.nodes[0].used == maxWeightedPartitions);
+    assert(table.state.nodes[0].used == table.state.nodes.length);
 
     const int[4] values = [10, 20, 30, 40], weights = [1, 1, 1, 5];
     auto ties = tryRcWeightedQuantileTableByPartition!(A.type3, M.fractionalRank)(values, weights);
@@ -2163,6 +2228,7 @@ private struct TrimmedPartitionRows(Rows, Nodes)
 /++ Owning table for repeated queries over occurrence counts.
 The default table supports types 1 through 9. Choosing a trimmed Harrell-Davis
 estimator at construction supports both direct and corrected midpoint queries.
+The cache grows with the number of positive-count rows up to 255 pivots.
 The cache and rows are mutable and shared. Serialize queries through all copies.
 +/
 struct PartitionedFrequencyQuantileTable(Iterator, StateIterator, bool customAllocated = false,
@@ -2275,7 +2341,7 @@ version (mir_stat_test)
         assert(table.quantile!real(p) is sorted.quantile!(real, midpoint)(p));
         assert(copy.quantile!(real, direct)(p) is sorted.quantile!(real, direct)(p));
     }
-    assert(copy.state.nodes[0].used == maxWeightedPartitions);
+    assert(copy.state.nodes[0].used == copy.state.nodes.length);
     assert(table.median is sorted.quantile!midpoint(0.5));
     assert(copy.interquartileRange is sorted.interquartileRange!midpoint());
     assert(table.interquartileRange!(real, direct)() is sorted.interquartileRange!(real, direct)());
@@ -2702,11 +2768,9 @@ package auto allocatePartitionTable(QuantileAllocation allocation,
         assert(!positiveZero || !negativeZero || unambiguousFrequencyZeros(rows.lightScope),
             "ByPartition requires zero observations with the same count to have the same sign");
     Nodes nodes;
-    if (input.count > 1)
-    {
-        const capacity = input.count < maxWeightedPartitions ? input.count : maxWeightedPartitions;
+    const capacity = weightedPartitionCapacity(input.count);
+    if (capacity)
         nodes = allocateQuantiles!(WeightedPartition!Mass, allocation)(context, capacity);
-    }
     auto table = Table(Table.State(rows.move, nodes.move, total));
     static if (trimmed)
     {
