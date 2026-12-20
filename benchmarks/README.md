@@ -10,7 +10,7 @@ Use `--function=all` (the default) to run skewness, kurtosis, covariance, and
 correlation. Use `--help` to list options. DMD is also supported with
 `--compiler=dmd`. Use a release build for performance measurements.
 
-Each statistics comparison uses `double` and
+Each unweighted statistics comparison uses `double` and
 `Summation.fast`. Iterations and size default to 10000 and 1000, respectively.
 `--rounds` defaults to 10 measured rounds; `--warmup` defaults to 10 untimed
 iterations once per function before its first measured round. `--iterations`
@@ -34,6 +34,30 @@ at round boundaries. Reproduction therefore requires the same seed, warm-up,
 iteration count, compiler, build and dependency versions. Measured values
 are reproducible under those conditions; elapsed times are not. Bitwise
 agreement across platforms is not promised.
+
+### Weighted statistics
+
+Use `--function=weighted` to compare summation policies for all five weighted
+functions, or select `weightedSum`, `weightedMean`, `weightedVariance`,
+`weightedCovariance`, or `weightedCorrelation` individually.
+
+```sh
+dub run mir-stat:benchmarks --build=release --compiler=ldc2 -- --function=weighted --size=1024 --iterations=50 --rounds=6 --warmup=3 --format=csv
+```
+
+The weighted group requires at least two observations and `--transform=none`.
+`--algorithms=all` runs `pairwise`, `kbn`, and `fast`. The mean uses the
+selected policy for both the numerator and the total weight. Variance,
+covariance, and correlation use the hybrid algorithm. Variance and covariance
+use relative weights and sample normalization.
+
+Inputs are contiguous `double` arrays. The weights repeat 1, 2, 3, 4 and
+the paired observations share a normal component. Each timed result is
+checked against the same operation with precise summation outside the timer.
+Use the same benchmark sources with each library revision when comparing
+performance.
+
+### Unweighted statistics
 
 Select the input transformation independently of the algorithms:
 

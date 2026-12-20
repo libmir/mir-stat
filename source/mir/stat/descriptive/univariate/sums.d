@@ -37,6 +37,51 @@ import mir.math.sum: ResolveSummationType, Summator;
 import mir.ndslice.slice: isConvertibleToSlice;
 import std.traits: isStaticArray;
 
+// Read weights twice only for ordinary numeric storage. Preserve the
+// traversal of computed inputs and multidimensional strided slices.
+package template canSumWeightedProducts(T, U, X, W)
+{
+    import mir.ndslice.slice: Contiguous, isSlice, toSlice;
+    import std.traits: isDynamicArray, isFloatingPoint, isNumeric, isPointer;
+
+    static if (isFloatingPoint!T && isNumeric!U &&
+        (isDynamicArray!X || isSlice!X) && (isDynamicArray!W || isSlice!W))
+    {
+        alias A = typeof(X.init.toSlice);
+        alias B = typeof(W.init.toSlice);
+        enum canSumWeightedProducts = A.N == B.N && A.kind == B.kind &&
+            (A.N == 1 || A.kind == Contiguous) &&
+            isPointer!(typeof(A.init._iterator)) && isPointer!(typeof(B.init._iterator)) &&
+            isNumeric!(typeof(A.init._iterator[0])) && isNumeric!(typeof(B.init._iterator[0]));
+    }
+    else
+        enum canSumWeightedProducts = false;
+}
+
+package T pairwiseWeighted(T, U, bool normalize, X, W)(X values, W weights)
+{
+    import mir.ndslice.slice: toSlice;
+    import mir.ndslice.topology: flattened;
+    import mir.stat.summation: sumOfProducts;
+
+    auto x = values.toSlice;
+    auto w = weights.toSlice;
+    assert(x.shape == w.shape, "Weighted inputs must have matching shapes");
+    auto terms = x.flattened;
+    auto factors = w.flattened;
+    const product = sumOfProducts!(T, Summation.pairwise, U)(terms, factors);
+    static if (normalize)
+    {
+        import mir.stat.internal.summation: pairwiseSum;
+
+        const total = cast(T) pairwiseSum!U(factors);
+        assert(total != 0, "weight must not equal zero");
+        return product / total;
+    }
+    else
+        return product;
+}
+
 /++
 Computes the weighted sum of the input. $(LREF wsum) is a short alias.
 
@@ -83,9 +128,15 @@ template weightedSum(F, Summation summation = Summation.appropriate, G = F)
         import core.lifetime: move;
 
         alias H = typeof(return);
-        ProductSummator!(H, ResolveSummationType!(summation, SliceA, H), G) products;
-        products.put(s.move, w.move);
-        return products.sum;
+        enum mode = ResolveSummationType!(summation, SliceA, H);
+        static if (mode == Summation.pairwise && canSumWeightedProducts!(H, G, SliceA, SliceB))
+            return pairwiseWeighted!(H, G, false)(s, w);
+        else
+        {
+            ProductSummator!(H, mode, G) products;
+            products.put(s.move, w.move);
+            return products.sum;
+        }
     }
 
     /++
@@ -203,6 +254,35 @@ unittest
             assert(wsum!(T, mode)([T.nan, T(8)], [T(0), T(1)]).isNaN);
             assert(wsum!(T, mode)([T.infinity, T(8)], [T(0), T(1)]).isNaN);
         }
+}
+
+// A strided vector with a partial block must convert observations and
+// weights separately before multiplying, just like scalar insertion.
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.dynamic: transposed;
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: universal;
+
+    float[134] data;
+    int[134] weights;
+    auto x = data[].sliced(67, 2).universal.transposed[0];
+    auto w = weights[].sliced(67, 2).universal.transposed[1];
+    ProductSummator!(double, Summation.pairwise, int) reference;
+    foreach (i; 0 .. x.length)
+    {
+        x[i] = i % 3 == 0 ? 0x1p54f : i % 3 == 1 ? 1 : -0x1p54f;
+        w[i] = i % 2 ? 3 : -1;
+        reference.put(x[i], w[i]);
+    }
+    assert(weightedSum!(double, Summation.pairwise, int)(x, w) is reference.sum);
+
+    // Isolate one product in a full block. Multiplication in float would
+    // round down to 50_331_644 before conversion to double.
+    data[] = 0;
+    x[1] = 16_777_215f;
+    assert(weightedSum!(double, Summation.pairwise, int)(x, w) == 50_331_645);
 }
 
 /// If weights are not provided, then behaves like sum

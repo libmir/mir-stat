@@ -2546,12 +2546,21 @@ template weightedMean(F, Summation summation = Summation.appropriate,
         if (isConvertibleToSlice!SliceA && isConvertibleToSlice!SliceB)
     {
         import core.lifetime: move;
+        import mir.stat.descriptive.univariate.sums: canSumWeightedProducts, pairwiseWeighted;
+        import std.traits: isFloatingPoint;
 
         alias H = typeof(return);
-        WMeanAccumulator!(H, ResolveSummationType!(summation, SliceA, H), assumeWeights,
-                          G, ResolveSummationType!(weightsSummation, SliceB, G)) accumulator;
-        accumulator.put(s.move, w.move);
-        return accumulator.wmean;
+        enum mode = ResolveSummationType!(summation, SliceA, H);
+        enum weightMode = ResolveSummationType!(weightsSummation, SliceB, G);
+        static if (mode == Summation.pairwise && canSumWeightedProducts!(H, G, SliceA, SliceB) &&
+            (assumeWeights || (weightMode == Summation.pairwise && isFloatingPoint!G)))
+            return pairwiseWeighted!(H, G, !assumeWeights)(s, w);
+        else
+        {
+            WMeanAccumulator!(H, mode, assumeWeights, G, weightMode) accumulator;
+            accumulator.put(s.move, w.move);
+            return accumulator.wmean;
+        }
     }
 
     /++
@@ -2811,6 +2820,32 @@ unittest
             assert(wmean!(T, mode, AssumeWeights.primary)([T.nan, T(8)], [T(0), T(1)]).isNaN);
             assert(wmean!(T, mode, AssumeWeights.primary)([T.infinity, T(8)], [T(0), T(1)]).isNaN);
         }
+}
+
+// Pairwise summation across the whole matrix gives a total weight of 60.
+// Restarting at each row gives 58, while KBN recovers the exact total of 64.
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+    import mir.stat.descriptive.univariate.sums: weightedSum;
+
+    double[66] x = 0;
+    double[66] w = 1;
+    w[18] = 0x1p54;
+    w[22] = -0x1p54;
+    x[32] = 3;
+    x[65] = 5;
+    auto values = x[].sliced(3, 22);
+    auto weights = w[].sliced(3, 22);
+    assert(weightedSum!(Summation.pairwise)(values, weights) == 8);
+    assert(weightedMean!(Summation.pairwise)(values, weights) == 8.0 / 60);
+    assert(weightedMean!(Summation.pairwise, AssumeWeights.primary, Summation.kbn)(
+        values, weights) == 8.0 / 64);
+    w[] = 0;
+    w[32] = 0.25;
+    w[65] = 0.75;
+    assert(weightedMean!(Summation.pairwise, AssumeWeights.sumToOne)(values, weights) == 4.5);
 }
 
 /// If weights are not provided, then behaves like mean
