@@ -6959,7 +6959,7 @@ private struct WeightedPairAccumulator(T, WeightInterpretation interpretation,
         offset = (leading - (origin - rounded)) + (trailing - rounded);
     }
 
-    private void rescale(T scale)
+    private void rescale(bool trackMoments = true)(T scale)
     {
         if (weightScale == 0) { weightScale = scale; return; }
         if (scale <= weightScale) return;
@@ -6969,7 +6969,8 @@ private struct WeightedPairAccumulator(T, WeightInterpretation interpretation,
         weightedScaleSum(weightSquares, ratio);
         weightedScaleSum(weightPairs, ratio);
         weightedScaleSum(weightPairs, ratio);
-        moments.scaleWeight(ratio);
+        static if (trackMoments)
+            moments.scaleWeight(ratio);
         weightScale = scale;
     }
 
@@ -7000,7 +7001,7 @@ private struct WeightedPairAccumulator(T, WeightInterpretation interpretation,
                 "weighted moments: frequencies must be whole counts with an exactly representable total");
             frequency += raw;
         }
-        rescale(weight);
+        rescale!trackMoments(weight);
         const a = cast(T) mass.sum, b = weight / weightScale;
         mass.put(b); weightSquares.put(b * b); weightPairs.put(a * b);
         if (positiveCount == 0) { originLeft = vx; originRight = vy; }
@@ -7012,8 +7013,16 @@ private struct WeightedPairAccumulator(T, WeightInterpretation interpretation,
             // Divide the larger mass first so a tiny smaller mass survives.
             static if (trackMoments)
                 moments.put(dx, dy, a < b ? (b / total) * a : (a / total) * b);
-            shiftMean(originLeft, offsetLeft, dx * (b / total));
-            shiftMean(originRight, offsetRight, dy * (b / total));
+            // Shift from the heavier side. If b / total rounds to one,
+            // adding the full deltas can erase the incoming values.
+            if (b > a)
+            {
+                originLeft = vx; originRight = vy;
+                offsetLeft = offsetRight = 0;
+            }
+            const fraction = (b > a ? -a : b) / total;
+            shiftMean(originLeft, offsetLeft, dx * fraction);
+            shiftMean(originRight, offsetRight, dy * fraction);
         }
         ++positiveCount;
     }
@@ -7126,8 +7135,15 @@ private struct WeightedPairAccumulator(T, WeightInterpretation interpretation,
             const total = cast(T) mass.sum;
             // Divide the larger mass first so a tiny smaller mass survives.
             moments.put(dx, dy, a < b ? (b / total) * a : (a / total) * b);
-            shiftMean(originLeft, offsetLeft, dx * (b / total));
-            shiftMean(originRight, offsetRight, dy * (b / total));
+            // Retain the heavier accumulator's trailing corrections too.
+            if (b > a)
+            {
+                originLeft = other.originLeft; originRight = other.originRight;
+                offsetLeft = other.offsetLeft; offsetRight = other.offsetRight;
+            }
+            const fraction = (b > a ? -a : b) / total;
+            shiftMean(originLeft, offsetLeft, dx * fraction);
+            shiftMean(originRight, offsetRight, dy * fraction);
         }
         positiveCount += other.positiveCount;
     }
@@ -7606,6 +7622,52 @@ unittest
     const corr = weightedCorrelation!(CorrelationAlgo.hybrid, Summation.fast)(x[], y[], w[]);
     assert(cov.approxEqual(-736.0f / w[$ - 1], 8 * float.epsilon, 0.0f));
     assert(corr.approxEqual(-736.0f / 1636, 8 * float.epsilon, 0.0f));
+}
+
+// A dominant pair can disappear in the subtraction from a distant origin.
+version(mir_stat_test)
+@safe pure nothrow @nogc
+unittest
+{
+    import std.meta: AliasSeq;
+    import mir.math.common: approxEqual;
+    static foreach (T; AliasSeq!(float, double))
+    {{
+        enum T far = is(T == float) ? 0x1p26 : 0x1p55;
+        enum T heavy = is(T == float) ? 0x1p82 : 0x1p172;
+        T[3] x = [far, far, 1], y = [-2 * far, -2 * far, -2], w = [1, 1, heavy];
+        // y = -2x, and only the two unit weights contribute at this precision.
+        enum T expected = -4 * far * far / heavy;
+        assert(weightedCovariance(x[], y[], w[], true).approxEqual(expected, 8 * T.epsilon, T(0)));
+        assert(weightedCorrelation(x[], y[], w[]).approxEqual(T(-1), 8 * T.epsilon, T(0)));
+        foreach (merge; [false, true])
+        {
+            WCorrelationAccumulator!T a, b;
+            a.put(far, -2 * far, 1);
+            if (merge)
+            {
+                b.put(1, -2, heavy);
+                a.put(b);
+            }
+            else
+                a.put(1, -2, heavy);
+            assert(a.meanLeft == 1 && a.meanRight == -2);
+            a.put(1, -2, heavy);
+            assert(a.covariance.approxEqual(expected / 4, 8 * T.epsilon, T(0)));
+            assert(a.correlation.approxEqual(T(-1), 8 * T.epsilon, T(0)));
+        }
+
+        // The heavier means lie halfway between adjacent values. Both
+        // trailing corrections must survive the merge, with opposite signs.
+        enum T base = 2 / T.epsilon;
+        WCorrelationAccumulator!T lighter, heavier;
+        lighter.put(base + 2, -base - 2, 1);
+        heavier.put(base, -base, 1);
+        heavier.put(base + 2, -base - 2, 1);
+        lighter.put(heavier);
+        assert(lighter.meanLeft == base + 2);
+        assert(lighter.meanRight == -base - 2);
+    }}
 }
 
 // Each array may have different strides, and nested forward ranges are replayed.
