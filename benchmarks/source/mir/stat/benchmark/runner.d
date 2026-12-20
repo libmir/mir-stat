@@ -8,7 +8,7 @@ Copyright: 2026 Mir Stat Authors.
 
 module mir.stat.benchmark.runner;
 
-import mir.stat.benchmark.cases: functionNames, validateFunction, runFunction, Transform, parseAlgorithms;
+import mir.stat.benchmark.cases: functionNames, weightedNames, validateFunction, runFunction, Transform, parseAlgorithms;
 
 int main(string[] args)
 {
@@ -35,7 +35,7 @@ int main(string[] args)
             "transform", "none (default), center, or standardize (sample z-scores)", &transformName,
             "algorithms", "Comma-separated algorithm names, or all (default)", &algorithmList,
             "seed", "Random seed (default 5489)", &seed,
-            "function", "all (statistics), linearAlgebra, skewness, kurtosis, covariance, correlation, covarianceMatrix, correlationMatrix, triangularLeft, triangularRight, quadratic, mahalanobis, quadraticBatch, mahalanobisBatch, multivariateNormal, symmetricVector, symmetricLeft, symmetricRight, symmetricColumn, symmetricRow, crossprod, or tcrossprod", &selected,
+            "function", "all (unweighted statistics), weighted, weightedSum, weightedMean, weightedVariance, weightedCovariance, weightedCorrelation, linearAlgebra, skewness, kurtosis, covariance, correlation, covarianceMatrix, correlationMatrix, triangularLeft, triangularRight, quadratic, mahalanobis, quadraticBatch, mahalanobisBatch, multivariateNormal, symmetricVector, symmetricLeft, symmetricRight, symmetricColumn, symmetricRow, crossprod, or tcrossprod", &selected,
             "columns", "Observation count for covarianceMatrix, correlationMatrix or multivariateNormal (default 32)", &columnCount,
             "layout", "rowMajor (default) or transposed; linear algebra only", &layout,
             "iterations", "Iterations per algorithm per round (statistics: 10000; algebra: 20)", &iterations,
@@ -61,7 +61,8 @@ int main(string[] args)
             selected == "covarianceMatrix" || selected == "correlationMatrix",
             "--columns applies only to covarianceMatrix, correlationMatrix or multivariateNormal");
         const columns = columnCount is null ? 32 : columnCount.to!size_t;
-        auto names = selected == "all" ? functionNames[] : selected == "linearAlgebra" ? algebraNames[] : [selected];
+        auto names = selected == "all" ? functionNames[] : selected == "weighted" ? weightedNames[]
+            : selected == "linearAlgebra" ? algebraNames[] : [selected];
         // Validate the whole request before starting any benchmark.
         foreach (name; names)
             if (algebra) validateAlgebra(name, iterations, size, transform, algorithms, rounds);

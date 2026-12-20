@@ -20,6 +20,10 @@ package(mir.stat):
 
 enum functionNames = ["skewness", "kurtosis", "covariance", "correlation"];
 
+enum weightedNames = ["weightedSum", "weightedMean", "weightedVariance",
+    "weightedCovariance", "weightedCorrelation"];
+private alias policies = AliasSeq!(Summation.pairwise, Summation.kbn, Summation.fast);
+
 enum Transform { none, center, standardize }
 
 // An empty selection represents all applicable algorithms.
@@ -61,6 +65,14 @@ private string[] algorithmNames(Choices)() @safe pure
 
 private string[] availableAlgorithms(string name) @safe pure
 {
+    import std.algorithm: canFind;
+    if (weightedNames.canFind(name))
+    {
+        string[] names;
+        static foreach (policy; policies)
+            names ~= __traits(identifier, policy);
+        return names;
+    }
     switch (name)
     {
     case "skewness": return algorithmNames!SkewnessAlgo;
@@ -86,7 +98,9 @@ void validateFunction(string name, size_t iterations, size_t size, Transform tra
 {
     import std.algorithm: canFind;
     import std.exception: enforce;
-    enforce(functionNames.canFind(name), "Unknown benchmark function: " ~ name);
+    const weighted = weightedNames.canFind(name);
+    enforce(!weighted || transform == Transform.none, "Weighted benchmarks require --transform=none");
+    enforce(weighted || functionNames.canFind(name), "Unknown benchmark function: " ~ name);
     enforce(transform == Transform.none || transform == Transform.center ||
         transform == Transform.standardize, "Unknown transform");
     enforce(rounds > 0, "Benchmark needs at least one measured round");
@@ -106,6 +120,9 @@ void validateFunction(string name, size_t iterations, size_t size, Transform tra
 Result[] runFunction(string name, size_t iterations, size_t size, ulong seed = 5489, Transform transform = Transform.none, string[] selected = null, size_t rounds = 1, size_t warmup = 0)
 {
     validateFunction(name, iterations, size, transform, selected, rounds, warmup);
+    static foreach (statistic; weightedNames)
+        if (name == statistic)
+            return measureWeighted!statistic(iterations, size, seed, selected, rounds, warmup);
     switch (name)
     {
     case "skewness": return measureInput!(skewness, SkewnessAlgo)(name, iterations, size, seed, transform, selected, rounds, warmup);
@@ -113,6 +130,107 @@ Result[] runFunction(string name, size_t iterations, size_t size, ulong seed = 5
     case "covariance": return measureInput!(covariance, CovarianceAlgo)(name, iterations, size, seed, transform, selected, rounds, warmup);
     case "correlation": return measureInput!(correlation, CorrelationAlgo)(name, iterations, size, seed, transform, selected, rounds, warmup);
     default: assert(0);
+    }
+}
+
+private double weightedCase(string name, Summation mode)(const(double)[] x, const(double)[] y, const(double)[] w)
+{
+    import mir.stat.descriptive.univariate: weightedSum, weightedMean, weightedVariance,
+        AssumeWeights, VarianceAlgo, WeightInterpretation;
+    import mir.stat.descriptive.multivariate: weightedCovariance, weightedCorrelation;
+
+    static if (name == "weightedSum")
+        return weightedSum!mode(x, w);
+    else static if (name == "weightedMean")
+        return weightedMean!(mode, AssumeWeights.primary, mode)(x, w);
+    else static if (name == "weightedVariance")
+        return weightedVariance!(WeightInterpretation.relative, VarianceAlgo.hybrid, mode)(x, w);
+    else static if (name == "weightedCovariance")
+        return weightedCovariance!(WeightInterpretation.relative, CovarianceAlgo.hybrid, mode)(x, y, w);
+    else static if (name == "weightedCorrelation")
+        return weightedCorrelation!(CorrelationAlgo.hybrid, mode)(x, y, w);
+    else
+        static assert(false, "Unknown weighted statistic");
+}
+
+private Result[] measureWeighted(string name)(size_t iterations, size_t size, ulong seed,
+    string[] selected, size_t rounds, size_t warmup)
+{
+    import mir.random.engine.mersenne_twister: Mt19937_64;
+    import mir.random.variable: NormalVariable;
+    import std.algorithm: canFind, count;
+    import std.meta: staticMap;
+
+    alias operation(Summation mode) = weightedCase!(name, mode);
+    alias functions = staticMap!(operation, policies);
+    bool[policies.length] enabled;
+    string[policies.length] labels;
+    string[policies.length] checks;
+    static foreach (i, policy; policies)
+    {
+        labels[i] = __traits(identifier, policy);
+        checks[i] = name ~ "/" ~ labels[i];
+        enabled[i] = !selected.length || selected.canFind(labels[i]);
+    }
+
+    auto x = new double[size];
+    auto y = new double[size];
+    auto w = new double[size];
+    auto generator = Mt19937_64(seed);
+    auto normal = NormalVariable!double(0, 1);
+    double reference;
+    void prepare()
+    {
+        foreach (i; 0 .. size)
+        {
+            x[i] = 2 + 2 * normal(generator);
+            y[i] = -1 + 0.5 * (x[i] - 2) + 3 * normal(generator);
+            w[i] = 1 + i % 4;
+        }
+        reference = weightedCase!(name, Summation.precise)(x, y, w);
+    }
+    void check(size_t index, double value)
+    {
+        checkResult(checks[index], value, reference);
+    }
+
+    auto active = enabled[].count(true);
+    Result[] results;
+    foreach (round; 0 .. rounds)
+    {
+        double[policies.length] values;
+        auto first = round % active;
+        auto schedule = BenchmarkSchedule(round == 0 ? warmup : 0, first);
+        auto times = benchmarkPrepared!functions(iterations, values, enabled, schedule,
+            &prepare, &check, x, y, w);
+        size_t ordinal;
+        foreach (i, label; labels)
+            if (enabled[i])
+            {
+                auto position = (ordinal + active - first) % active + 1;
+                results ~= Result(name, label, values[i], times[i], Transform.none, round + 1, position);
+                ++ordinal;
+            }
+    }
+    return results;
+}
+
+@system unittest
+{
+    import std.exception: assertThrown;
+
+    foreach (name; weightedNames)
+    {
+        auto results = runFunction(name, 2, 33, 5489, Transform.none, null, 2, 1);
+        assert(results.length == 6);
+        assert(results[0].algorithm == "pairwise" && results[0].position == 1);
+        assert(results[1].algorithm == "kbn" && results[1].position == 2);
+        assert(results[2].algorithm == "fast" && results[2].position == 3);
+        assert(results[4].round == 2 && results[4].position == 1);
+        auto single = runFunction(name, 2, 33, 5489, Transform.none, ["pairwise"], 2, 1);
+        assert(single.length == 2 && single[1].value == results[3].value);
+        assertThrown!Exception(runFunction(name, 1, 32, 5489, Transform.center));
+        assertThrown!Exception(runFunction(name, 1, 32, 5489, Transform.none, ["online"]));
     }
 }
 
