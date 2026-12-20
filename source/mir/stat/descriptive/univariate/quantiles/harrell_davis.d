@@ -2,7 +2,7 @@
 module mir.stat.descriptive.univariate.quantiles.harrell_davis;
 
 import mir.stat.descriptive.univariate.quantiles.common;
-
+import mir.stat.distribution.internal.beta_large_shape : BetaShapeSeries, useLargeShapeBeta;
 import mir.math.sum: Summation, Summator;
 
 // Offsets from p avoid rounding a narrow frequency window to absolute
@@ -157,10 +157,21 @@ private struct TrimmedHDMedianEdge
 // Use the smaller independently accumulated mass as the beta argument. Even
 // an independently summed prefix or suffix can round to one: evaluating at
 // that rounded endpoint would discard the opposite, still-representable mass.
-private real weightedBetaBoundary(real mass, real complement, real a, real b)
+private real weightedBetaBoundary(Series)(real mass, real complement, real a, real b,
+    auto ref Series series)
     @safe pure nothrow @nogc
 {
     import mir.stat.distribution.beta: betaCDF, betaCCDF;
+    static if (is(Series == BetaShapeSeries))
+    {
+        if (useLargeShapeBeta(a, b))
+        {
+            import mir.stat.distribution.internal.beta_large_shape : betaLargeShapeTailAt;
+            const tail = mass > 0.5L ? betaLargeShapeTailAt!true(complement, b, a, series)
+                                     : betaLargeShapeTailAt!false(mass, a, b, series);
+            if (tail >= 0 && tail <= 1) return tail;
+        }
+    }
     return mass > 0.5L ? betaCCDF(complement, b, a) : betaCDF(mass, a, b);
 }
 
@@ -455,9 +466,11 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
     }
     static if (trimmed)
         const edge = TrimmedHDMedianEdge.prepare(probability, effectiveSize, total, squares);
+    static if (trimmed && !midpointWeights)
+        BetaShapeSeries cache;
+    else enum cache = null;
     static if (frequency)
     {
-        import mir.stat.distribution.internal.beta_large_shape : useLargeShapeBeta;
         const bothShapesLarge = useLargeShapeBeta(a, b);
         static if (trimmed)
         {
@@ -503,10 +516,10 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
                 if (lower <= -probability) return upper ? 1 : 0;
                 if (lower >= 1 - probability) return upper ? 0 : 1;
                 return betaTailAtDisplacement!upper(probability + lower, a, b,
-                    -(effectiveSize + 1) * lower);
+                    -(effectiveSize + 1) * lower, cache);
             }
-        static if (upper) return weightedBetaBoundary(suffix, lower, b, a);
-        else return weightedBetaBoundary(lower, suffix, a, b);
+        static if (upper) return weightedBetaBoundary(suffix, lower, b, a, cache);
+        else return weightedBetaBoundary(lower, suffix, a, b, cache);
     }
     Summator!(real, Summation.kahan) coefficients, estimate;
     size_t first = 0, end = workspace.length;
@@ -751,6 +764,11 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
         coefficients.put(coefficient);
         estimate.put(coefficient * (valueAt(i) / scale));
     }
+    version (mir_stat_test)
+    {
+        static if (__traits(hasMember, Workspace, "expectedSeriesBuilds"))
+            assert(cache.preparations == workspace.expectedSeriesBuilds);
+    }
     assert(coefficients.sum > 0, "weightedQuantile: invalid Harrell-Davis coefficients");
     auto normalized = estimate.sum / coefficients.sum;
     const low = valueAt(lowIndex) / scale, high = valueAt(highIndex) / scale;
@@ -788,6 +806,41 @@ version(mir_stat_test)
         const expected = weightedHarrellDavisAt!(real, true, true)(grouped[], p, n, n);
         const actual = weightedHarrellDavisAt!(real, true, true)(Rows(step), p, n, n);
         assert(fabs(actual - expected) < 1e-12L);
+    }
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.math : fabs;
+
+    // Unit rows with a step 64 ranks above the target. Independently
+    // integrate the beta density on each side of the step in the
+    // equal-endpoint-density window using 65 decimal digits.
+    enum n = 262_144;
+    struct Row { double value; ulong cumulative, upper; }
+    static struct Rows
+    {
+        size_t step, expectedSeriesBuilds;
+        enum length = n;
+        size_t opDollar() const { return length; }
+        Row opIndex(size_t i) const { return Row(i < step ? 0 : 1, i + 1, n - i); }
+    }
+    const real[3] expected = [0.353713872182337468809611184394013692L,
+                              0.355415542040125656812930392093239504L,
+                              0.354511360830498739857451332183077757L];
+    foreach (i, reference; expected)
+    {
+        const rank = (i + 3) * (n / 8);
+        const p = cast(real)rank / n;
+        // Exercise both mass coordinates and the count-offset path.
+        static foreach (frequency; [false, true])
+        {{
+            // Reflection changes the ordered shapes only away from the median.
+            auto rows = Rows(rank + 64, p == 0.5L ? 1 : 2);
+            const actual = weightedHarrellDavisAt!(real, true, frequency)(rows, p, n, n);
+            assert(fabs(actual - reference) < 2e-12L);
+        }}
     }
 }
 

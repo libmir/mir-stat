@@ -16,14 +16,68 @@ private @safe pure nothrow @nogc real betaDevianceRatio(real u)
     return -2 * remainder / (u * u);
 }
 
+// The central expansion depends on the ordered shapes, not the boundary.
+// Reflection can exchange a and b during a sequence of tail evaluations.
+package(mir.stat) struct BetaShapeSeries
+{
+    version (mir_stat_test) size_t preparations;
+
+private:
+    // With the smaller shape >= 2^16 and |v| <= 10, retain through t^18.
+    enum degree = 18;
+    real[degree + 1] h;
+    real normalization;
+    real alpha = 0, beta = 0;
+
+    void prepare(real a, real b, real c, real d) @safe pure nothrow @nogc
+    {
+        if (alpha == a && beta == b) return;
+        version (mir_stat_test) ++preparations;
+        alpha = a;
+        beta = b;
+
+        // In the t coordinate the beta density is proportional to exp(-t^2/2)*h,
+        // with h=t/v. Differentiating the defining logarithms gives
+        // t*h' = h - h^3 - c*t*h^2 + d*t^2*h. Equate powers of t with h(0)=1.
+        real[degree + 1] square = 0;
+        h[0] = square[0] = 1;
+        normalization = 1;
+        real fullEvenMoment = 1;
+        foreach (j; 1 .. degree + 1)
+        {
+            real pairs = 0, triples = 0;
+            foreach (i; 1 .. j)
+            {
+                pairs += h[i] * h[j - i];
+                triples += h[i] * square[j - i];
+            }
+            h[j] = ((j > 1 ? d * h[j - 2] : 0) - c * square[j - 1]
+                - pairs - triples) / (j + 2);
+            square[j] = 2 * h[j] + pairs;
+            if (!(j & 1))
+            {
+                fullEvenMoment *= j - 1;
+                normalization += h[j] * fullEvenMoment;
+            }
+        }
+    }
+}
+
+private real betaLargeShapeCDF(real a, real b, real lambda)
+    @safe pure nothrow @nogc
+{
+    BetaShapeSeries series;
+    return betaLargeShapeCDF(a, b, lambda, series);
+}
+
 // Lower beta tail near the mean for two large finite shapes. The caller supplies
 // lambda = a - (a+b)*x, evaluated in the precision of the original coordinates.
 // Reflection exchanges a and b for a query on the other side of the mean.
 //
 // Use the signed likelihood coordinate t of DLMF 8.18.9-10 (Temme).
-// The coefficient recurrence below follows directly from the beta density.
+// BetaShapeSeries computes the coefficients from the beta density.
 // See https://dlmf.nist.gov/8.18.ii .
-private real betaLargeShapeCDF(real a, real b, real lambda)
+private real betaLargeShapeCDF(real a, real b, real lambda, ref BetaShapeSeries series)
     @safe pure nothrow @nogc
 {
     import std.math : sqrt, exp, PI;
@@ -47,47 +101,26 @@ private real betaLargeShapeCDF(real a, real b, real lambda)
     const gaussian = erfc(-t / sqrt(2.0L)) / 2;
     const density = exp(-t * t / 2) / sqrt(2.0L * PI);
 
-    // In the t coordinate the beta density is proportional to exp(-t^2/2)*h,
-    // with h=t/v. Differentiating the defining logarithms gives
-    // t*h' = h - h^3 - c*t*h^2 + d*t^2*h. Equate powers of t with h(0)=1.
-    const c = (complement - mean) / massScale;
-    const d = (1 / large) / (1 + ratio);
-    // With the smaller shape >= 2^16 and |v| <= 10, retain through t^18.
-    enum degree = 18;
-    real[degree + 1] h = 0, square = 0;
-    h[0] = square[0] = 1;
-    real integral = gaussian, normalization = 1;
-    real evenMoment = gaussian, oddMoment = -density, fullEvenMoment = 1;
+    series.prepare(a, b, (complement - mean) / massScale, (1 / large) / (1 + ratio));
+    real integral = gaussian, evenMoment = gaussian, oddMoment = -density;
     real boundary = density;
-    foreach (j; 1 .. degree + 1)
+    foreach (j; 1 .. BetaShapeSeries.degree + 1)
     {
-        real pairs = 0, triples = 0;
-        foreach (i; 1 .. j)
-        {
-            pairs += h[i] * h[j - i];
-            triples += h[i] * square[j - i];
-        }
-        h[j] = ((j > 1 ? d * h[j - 2] : 0) - c * square[j - 1]
-            - pairs - triples) / (j + 2);
-        square[j] = 2 * h[j] + pairs;
-
         // Integrate the Taylor terms against the Gaussian. Integration by
         // parts gives M_j=(j-1)*M_(j-2)-t^(j-1)*density for the lower tail.
         if (j & 1)
         {
             if (j > 1) oddMoment = (j - 1) * oddMoment - boundary;
-            integral += h[j] * oddMoment;
+            integral += series.h[j] * oddMoment;
         }
         else
         {
             evenMoment = (j - 1) * evenMoment - boundary;
-            fullEvenMoment *= j - 1;
-            integral += h[j] * evenMoment;
-            normalization += h[j] * fullEvenMoment;
+            integral += series.h[j] * evenMoment;
         }
         boundary *= t;
     }
-    return integral / normalization;
+    return integral / series.normalization;
 }
 
 version(mir_stat_test)
@@ -286,7 +319,8 @@ version (mir_stat_test)
 
 // Evaluate the tail on the same side of the mean as x. Take its complement
 // only when the caller requested the other side.
-private real betaLargeShapeTailAt(bool upper)(real x, real a, real b)
+package(mir.stat) real betaLargeShapeTailAt(bool upper, Series = typeof(null))(real x, real a, real b,
+    auto ref Series series = Series.init)
     @safe pure nothrow @nogc
 {
     import std.math : frexp, ldexp;
@@ -299,11 +333,12 @@ private real betaLargeShapeTailAt(bool upper)(real x, real a, real b)
     const scaled = betaScaledDisplacement(x, ldexp(a, -exponent), ldexp(b, -exponent));
     // LDC 1.43 can turn an exact zero into a nonzero value in ldexp (ldc-developers/ldc#5302).
     const displacement = scaled == 0 ? 0.0L : ldexp(scaled, exponent);
-    return betaTailAtDisplacement!upper(x, a, b, displacement);
+    return betaTailAtDisplacement!upper(x, a, b, displacement, series);
 }
 
 // The caller can supply a more accurate a - (a+b)*x from count coordinates.
-package(mir.stat) real betaTailAtDisplacement(bool upper)(real x, real a, real b, real displacement)
+package(mir.stat) real betaTailAtDisplacement(bool upper, Series = typeof(null))(real x, real a, real b,
+    real displacement, auto ref Series series = Series.init)
     @safe pure nothrow @nogc
 {
     import std.math : sqrt;
@@ -319,10 +354,44 @@ package(mir.stat) real betaTailAtDisplacement(bool upper)(real x, real a, real b
     }
     const lambda = reflect ? -displacement : displacement;
     const scale = sqrt(small / (1 + small / large));
-    const tail = small < betaLargeShapeMinimum ? betaMixedShapeCDF(x, a, b, lambda, scale)
-        : lambda / scale <= 10 ? betaLargeShapeCDF(a, b, lambda)
-        : betaLargeShapeOuterCDF(x, a, b, lambda);
+    real tail;
+    if (small < betaLargeShapeMinimum)
+        tail = betaMixedShapeCDF(x, a, b, lambda, scale);
+    else if (lambda / scale <= 10)
+    {
+        static if (is(Series == BetaShapeSeries))
+            tail = betaLargeShapeCDF(a, b, lambda, series);
+        else
+            tail = betaLargeShapeCDF(a, b, lambda);
+    }
+    else
+        tail = betaLargeShapeOuterCDF(x, a, b, lambda);
     return upper == reflect ? tail : 1 - tail;
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.math : nextDown, nextUp, sqrt;
+
+    // The first shape is exactly at the large-shape threshold. Cross the
+    // mean in both directions and visit both sides of the outer-tail switch.
+    enum a = 65_536.0L, b = 196_608.0L;
+    const limit = 10 * sqrt(a / (1 + a / b));
+    BetaShapeSeries series;
+    foreach (delta; [nextUp(limit), nextDown(limit), 2.0L, 1.0L, 0.0L,
+                     -1.0L, -2.0L, -nextDown(limit), -nextUp(limit), 1.0L])
+    {
+        const x = (a - delta) / (a + b);
+        static foreach (upper; [false, true])
+        {{
+            const expected = betaTailAtDisplacement!upper(x, a, b, delta);
+            assert(betaTailAtDisplacement!upper(x, a, b, delta, series) is expected);
+        }}
+    }
+    // Prepare once, once after reflection, and once on returning.
+    assert(series.preparations == 3);
+    assert(series.alpha == a && series.beta == b);
 }
 
 // Round the complement once to the requested result type. At a midpoint
