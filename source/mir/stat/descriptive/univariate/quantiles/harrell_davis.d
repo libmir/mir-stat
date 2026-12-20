@@ -509,6 +509,9 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
     }
     real tail(bool upper)(real lower, real suffix)
     {
+        version (mir_stat_test)
+            static if (__traits(hasMember, Workspace, "evaluatedTail"))
+                workspace.evaluatedTail = true;
         static if (frequency)
             if (useOffsets)
             {
@@ -673,9 +676,35 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
             return mass < 0 ? 0 : mass;
         }
     }
+    static if (!trimmed)
+    {
+        import mir.stat.distribution.internal.beta_large_shape : useLargeShapeBetaTail;
+        import std.math : sqrt;
+
+        // For displacement d = (n+1)*|x-p| and m = min(a,b), the beta
+        // deviance is at least d²/(2*(m+d)). Beyond 160*(160+sqrt(m))
+        // this exceeds 12800, so even a binary128 tail rounds to zero.
+        // On [0,1] a mixed-shape grid cell spans at most 256*epsilon.
+        // Reserve four such widths so even the farther interpolation
+        // endpoint stays outside the bound after coordinate rounding.
+        // A radius of two disables the shortcut outside these beta kernels.
+        enum k = 160.0L;
+        const radius = useLargeShapeBetaTail(a, b) ?
+            k * (k + sqrt(a < b ? a : b)) / (effectiveSize + 1) + 4 * 256 * real.epsilon : 2.0L;
+        const center = useOffsets ? 0.0L : probability;
+        const opposite = useOffsets ? 0.0L : 1 - probability;
+        const leftLimit = center - radius, rightLimit = center + radius;
+        const suffixLow = opposite - radius, suffixHigh = opposite + radius;
+    }
     Boundary previous = Boundary(0, false);
     Boundary boundary(real x, real suffix, bool alreadyUpper)
     {
+        static if (!trimmed)
+        {
+            // The prefix and suffix can have independent rounding errors.
+            if (x < leftLimit && suffix > suffixHigh) return Boundary(0, false);
+            if (x > rightLimit && suffix < suffixLow) return Boundary(0, true);
+        }
         static if (midpointWeights)
         {
             if (useOffsets ? x <= 0 : x <= probability)
@@ -766,6 +795,8 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
     }
     version (mir_stat_test)
     {
+        static if (__traits(hasMember, Workspace, "evaluatedTail"))
+            assert(workspace.evaluatedTail == workspace.expectEvaluation);
         static if (__traits(hasMember, Workspace, "expectedSeriesBuilds"))
             assert(cache.preparations == workspace.expectedSeriesBuilds);
     }
@@ -775,6 +806,76 @@ package F weightedHarrellDavisAt(F, bool trimmed, bool frequency = false, bool m
     if (normalized < low) normalized = low;
     if (normalized > high) normalized = high;
     return finish(normalized * scale);
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.distribution.beta : betaCCDF;
+    import std.math : fabs;
+
+    // The outer boundaries at 1/8 and 7/8 underflow. A step ten standard
+    // deviations from the center still contributes through a tiny tail.
+    enum n = 262_144;
+    enum step = n / 2 + 10 * 256;
+    struct Row { real value; ulong cumulative, upper; }
+    const shape = (n + 1) / 2.0L;
+    const expected = 1e100L * betaCCDF(cast(real)step / n, shape, shape);
+    assert(expected > 1e76L);
+    foreach (reflect; [false, true])
+    {
+        const rank = reflect ? n - step : step;
+        const low = reflect ? -1e100L : 0.0L;
+        const high = reflect ? 0.0L : 1e100L;
+        const Row[4] rows = [Row(low, n / 8, n), Row(low, rank, 7 * n / 8),
+            Row(high, 7 * n / 8, n - rank), Row(high, n, n / 8)];
+        static foreach (frequency; [false, true])
+            static foreach (midpoint; [false, true])
+            {{
+                const actual = weightedHarrellDavisAt!(real, false, frequency, midpoint)(
+                    rows[], 0.5L, n, n);
+                assert(fabs(actual / expected - (reflect ? -1 : 1)) < 1e-12L);
+            }}
+    }
+}
+
+version (mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.math : nextDown, nextUp;
+
+    // Both sides of the cutoff already round to zero. Track the beta call
+    // at the sole interior boundary to distinguish evaluation from skipping.
+    struct Row { real value, cumulative, upper; }
+    static struct Rows
+    {
+        Row[2] data;
+        alias data this;
+        bool expectEvaluation, evaluatedTail;
+    }
+    // Mixed shapes 16384 and 245760 give an exact unpadded radius of
+    // 160*(160+128)/262144 = 45/256. Reflect to exercise both tails.
+    enum n = 262_143;
+    enum p = 1.0L / 16;
+    const x = p + 45.0L / 256 + 1024 * real.epsilon;
+    const y = 1 - x;
+    foreach (reflect; [false, true])
+    {
+        void check(real prefix, real suffix, bool evaluate)
+        {
+            Rows rows;
+            rows.expectEvaluation = evaluate;
+            rows.data[0] = Row(reflect ? -1 : 0, reflect ? suffix : prefix, 1);
+            rows.data[1] = Row(reflect ? 0 : 1, 1, reflect ? prefix : suffix);
+            const actual = weightedHarrellDavisAt!(real, false)(rows, reflect ? 1 - p : p, n, n);
+            assert(actual == 0);
+        }
+        check(nextDown(x), nextUp(y), true);
+        check(x, y, true);
+        check(nextUp(x), y, true);
+        check(x, nextDown(y), true);
+        check(nextUp(x), nextDown(y), false);
+    }
 }
 
 version(mir_stat_test)
