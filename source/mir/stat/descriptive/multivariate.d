@@ -7589,6 +7589,25 @@ unittest
     }
 }
 
+// A dominant final weight must not erase the cross product or either spread.
+version(mir_stat_test)
+@safe pure nothrow @nogc
+unittest
+{
+    import mir.math.common: approxEqual;
+    float[6] x = [3, 18, 1, 3, 18, 17];
+    float[6] y = [-18, -3, -1, -3, -18, -17];
+    float[6] w = [4, 4, 1, 3, 4, 1e30f];
+    // At float precision the means are 17 and -17. Swapping the first two
+    // equally weighted values and negating preserves the sum of squares
+    // (1636) and gives a weighted centered cross product of -736.
+    const cov = weightedCovariance!(WeightInterpretation.relative,
+        CovarianceAlgo.hybrid, Summation.fast)(x[], y[], w[], true);
+    const corr = weightedCorrelation!(CorrelationAlgo.hybrid, Summation.fast)(x[], y[], w[]);
+    assert(cov.approxEqual(-736.0f / w[$ - 1], 8 * float.epsilon, 0.0f));
+    assert(corr.approxEqual(-736.0f / 1636, 8 * float.epsilon, 0.0f));
+}
+
 // Each array may have different strides, and nested forward ranges are replayed.
 version(mir_stat_test)
 @safe pure nothrow
