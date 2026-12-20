@@ -3054,7 +3054,7 @@ public import mir.stat.descriptive.weighting: WeightInterpretation;
 // Save forward ranges at every nesting level; single-pass ranges are consumed.
 private import mir.primitives: DeepElementType;
 
-private void weightedVarianceEach(Sink, X, W)(ref Sink sink, scope X x, scope W w)
+private void weightedVarianceEach(bool meanOnly = false, Sink, X, W)(ref Sink sink, scope X x, scope W w)
 {
     import mir.ndslice.slice: toSlice;
     import std.traits: isStaticArray;
@@ -3062,9 +3062,9 @@ private void weightedVarianceEach(Sink, X, W)(ref Sink sink, scope X x, scope W 
     // Index static arrays directly: slicing a scope array containing pointers
     // prevents @safe inference under DIP1000.
     static if (isConvertibleToSlice!X && !isSlice!X && !isStaticArray!X)
-        weightedVarianceEach(sink, x.toSlice, w);
+        weightedVarianceEach!meanOnly(sink, x.toSlice, w);
     else static if (isConvertibleToSlice!W && !isSlice!W && !isStaticArray!W)
-        weightedVarianceEach(sink, x, w.toSlice);
+        weightedVarianceEach!meanOnly(sink, x, w.toSlice);
     else static if ((isStaticArray!X || isSlice!X) && (isStaticArray!W || isSlice!W))
     {
         static if (isSlice!X && isSlice!W)
@@ -3075,7 +3075,7 @@ private void weightedVarianceEach(Sink, X, W)(ref Sink sink, scope X x, scope W 
         else
             assert(x.length == w.length, "weighted variance: lengths must match");
         foreach (i; 0 .. x.length)
-            weightedVarianceEach(sink, x[i], w[i]);
+            weightedVarianceEach!meanOnly(sink, x[i], w[i]);
     }
     else static if (isStaticArray!X && isInputRange!W)
     {
@@ -3083,7 +3083,7 @@ private void weightedVarianceEach(Sink, X, W)(ref Sink sink, scope X x, scope W 
         foreach (i; 0 .. x.length)
         {
             assert(!w.empty, "weighted variance: lengths must match");
-            weightedVarianceEach(sink, x[i], w.front);
+            weightedVarianceEach!meanOnly(sink, x[i], w.front);
             w.popFront;
         }
         assert(w.empty, "weighted variance: lengths must match");
@@ -3094,7 +3094,7 @@ private void weightedVarianceEach(Sink, X, W)(ref Sink sink, scope X x, scope W 
         foreach (i; 0 .. w.length)
         {
             assert(!x.empty, "weighted variance: lengths must match");
-            weightedVarianceEach(sink, x.front, w[i]);
+            weightedVarianceEach!meanOnly(sink, x.front, w[i]);
             x.popFront;
         }
         assert(x.empty, "weighted variance: lengths must match");
@@ -3105,12 +3105,14 @@ private void weightedVarianceEach(Sink, X, W)(ref Sink sink, scope X x, scope W 
         static if (isForwardRange!W) w = w.save;
         while (!x.empty && !w.empty)
         {
-            weightedVarianceEach(sink, x.front, w.front);
+            weightedVarianceEach!meanOnly(sink, x.front, w.front);
             x.popFront;
             w.popFront;
         }
         assert(x.empty && w.empty, "weighted variance: lengths must match");
     }
+    else static if (meanOnly)
+        sink.addObservation!false(x, w);
     else
         sink.put(x, w);
 }
@@ -3258,6 +3260,12 @@ struct WVarianceAccumulator(T,
     /// Insert one observation and its weight.
     void put(X, W)(scope X x, scope W w) if (is(X : T) && is(W : real))
     {
+        addObservation!true(x, w);
+    }
+
+    private void addObservation(bool trackMoments, X, W)(scope X x, scope W w)
+        if (is(X : T) && is(W : real))
+    {
         import std.math: isFinite, floor;
         const raw = cast(real) w;
         assert(isFinite(raw) && raw >= 0, "weighted variance: weights must be finite and nonnegative");
@@ -3285,7 +3293,8 @@ struct WVarianceAccumulator(T,
         {
             T delta = (value - origin) - offset;
             T total = cast(T) mass.sum;
-            addMoment(delta, (a / total) * b);
+            static if (trackMoments)
+                addMoment(delta, (a / total) * b);
             shiftMean(delta * (b / total));
         }
         ++positiveCount;
@@ -3323,11 +3332,14 @@ struct WVarianceAccumulator(T,
     void put(X, W)(scope X x, scope W w) if (isIterable!X && isIterable!W)
     {
         WVarianceAccumulator batch;
-        weightedVarianceEach(batch, x, w);
         enum replayable = weightedVarianceReplayable!X && weightedVarianceReplayable!W;
         static if (varianceAlgo == VarianceAlgo.twoPass)
             static assert(replayable, "weighted variance: twoPass requires replayable inputs");
-        static if (varianceAlgo != VarianceAlgo.online && replayable)
+        // The centered pass replaces the online moments. Retain only the
+        // weight statistics and corrected means needed to start that pass.
+        enum replay = varianceAlgo != VarianceAlgo.online && replayable;
+        weightedVarianceEach!replay(batch, x, w);
+        static if (replay)
         {
             if (batch.positiveCount)
             {

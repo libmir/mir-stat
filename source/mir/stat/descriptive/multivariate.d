@@ -6761,7 +6761,7 @@ private template weightedPairReplayable(R)
         enum weightedPairReplayable = true;
 }
 
-private void weightedPairEach(Sink, X, Y, W)(ref Sink sink, scope X x, scope Y y, scope W w)
+private void weightedPairEach(bool meanOnly = false, Sink, X, Y, W)(ref Sink sink, scope X x, scope Y y, scope W w)
 {
     import mir.ndslice.slice: isSlice, isConvertibleToSlice, toSlice;
     import std.traits: isStaticArray;
@@ -6769,11 +6769,11 @@ private void weightedPairEach(Sink, X, Y, W)(ref Sink sink, scope X x, scope Y y
     // Index static arrays directly instead of taking the address of a scope
     // array containing pointers, which DIP1000 rejects in @safe code.
     static if (isConvertibleToSlice!X && !isSlice!X && !isStaticArray!X)
-        weightedPairEach(sink, x.toSlice, y, w);
+        weightedPairEach!meanOnly(sink, x.toSlice, y, w);
     else static if (isConvertibleToSlice!Y && !isSlice!Y && !isStaticArray!Y)
-        weightedPairEach(sink, x, y.toSlice, w);
+        weightedPairEach!meanOnly(sink, x, y.toSlice, w);
     else static if (isConvertibleToSlice!W && !isSlice!W && !isStaticArray!W)
-        weightedPairEach(sink, x, y, w.toSlice);
+        weightedPairEach!meanOnly(sink, x, y, w.toSlice);
     else static if ((isStaticArray!X || isSlice!X) &&
         (isStaticArray!Y || isSlice!Y) && (isStaticArray!W || isSlice!W))
     {
@@ -6784,7 +6784,7 @@ private void weightedPairEach(Sink, X, Y, W)(ref Sink sink, scope X x, scope Y y
         }
         else
             assert(x.length == y.length && x.length == w.length, "weighted moments: lengths must match");
-        foreach (i; 0 .. x.length) weightedPairEach(sink, x[i], y[i], w[i]);
+        foreach (i; 0 .. x.length) weightedPairEach!meanOnly(sink, x[i], y[i], w[i]);
     }
     else static if ((isStaticArray!X || isStaticArray!Y || isStaticArray!W) &&
         (isStaticArray!X || isInputRange!X) &&
@@ -6808,7 +6808,7 @@ private void weightedPairEach(Sink, X, Y, W)(ref Sink sink, scope X x, scope Y y
             enum yElement = isStaticArray!Y ? "y[i]" : "y.front";
             static if (!isStaticArray!W) assert(!w.empty, "weighted moments: lengths must match");
             enum wElement = isStaticArray!W ? "w[i]" : "w.front";
-            mixin("weightedPairEach(sink, " ~ xElement ~ ", " ~ yElement ~ ", " ~ wElement ~ ");");
+            mixin("weightedPairEach!meanOnly(sink, " ~ xElement ~ ", " ~ yElement ~ ", " ~ wElement ~ ");");
             static if (!isStaticArray!X) x.popFront;
             static if (!isStaticArray!Y) y.popFront;
             static if (!isStaticArray!W) w.popFront;
@@ -6824,12 +6824,15 @@ private void weightedPairEach(Sink, X, Y, W)(ref Sink sink, scope X x, scope Y y
         static if (isForwardRange!W) w = w.save;
         while (!x.empty && !y.empty && !w.empty)
         {
-            weightedPairEach(sink, x.front, y.front, w.front);
+            weightedPairEach!meanOnly(sink, x.front, y.front, w.front);
             x.popFront; y.popFront; w.popFront;
         }
         assert(x.empty && y.empty && w.empty, "weighted moments: lengths must match");
     }
-    else sink.put(x, y, w);
+    else static if (meanOnly)
+        sink.addObservation!false(x, y, w);
+    else
+        sink.put(x, y, w);
 }
 
 private void weightedScaleSum(T, Summation mode)(ref Summator!(T, mode) sum, T factor)
@@ -6977,6 +6980,12 @@ private struct WeightedPairAccumulator(T, WeightInterpretation interpretation,
     void put(X, Y, W)(scope X x, scope Y y, scope W w)
         if (is(X : T) && is(Y : T) && is(W : real))
     {
+        addObservation!true(x, y, w);
+    }
+
+    private void addObservation(bool trackMoments, X, Y, W)(scope X x, scope Y y, scope W w)
+        if (is(X : T) && is(Y : T) && is(W : real))
+    {
         import std.math: isFinite, floor;
         const raw = cast(real) w;
         assert(isFinite(raw) && raw >= 0, "weighted moments: weights must be finite and nonnegative");
@@ -7001,7 +7010,8 @@ private struct WeightedPairAccumulator(T, WeightInterpretation interpretation,
             const dy = (vy - originRight) - offsetRight;
             const total = cast(T) mass.sum;
             // Divide the larger mass first so a tiny smaller mass survives.
-            moments.put(dx, dy, a < b ? (b / total) * a : (a / total) * b);
+            static if (trackMoments)
+                moments.put(dx, dy, a < b ? (b / total) * a : (a / total) * b);
             shiftMean(originLeft, offsetLeft, dx * (b / total));
             shiftMean(originRight, offsetRight, dy * (b / total));
         }
@@ -7034,11 +7044,14 @@ private struct WeightedPairAccumulator(T, WeightInterpretation interpretation,
         if (isIterable!X && isIterable!Y && isIterable!W)
     {
         WeightedPairAccumulator batch;
-        weightedPairEach(batch, x, y, w);
         enum replayable = weightedPairReplayable!X && weightedPairReplayable!Y && weightedPairReplayable!W;
         static if (algorithm == CovarianceAlgo.twoPass)
             static assert(replayable, "weighted moments: twoPass requires replayable inputs");
-        static if (algorithm != CovarianceAlgo.online && replayable)
+        // The centered pass replaces the online moments. Retain only the
+        // weight statistics and corrected means needed to start that pass.
+        enum replay = algorithm != CovarianceAlgo.online && replayable;
+        weightedPairEach!replay(batch, x, y, w);
+        static if (replay)
         {
             if (batch.positiveCount)
             {
