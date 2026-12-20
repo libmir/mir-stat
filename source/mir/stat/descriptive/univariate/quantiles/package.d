@@ -1,27 +1,123 @@
 /++
 Medians, ordinary and weighted quantiles, and robust measures of spread.
 
-Choose an ordinary or weighted quantile function for the input data.
-The `rc` and `make` variants provide allocation choices; $(REF quantileInto, mir, stat, descriptive, univariate, quantiles, ordinary)
-writes into caller-provided output. The algorithm enums describe the available
-quantile definitions.
-
-All ordinary quantile functions require observations without NaNs. Positive
-and negative infinity are valid observations.
-
-For implementation flowcharts covering allocation, endpoint shortcuts, and
-cached selection, see the
-$(LINK2 https://github.com/libmir/mir-stat/blob/master/design/quantile-selection.md, ordinary quantile implementation notes).
-These describe internal choices rather than API guarantees.
-
-For weighted means and sums, see
-$(REF weightedMean, mir, stat, descriptive, univariate, means) and
-$(REF weightedSum, mir, stat, descriptive, univariate, sums). These functions and weighted quantiles
-take observations before weights. Their normalization and weight requirements
-depend on the selected statistic; see each function's documentation.
-
 Import `mir.stat.descriptive.univariate.quantiles` directly, or use
 $(MREF mir,stat,descriptive,univariate) for the complete univariate API.
+
+## What does each row represent?
+
+$(UL
+    $(LI $(QREF ordinary, quantile)
+        gives each observation equal weight and defaults to type 7.)
+    $(LI $(QREF frequency, frequencyQuantile)
+        uses whole-number counts. It defaults to type 7 on the
+        represented sample without expanding it.)
+    $(LI $(QREF weighted, weightedQuantile)
+        treats weights as relative masses, even when they are integers.
+        The default is type 1, the first value whose cumulative share reaches
+        the requested probability.)
+)
+
+With equal mass at 0 and 10, the cumulative share reaches one half at 0.
+$(QREF weighted, weightedMedian)
+uses type 2 and averages the two values at this exact split.
+
+------
+import mir.stat.descriptive.univariate.quantiles;
+
+int[2] values = [0, 10];
+int[2] weights = [1, 1];
+assert(quantile(values, 0.5) == 5);
+assert(frequencyQuantile(values, weights, 0.5) == 5);
+assert(weightedQuantile(values, weights, 0.5) == 0);
+assert(weightedMedian(values, weights) == 5);
+------
+
+Choose an estimator with $(QREF common, QuantileAlgo).
+For relative weights, type 3 uses fractional ranks with ties to even.
+Types 4 through 9 use Akinshin's probability window by default.
+Choose $(D RelativeQuantileMethod.fractionalRank) to interpolate between
+adjacent observations instead. See
+$(QREF paired, RelativeQuantileMethod).
+
+## When are the probabilities known?
+
+For one probability, pass a scalar. If you know several probabilities up
+front, pass them together to share preparation and keep the results in
+request order. If more requests will arrive later, prepare a table once.
+
+------
+import mir.stat.descriptive.univariate.quantiles;
+
+int[2] values = [0, 10];
+int[2] counts = [1, 3]; // Represents [0, 10, 10, 10].
+auto batch = frequencyQuantile(values, counts, [0.75, 0.25]);
+assert(batch[0] == 10 && batch[1] == 7.5);
+
+auto table = frequencyQuantileTable(values, counts);
+assert(table.quantile(0.25) == 7.5);
+assert(table.median == 10);
+------
+
+$(UL
+    $(LI For ordinary data, $(QREF ordinary, quantileTable)
+        copies the observations and partitions them as queries arrive.)
+    $(LI For many queries spread across the sample, sort once with
+        $(QREF frequency, frequencyQuantileTable)
+        or $(QREF weighted, weightedQuantileTable).
+        The frequency table supports all estimators. The default relative
+        table supports types 1 and 2. For other relative estimators, specify
+        one at construction, as in `weightedQuantileTableSortFirst!(QuantileAlgo.type7)(values, weights)`.)
+    $(LI For a few or clustered queries with counts, consider
+        $(QREF frequency, frequencyQuantileTableByPartition).
+        The default table supports types 1 through 9. Zeros with the same
+        positive count must have the same sign.)
+    $(LI For a few or clustered queries with relative weights, consider
+        $(QREF weighted, tryWeightedQuantileTableByPartition).
+        The default table supports types 1 and 2. For types 3 through 9,
+        specify the estimator at construction. Check `isNull` before
+        calling `get`. If the required sums cannot be certified or the
+        positive-weight observations include both signs of zero, use
+        $(QREF weighted, weightedQuantileTableSortFirst)
+        with the same estimator.)
+    $(LI For trimmed Harrell-Davis, specify the estimator when building a
+        frequency or relative partitioned table. Untrimmed Harrell-Davis
+        requires a full ordering and is unavailable on partitioned tables.)
+)
+
+## Ordering and storage
+
+Ordinary observations may include infinities but must exclude NaNs.
+Counts and relative weights must be finite and nonnegative, with at least
+one positive entry. The total count must stay within the limit documented
+by $(QREF frequency, frequencyQuantile).
+Rows with zero weight are ignored. Observations with
+positive weight must be finite. For `AssumeSorted` calls, supply ascending
+observations. Within ties, order positive weights from smallest to largest.
+$(QREF paired, assumeWeightedSorted)
+borrows the ordered pair of inputs.
+
+Table factories copy their inputs. Sorted tables support read-only queries.
+Partitioned tables share mutable state across copies, so serialize their
+queries. The default factories use GC storage, `rc` variants use reference
+counting, and `make` variants use a caller-supplied allocator. Dispose of a
+custom table once with its allocator.
+
+`Into` writes to caller-provided output. Ordinary
+$(QREF ordinary, quantileInto)
+may reorder its workspace. Use
+$(QREF ordinary, quantileCopyInto)
+to preserve the observations. The frequency and relative `SortFirstInto`
+functions sort observations and weights together in place.
+
+See the $(LINK2 https://github.com/libmir/mir-stat/blob/master/benchmarks/weighted-quantiles/README.md#reusable-quantile-tables, table benchmarks),
+$(LINK2 https://github.com/libmir/mir-stat/blob/master/benchmarks/harrell-davis/README.md, Harrell-Davis benchmarks)
+and $(LINK2 https://github.com/libmir/mir-stat/blob/master/design/quantile-selection.md, quantile selection design).
+
+Like $(REF_ALTTEXT $(D weightedMean), weightedMean, mir, stat, descriptive, univariate, means)
+and $(REF_ALTTEXT $(D weightedSum), weightedSum, mir, stat, descriptive, univariate, sums),
+weighted quantiles take observations before weights. Weight requirements
+and normalization depend on the statistic.
 
 $(SCRIPT inhibitQuickIndex = 1;)
 $(SCRIPT
@@ -33,7 +129,7 @@ $(SCRIPT
     var page;
     if (name === 'QuantileAlgo' || name === 'quantileType')
         page = 'common';
-    else if (/^((Partitioned)?(Frequency|Weighted)|(Continuous|NearestEven)Weighted)QuantileTable$/.test(name))
+    else if (/^((Partitioned)?(Frequency|Weighted)|(Continuous|NearestEven|HarrellDavis)Weighted|Partitioned(Akinshin|FractionalRank))QuantileTable$/.test(name))
         page = 'tables';
     else if (/^(RelativeQuantileMethod|SortedWeightedObservations|assumeWeightedSorted)$/.test(name))
         page = 'paired';
@@ -52,84 +148,141 @@ $(DIVC quickindex,
 $(BOOKTABLE,
 $(TR $(TH Category) $(TH Declarations))
     $(TR $(TD Ordinary quantiles) $(TD
-        $(REF median, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF medianInPlace, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF medianAssumeSorted, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF rcMedian, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF makeMedian, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF quantile, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF quantileInPlace, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF rcquantile, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF rcquantileInPlace, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF makeQuantile, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF makeQuantileInPlace, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF quantileInto, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF quantileCopyInto, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF quantileSortFirst, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF quantileSortFirstInPlace, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF rcquantileSortFirst, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF rcquantileSortFirstInPlace, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF makeQuantileSortFirst, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF makeQuantileSortFirstInPlace, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF quantileSortFirstInto, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF quantileSortFirstCopyInto, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF quantileScratchLength, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF QuantileTable, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF quantileTable, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF rcQuantileTable, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF makeQuantileTable, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
+        $(QREF ordinary, median)$(NBSP)
+        $(QREF ordinary, medianInPlace)$(NBSP)
+        $(QREF ordinary, medianAssumeSorted)$(NBSP)
+        $(QREF ordinary, rcMedian)$(NBSP)
+        $(QREF ordinary, makeMedian)$(NBSP)
+        $(QREF ordinary, quantile)$(NBSP)
+        $(QREF ordinary, quantileInPlace)$(NBSP)
+        $(QREF ordinary, rcquantile)$(NBSP)
+        $(QREF ordinary, rcquantileInPlace)$(NBSP)
+        $(QREF ordinary, makeQuantile)$(NBSP)
+        $(QREF ordinary, makeQuantileInPlace)$(NBSP)
+        $(QREF ordinary, quantileInto)$(NBSP)
+        $(QREF ordinary, quantileCopyInto)$(NBSP)
+        $(QREF ordinary, quantileSortFirst)$(NBSP)
+        $(QREF ordinary, quantileSortFirstInPlace)$(NBSP)
+        $(QREF ordinary, rcquantileSortFirst)$(NBSP)
+        $(QREF ordinary, rcquantileSortFirstInPlace)$(NBSP)
+        $(QREF ordinary, makeQuantileSortFirst)$(NBSP)
+        $(QREF ordinary, makeQuantileSortFirstInPlace)$(NBSP)
+        $(QREF ordinary, quantileSortFirstInto)$(NBSP)
+        $(QREF ordinary, quantileSortFirstCopyInto)$(NBSP)
+        $(QREF ordinary, quantileScratchLength)$(NBSP)
+        $(QREF ordinary, quantileAssumeSorted)$(NBSP)
+        $(QREF ordinary, rcquantileAssumeSorted)$(NBSP)
+        $(QREF ordinary, makeQuantileAssumeSorted)$(NBSP)
+        $(QREF ordinary, quantileAssumeSortedInto)$(NBSP)
     ))
-    $(TR $(TD Weighted quantiles) $(TD
-        $(REF weightedMedian, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
-        $(REF weightedMedianAssumeSorted, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
-        $(REF rcWeightedMedian, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
-        $(REF makeWeightedMedian, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
-        $(REF weightedQuantile, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
-        $(REF rcWeightedQuantile, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
-        $(REF weightedQuantileSortFirst, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
-        $(REF rcWeightedQuantileSortFirst, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
-        $(REF makeWeightedQuantileSortFirst, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
-        $(REF makeWeightedQuantile, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
-        $(REF weightedQuantileSortFirstInto, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
-        $(REF weightedQuantileAssumeSortedInto, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
-        $(REF weightedQuantileScratchLength, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
-        $(REF PartitionedAkinshinQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)$(NBSP)
-        $(REF PartitionedFractionalRankQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)$(NBSP)
-        $(REF PartitionedWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)$(NBSP)
-        $(REF WeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)$(NBSP)
-        $(REF NearestEvenWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)$(NBSP)
-        $(REF HarrellDavisWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)$(NBSP)
-        $(REF ContinuousWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, tables)$(NBSP)
-        $(REF weightedQuantileTable, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
-        $(REF weightedQuantileTableSortFirst, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
-        $(REF tryWeightedQuantileTableByPartition, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
-        $(REF rcWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
-        $(REF rcWeightedQuantileTableSortFirst, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
-        $(REF tryRcWeightedQuantileTableByPartition, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
-        $(REF makeWeightedQuantileTable, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
-        $(REF makeWeightedQuantileTableSortFirst, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
-        $(REF tryMakeWeightedQuantileTableByPartition, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
+    $(TR $(TD Ordinary tables) $(TD
+        $(QREF ordinary, QuantileTable)$(NBSP)
+        $(QREF ordinary, quantileTable)$(NBSP)
+        $(QREF ordinary, rcQuantileTable)$(NBSP)
+        $(QREF ordinary, makeQuantileTable)$(NBSP)
     ))
-    $(TR $(TD Measures of spread) $(TD
-        $(REF weightedInterquartileRange, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
-        $(REF weightedInterquartileRangeAssumeSorted, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
-        $(REF rcWeightedInterquartileRange, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
-        $(REF makeWeightedInterquartileRange, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
-        $(REF interquartileRange, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF interquartileRangeInPlace, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF interquartileRangeAssumeSorted, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF rcInterquartileRange, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF makeInterquartileRange, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF weightedMedianAbsoluteDeviation, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
-        $(REF rcWeightedMedianAbsoluteDeviation, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
-        $(REF makeWeightedMedianAbsoluteDeviation, mir, stat, descriptive, univariate, quantiles, weighted)$(NBSP)
-        $(REF medianAbsoluteDeviation, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF rcMedianAbsoluteDeviation, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
-        $(REF makeMedianAbsoluteDeviation, mir, stat, descriptive, univariate, quantiles, ordinary)$(NBSP)
+    $(TR $(TD Ordinary spread) $(TD
+        $(QREF ordinary, interquartileRange)$(NBSP)
+        $(QREF ordinary, interquartileRangeInPlace)$(NBSP)
+        $(QREF ordinary, interquartileRangeAssumeSorted)$(NBSP)
+        $(QREF ordinary, rcInterquartileRange)$(NBSP)
+        $(QREF ordinary, makeInterquartileRange)$(NBSP)
+        $(QREF ordinary, medianAbsoluteDeviation)$(NBSP)
+        $(QREF ordinary, rcMedianAbsoluteDeviation)$(NBSP)
+        $(QREF ordinary, makeMedianAbsoluteDeviation)$(NBSP)
+    ))
+    $(TR $(TD Frequency counts) $(TD
+        $(QREF frequency, frequencyMedian)$(NBSP)
+        $(QREF frequency, frequencyMedianAssumeSorted)$(NBSP)
+        $(QREF frequency, rcFrequencyMedian)$(NBSP)
+        $(QREF frequency, makeFrequencyMedian)$(NBSP)
+        $(QREF frequency, frequencyQuantile)$(NBSP)
+        $(QREF frequency, rcFrequencyQuantile)$(NBSP)
+        $(QREF frequency, frequencyQuantileSortFirst)$(NBSP)
+        $(QREF frequency, frequencyQuantileAssumeSorted)$(NBSP)
+        $(QREF frequency, rcFrequencyQuantileSortFirst)$(NBSP)
+        $(QREF frequency, rcFrequencyQuantileAssumeSorted)$(NBSP)
+        $(QREF frequency, makeFrequencyQuantileSortFirst)$(NBSP)
+        $(QREF frequency, makeFrequencyQuantileAssumeSorted)$(NBSP)
+        $(QREF frequency, makeFrequencyQuantile)$(NBSP)
+        $(QREF frequency, frequencyQuantileSortFirstInto)$(NBSP)
+        $(QREF frequency, frequencyQuantileAssumeSortedInto)$(NBSP)
+        $(QREF frequency, frequencyQuantileScratchLength)$(NBSP)
+    ))
+    $(TR $(TD Frequency tables) $(TD
+        $(QREF tables, FrequencyQuantileTable)$(NBSP)
+        $(QREF tables, PartitionedFrequencyQuantileTable)$(NBSP)
+        $(QREF frequency, frequencyQuantileTable)$(NBSP)
+        $(QREF frequency, frequencyQuantileTableSortFirst)$(NBSP)
+        $(QREF frequency, frequencyQuantileTableByPartition)$(NBSP)
+        $(QREF frequency, rcFrequencyQuantileTable)$(NBSP)
+        $(QREF frequency, rcFrequencyQuantileTableSortFirst)$(NBSP)
+        $(QREF frequency, rcFrequencyQuantileTableByPartition)$(NBSP)
+        $(QREF frequency, makeFrequencyQuantileTable)$(NBSP)
+        $(QREF frequency, makeFrequencyQuantileTableSortFirst)$(NBSP)
+        $(QREF frequency, makeFrequencyQuantileTableByPartition)$(NBSP)
+    ))
+    $(TR $(TD Frequency spread) $(TD
+        $(QREF frequency, frequencyInterquartileRange)$(NBSP)
+        $(QREF frequency, frequencyInterquartileRangeAssumeSorted)$(NBSP)
+        $(QREF frequency, rcFrequencyInterquartileRange)$(NBSP)
+        $(QREF frequency, makeFrequencyInterquartileRange)$(NBSP)
+        $(QREF frequency, frequencyMedianAbsoluteDeviation)$(NBSP)
+        $(QREF frequency, rcFrequencyMedianAbsoluteDeviation)$(NBSP)
+        $(QREF frequency, makeFrequencyMedianAbsoluteDeviation)$(NBSP)
+    ))
+    $(TR $(TD Relative weights) $(TD
+        $(QREF weighted, weightedMedian)$(NBSP)
+        $(QREF weighted, weightedMedianAssumeSorted)$(NBSP)
+        $(QREF weighted, rcWeightedMedian)$(NBSP)
+        $(QREF weighted, makeWeightedMedian)$(NBSP)
+        $(QREF weighted, weightedQuantile)$(NBSP)
+        $(QREF weighted, rcWeightedQuantile)$(NBSP)
+        $(QREF weighted, weightedQuantileSortFirst)$(NBSP)
+        $(QREF weighted, weightedQuantileAssumeSorted)$(NBSP)
+        $(QREF weighted, rcWeightedQuantileSortFirst)$(NBSP)
+        $(QREF weighted, rcWeightedQuantileAssumeSorted)$(NBSP)
+        $(QREF weighted, makeWeightedQuantileSortFirst)$(NBSP)
+        $(QREF weighted, makeWeightedQuantileAssumeSorted)$(NBSP)
+        $(QREF weighted, makeWeightedQuantile)$(NBSP)
+        $(QREF weighted, weightedQuantileSortFirstInto)$(NBSP)
+        $(QREF weighted, weightedQuantileAssumeSortedInto)$(NBSP)
+        $(QREF weighted, weightedQuantileScratchLength)$(NBSP)
+    ))
+    $(TR $(TD Relative-weight tables) $(TD
+        $(QREF tables, PartitionedAkinshinQuantileTable)$(NBSP)
+        $(QREF tables, PartitionedFractionalRankQuantileTable)$(NBSP)
+        $(QREF tables, PartitionedWeightedQuantileTable)$(NBSP)
+        $(QREF tables, WeightedQuantileTable)$(NBSP)
+        $(QREF tables, NearestEvenWeightedQuantileTable)$(NBSP)
+        $(QREF tables, HarrellDavisWeightedQuantileTable)$(NBSP)
+        $(QREF tables, ContinuousWeightedQuantileTable)$(NBSP)
+        $(QREF weighted, weightedQuantileTable)$(NBSP)
+        $(QREF weighted, weightedQuantileTableSortFirst)$(NBSP)
+        $(QREF weighted, tryWeightedQuantileTableByPartition)$(NBSP)
+        $(QREF weighted, rcWeightedQuantileTable)$(NBSP)
+        $(QREF weighted, rcWeightedQuantileTableSortFirst)$(NBSP)
+        $(QREF weighted, tryRcWeightedQuantileTableByPartition)$(NBSP)
+        $(QREF weighted, makeWeightedQuantileTable)$(NBSP)
+        $(QREF weighted, makeWeightedQuantileTableSortFirst)$(NBSP)
+        $(QREF weighted, tryMakeWeightedQuantileTableByPartition)$(NBSP)
+    ))
+    $(TR $(TD Relative spread) $(TD
+        $(QREF weighted, weightedInterquartileRange)$(NBSP)
+        $(QREF weighted, weightedInterquartileRangeAssumeSorted)$(NBSP)
+        $(QREF weighted, rcWeightedInterquartileRange)$(NBSP)
+        $(QREF weighted, makeWeightedInterquartileRange)$(NBSP)
+        $(QREF weighted, weightedMedianAbsoluteDeviation)$(NBSP)
+        $(QREF weighted, rcWeightedMedianAbsoluteDeviation)$(NBSP)
+        $(QREF weighted, makeWeightedMedianAbsoluteDeviation)$(NBSP)
     ))
     $(TR $(TD Algorithm selection) $(TD
-        $(REF QuantileAlgo, mir, stat, descriptive, univariate, quantiles, common)$(NBSP)
-        $(REF RelativeQuantileMethod, mir, stat, descriptive, univariate, quantiles, paired)$(NBSP)
+        $(QREF common, QuantileAlgo)$(NBSP)
+        $(QREF paired, RelativeQuantileMethod)$(NBSP)
+    ))
+    $(TR $(TD Ordered pairs) $(TD
+        $(QREF paired, assumeWeightedSorted)$(NBSP)
+        $(QREF paired, SortedWeightedObservations)$(NBSP)
     ))
 ))
 
@@ -138,6 +291,7 @@ Authors: John Michael Hall, Ilya Yaroshenko
 Copyright: 2022-3 Mir Stat Authors.
 
 Macros:
+QREF = $(REF_ALTTEXT $(D $2), $2, mir, stat, descriptive, univariate, quantiles, $1)
 SUBREF = $(REF_ALTTEXT $(TT $2), $2, mir, stat, $1)$(NBSP)
 MATHREF = $(GREF_ALTTEXT mir-algorithm, $(TT $2), $2, mir, math, $1)$(NBSP)
 MATHREF_ALT = $(GREF_ALTTEXT mir-algorithm, $(B $(TT $2)), $2, mir, math, $1)$(NBSP)
