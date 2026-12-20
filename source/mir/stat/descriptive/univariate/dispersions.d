@@ -3885,6 +3885,21 @@ unittest
     assert(a.variance(true).approxEqual(weightedVariance(small[], weights[], true), 1e-14, 0));
 }
 
+// Deferring mean recentering can erase the spread when the last weight dominates.
+version(mir_stat_test)
+@safe pure nothrow @nogc
+unittest
+{
+    import mir.math.common: approxEqual;
+    float[6] x = [3, 18, 1, 3, 18, 17];
+    float[6] w = [4, 4, 1, 3, 4, 1e30f];
+    // The weighted sum of squared distances from 17 is 1636. The other
+    // weights change neither the mean nor the total at float precision.
+    const result = weightedVariance!(WeightInterpretation.relative,
+        VarianceAlgo.hybrid, Summation.fast)(x[], w[], true);
+    assert(result.approxEqual(1636.0f / w[$ - 1], 8 * float.epsilon, 0.0f));
+}
+
 // Paired traversal preserves independent tensor strides and range lengths.
 version(mir_stat_test)
 @safe pure nothrow @nogc
