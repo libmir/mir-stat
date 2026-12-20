@@ -589,3 +589,79 @@ unittest
     x.put([C(1, 3), C(2), C(3)]);
     x.sum.should == C(6, 3);
 }
+
+// Sum the products of corresponding elements of two stable indexed vectors.
+// Only a fresh reduction can start the pairwise blocks at the first element.
+package(mir.stat) template sumOfProducts(T, Summation summation, U = T)
+{
+    import mir.ndslice.slice: isSlice, kindOf;
+
+    T sumOfProducts(X, Y)(X x, Y y)
+        if (isSlice!X && isSlice!Y && X.N == 1 && Y.N == 1 && kindOf!X == kindOf!Y)
+    {
+        import std.traits: isFloatingPoint;
+
+        alias Products = ProductSummator!(T, summation, U);
+        static if (summation == Summation.pairwise && isFloatingPoint!T)
+        {
+            import mir.ndslice.topology: map, zip;
+            import mir.stat.internal.summation: pairwiseSum;
+
+            assert(x.length == y.length, "sumOfProducts: lengths must match");
+            return pairwiseSum!T(x.zip(y).map!(Products.productOf));
+        }
+        else
+        {
+            Products products;
+            products.put(x, y);
+            return products.sum;
+        }
+    }
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: universal;
+
+    double[2] data = [1, 2];
+    auto x = data[].sliced;
+    auto y = x.universal;
+    static foreach (mode; [Summation.pairwise, Summation.kbn, Summation.fast])
+    {{
+        alias sum = sumOfProducts!(double, mode);
+        assert(sum(x, x) == 5);
+        assert(sum(y, y) == 5);
+        static assert(!__traits(compiles, sum(x, y)));
+        static assert(!__traits(compiles, sum(y, x)));
+    }}
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+
+    // A fresh reduction must agree with scalar insertions at each length,
+    // including partial blocks. KBN keeps terms lost by pairwise addition.
+    double[67] x;
+    int[67] y;
+    immutable double[4] terms = [0x1p54, 1, -0x1p54, 1];
+    foreach (i; 0 .. x.length)
+    {
+        x[i] = terms[i % terms.length];
+        y[i] = i % 2 ? -1 : 1;
+    }
+    static foreach (mode; [Summation.pairwise, Summation.kbn])
+    {{
+        alias sum = sumOfProducts!(double, mode, int);
+        ProductSummator!(double, mode, int) reference;
+        foreach (n; 0 .. x.length + 1)
+        {
+            assert(sum(x[0 .. n].sliced, y[0 .. n].sliced) is reference.sum);
+            if (n < x.length)
+                reference.put(x[n], y[n]);
+        }
+    }}
+}
