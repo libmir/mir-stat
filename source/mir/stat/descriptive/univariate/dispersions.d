@@ -3057,7 +3057,7 @@ private import mir.primitives: DeepElementType;
 private void weightedVarianceEach(bool meanOnly = false, Sink, X, W)(ref Sink sink, scope X x, scope W w)
 {
     import mir.ndslice.slice: toSlice;
-    import std.traits: isStaticArray;
+    import std.traits: isStaticArray, isNumeric;
     import std.range.primitives: isInputRange, isForwardRange;
     // Index static arrays directly: slicing a scope array containing pointers
     // prevents @safe inference under DIP1000.
@@ -3075,7 +3075,19 @@ private void weightedVarianceEach(bool meanOnly = false, Sink, X, W)(ref Sink si
         else
             assert(x.length == w.length, "weighted variance: lengths must match");
         foreach (i; 0 .. x.length)
-            weightedVarianceEach!meanOnly(sink, x[i], w[i]);
+        {
+            // Send scalar pairs directly to the accumulator. DMD can leave a
+            // recursive traversal call in the inner loop otherwise.
+            static if (isNumeric!(typeof(x[i])) && isNumeric!(typeof(w[i])))
+            {
+                static if (meanOnly)
+                    sink.addObservation!false(x[i], w[i]);
+                else
+                    sink.put(x[i], w[i]);
+            }
+            else
+                weightedVarianceEach!meanOnly(sink, x[i], w[i]);
+        }
     }
     else static if (isStaticArray!X && isInputRange!W)
     {
@@ -3195,13 +3207,14 @@ struct WVarianceAccumulator(T,
         s = value;
     }
 
-    private void rescale(T newScale)
+    private void rescale(bool trackMoments = true)(T newScale)
     {
         if (scale == 0) { scale = newScale; return; }
         if (newScale <= scale) return;
         T ratio = scale / newScale;
         multiply(mass, ratio);
-        multiply(moment2, ratio);
+        static if (trackMoments)
+            multiply(moment2, ratio);
         // Two multiplications avoid underflow in ratio*ratio before scaling.
         multiply(squares, ratio);
         multiply(squares, ratio);
@@ -3281,7 +3294,7 @@ struct WVarianceAccumulator(T,
                 "weighted variance: frequencies must be whole numbers with an exactly representable total");
             frequency += raw;
         }
-        rescale(weight);
+        rescale!trackMoments(weight);
         T a = cast(T) mass.sum;
         T b = weight / scale;
         mass.put(b);
@@ -3295,7 +3308,14 @@ struct WVarianceAccumulator(T,
             T total = cast(T) mass.sum;
             static if (trackMoments)
                 addMoment(delta, (a / total) * b);
-            shiftMean(delta * (b / total));
+            // Shift from the heavier side. If b / total rounds to one,
+            // adding the full delta to a distant origin can erase value.
+            if (b > a)
+            {
+                origin = value;
+                offset = 0;
+            }
+            shiftMean(delta * ((b > a ? -a : b) / total));
         }
         ++positiveCount;
     }
@@ -3408,7 +3428,13 @@ struct WVarianceAccumulator(T,
         pairs.put(a * b);
         mergeMoment(otherMoment * ratio, otherMomentScale);
         addMoment(delta, (a / total) * b);
-        shiftMean(delta * (b / total));
+        // Keep both parts of the heavier mean as the starting point.
+        if (b > a)
+        {
+            origin = otherOrigin;
+            offset = otherOffset;
+        }
+        shiftMean(delta * ((b > a ? -a : b) / total));
         positiveCount += otherCount;
     }
     /// Number of positive-weight input rows, not the sum of frequency counts.
@@ -3898,6 +3924,50 @@ unittest
     const result = weightedVariance!(WeightInterpretation.relative,
         VarianceAlgo.hybrid, Summation.fast)(x[], w[], true);
     assert(result.approxEqual(1636.0f / w[$ - 1], 8 * float.epsilon, 0.0f));
+}
+
+// The difference from a distant origin can lose the final value entirely.
+version(mir_stat_test)
+@safe pure nothrow @nogc
+unittest
+{
+    import std.meta: AliasSeq;
+    import mir.math.common: approxEqual;
+    static foreach (T; AliasSeq!(float, double))
+    {{
+        enum T far = is(T == float) ? 0x1p26 : 0x1p55;
+        enum T heavy = is(T == float) ? 0x1p82 : 0x1p172;
+        T[3] x = [far, far, 1], w = [1, 1, heavy];
+        // At this precision the mean rounds to one and the total to heavy.
+        enum T expected = 2 * far * far / heavy;
+        assert(weightedVariance(x[], w[], true).approxEqual(expected, 8 * T.epsilon, T(0)));
+        foreach (merge; [false, true])
+        {
+            WVarianceAccumulator!T a, b;
+            a.put(far, 1);
+            if (merge)
+            {
+                b.put(1, heavy);
+                a.put(b);
+            }
+            else
+                a.put(1, heavy);
+            assert(a.mean == 1);
+            a.put(1, heavy);
+            assert(a.variance(true).approxEqual(expected / 4, 8 * T.epsilon, T(0)));
+        }
+
+        // At this scale adjacent values differ by two. The heavier mean
+        // stores base + 1 as base with a trailing correction of one.
+        enum T base = 2 / T.epsilon;
+        WVarianceAccumulator!T lighter, heavier;
+        lighter.put(base + 2, 1);
+        heavier.put(base, 1);
+        heavier.put(base + 2, 1);
+        lighter.put(heavier);
+        // The exact merged mean is base + 4/3, which rounds up.
+        assert(lighter.mean == base + 2);
+    }}
 }
 
 // Paired traversal preserves independent tensor strides and range lengths.
