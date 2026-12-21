@@ -978,6 +978,20 @@ private struct WeightedPartition(Mass)
     Mass before, through;
 }
 
+// A pivot ordered by value and mass can span several identical rows.
+// Search in scan order, testing cumulative masses without rounding a quotient.
+private size_t pivotRowOffset(Mass, Before)(size_t count, Mass start, Mass mass, scope Before before)
+{
+    size_t lo, hi = count - 1;
+    while (lo < hi)
+    {
+        const mid = lo + (hi - lo) / 2;
+        if (before(start + (mid + 1) * mass)) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
 // All rows in this pivot group compare equal to zero.
 private bool hasOppositeZero(Rows, T)(Rows rows, T pivot)
 {
@@ -1772,16 +1786,10 @@ private struct AkinshinPartitionRows(Rows, Nodes)
         const hit = findWeightedPartition!(false, true)(rows, nodes, total, boundary);
         const mass = rows[hit.first].cumulative;
         const start = reflected ? total - hit.through : hit.before;
-        // The pivot may span multiple identical (value, weight) rows.
-        size_t lo, hi = hit.end - hit.first - 1;
-        while (lo < hi)
-        {
-            const mid = lo + (hi - lo) / 2;
-            if (boundary.before(start + (mid + 1) * mass)) lo = mid + 1;
-            else hi = mid;
-        }
-        remember(reflected ? hit.end - 1 - lo : hit.first + lo, hit);
-        return (reflected ? length - hit.end : hit.first) + lo;
+        const offset = pivotRowOffset(hit.end - hit.first, start, mass,
+            (real prefix) => boundary.before(prefix));
+        remember(reflected ? hit.end - 1 - offset : hit.first + offset, hit);
+        return (reflected ? length - hit.end : hit.first) + offset;
     }
 
     Row rowAt(size_t i, real before)
@@ -1880,18 +1888,10 @@ struct PartitionedFractionalRankQuantileTable(Iterator, StateIterator, QuantileA
         const target = E(state.total) * E(probability);
         const hit = findWeightedPartition!(false, true)(rows, cache, state.total, target);
         const mass = rows[hit.first].cumulative;
-        // A pivot can cover several identical (value, weight) pairs. Find
-        // the first row reaching the target without rounding a quotient.
-        size_t row = hit.first, last = hit.end - 1;
-        while (row < last)
-        {
-            const mid = row + (last - row) / 2;
-            if (target > E(hit.before + (mid + 1 - hit.first) * mass))
-                row = mid + 1;
-            else
-                last = mid;
-        }
-        const before = hit.before + (row - hit.first) * mass;
+        const offset = pivotRowOffset(hit.end - hit.first, hit.before, mass,
+            (real prefix) => target > E(prefix));
+        const row = hit.first + offset;
+        const before = hit.before + offset * mass;
         return partitionedFractionalRankAt!(F, algorithm)(view, probability, row, before,
             mass, state.total, rawMasses, target);
     }
@@ -2182,19 +2182,10 @@ private struct TrimmedPartitionRows(Rows, Nodes)
     {
         import mir.ndslice.sorting : sort;
         import mir.primitives : DeepElementType;
-        // Each pivot group contains identical (value, mass) pairs. Locate
-        // the boundary within the group without scanning all of its rows.
         size_t locate(WeightedPartition!Mass hit, scope Boundary boundary)
         {
-            const weight = rows[hit.first].cumulative;
-            size_t lo, hi = hit.end - hit.first - 1;
-            while (lo < hi)
-            {
-                const mid = lo + (hi - lo) / 2;
-                if (boundary(hit.before + (mid + 1) * weight)) lo = mid + 1;
-                else hi = mid;
-            }
-            return hit.first + lo;
+            return hit.first + pivotRowOffset(hit.end - hit.first, hit.before,
+                rows[hit.first].cumulative, boundary);
         }
         const left = findWeightedPartition!(false, true)(rows, nodes, total, lower);
         const right = left.end < length && upper(left.through) ?
