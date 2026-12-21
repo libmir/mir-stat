@@ -277,12 +277,18 @@ The frequency family defaults to type 7. Types 1–3 calculate ordinary ranks in
 
 The owning `weightedQuantileSortFirst`, `rcWeightedQuantileSortFirst`, and `makeWeightedQuantileSortFirst` entry points prepare the positive-weight workspace without attempting batch partition selection. They use the same order detection, reversal, comparison sort, cumulative preparation and query evaluation as the ordinary sorted fallback. The allocator owns the copied rows and any batch output. A Phobos sorted range orders only the observations, so weights within ties still participate in order detection. An `assumeWeightedSorted` pair goes directly to the assume-sorted preparation. The choice of preparation is made at compile time.
 
-Weighted quantiles and weighted tables share `prepareWeightedQuantileWorkspace`.
-While copying positive-weight rows, it checks whether adjacent entries are in
-ascending or descending order by value, using the raw weight to break ties.
-Zero-weight rows are skipped. Ascending entries can be used immediately;
-descending entries are reversed in the workspace. Once both directions are
-ruled out, preparation finishes copying the rows and normally sorts them.
+Sorted table construction and one-shot calls share two preparation steps.
+`copyWeightedRows` copies positive-weight rows and detects ascending or
+descending order by value, breaking ties by raw weight.
+`orderAndAccumulateWeightedRows` uses ascending rows directly, reverses
+descending rows and sorts unordered rows before accumulating masses.
+
+`prepareWeightedQuantileWorkspace` runs both steps for sorted tables and
+calls that cannot use batch selection. Only `allocatedWeightedQuantile`
+can try selection between the two steps. It does so for eligible one-shot
+requests on unordered rows. Success supplies the answers directly. If
+selection declines, ordering and accumulation reuse the same copy, even
+when selection has already permuted some rows.
 
 The explicit `weightedQuantileAssumeSorted`, `rcWeightedQuantileAssumeSorted`, and `makeWeightedQuantileAssumeSorted` entry points require positive-weight rows ordered by observation value and then raw weight. Each copies those rows in order and calls the shared cumulative-weight preparation directly. It never partitions, reverses, or sorts the workspace. A Phobos `SortedRange` describes only the observations; callers still supply ordered weights within ties. `assumeWeightedSorted(values, weights)` borrows both aligned inputs in a `SortedWeightedObservations`. The three owning assume-sorted functions also accept this pair and unpack it for their two-input overloads. Passing that pair to `weightedQuantile`, `rcWeightedQuantile`, or `makeWeightedQuantile` dispatches to the corresponding sorted path. The allocation policy owns the positive-row workspace and any batch output. Custom scratch is released on return or failure; the caller disposes a successful custom batch result with the same allocator. Selected zeros follow the ordinary weighted convention: opposite signs compare equal.
 
@@ -298,9 +304,7 @@ uses constant extra storage and takes at most linear time.
 
 For `type1` and `type2` batches of 2 through 8 directly stored
 probabilities, integer-typed relative weights can make selection cheaper than sorting. The GC, RC, and custom
-allocator calls share this decision in `prepareWeightedQuantileWorkspace`.
-Ascending and descending inputs take their existing paths first. Reusable
-weighted tables use the ordinary preparation.
+allocator calls share the eligibility checks in `tryWeightedBatch`.
 
 A single `type1` or `type2` request can also use selection for
 integer-typed relative weights when its probability is strictly between 0 and 1.
@@ -368,8 +372,8 @@ the two operations round differently does it defer to sorted lookup. Smaller wor
 
 The internal `compareRelativeCdfBoundary` helper compares an interior type 1 or type 2 query with the cumulative mass at the end of a distinct observation value. It takes the cumulative masses at the neighboring distinct values so splitting a weight across tied rows does not introduce a boundary. For an isolated boundary, it uses the same comparison precision and type 2 tolerance as the ordinary estimator. If neighboring boundaries coincide in that precision, it compares against the stored `real` ratio with exact-boundary averaging. `relativeCdfBoundary` handles the rare case where first rounding a ratio to `real` and then to the comparison precision would select the wrong neighbor. Sorted lookup starts with a wide cumulative-mass search. When a boundary can affect the result, it checks the neighboring distinct values by row index. Borrowed sorted lookup uses the same comparison and reads only the selected observation when both neighboring row boundaries are outside the comparison window.
 
-`prepareWeightedQuantileWorkspace` prepares the sorted entries used by weighted
-quantile calls and weighted tables. Its forward prefix pass uses
+`accumulateWeightedQuantileWorkspace` receives ordered rows from both
+sorted preparation and assume-sorted calls. Its forward prefix pass uses
 `cumulativeSumInto` over a writable view of the existing cumulative-weight field:
 
 - Frequency counts use `ulong` and `Summation.naive`, preserving exact integer

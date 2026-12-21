@@ -1003,7 +1003,6 @@ private void insertWeightedRequest(Target)(scope WeightedBatchRequest!Target[] r
 package struct WeightedBatchResult(F)
 {
     F[maxWeightedBatch] values;
-    bool ready;
 }
 
 private struct FrequencyRankValue(T)
@@ -1271,13 +1270,10 @@ package bool tryWeightedBatch(WeightInterpretation interpretation, QuantileAlgo 
         return selectWeightedBatch!Work(workspace, requests, 0.0L, total, batch.values, budget);
 }
 
-// Copy the validated positive-weight observations in preparation for queries.
-// The caller retains ownership; evaluation never changes these entries.
-package auto prepareWeightedQuantileWorkspace(
-    WeightInterpretation interpretation, QuantileAlgo algorithm, RelativeQuantileMethod method = RelativeQuantileMethod.automatic, Workspace, Values, Masses, BatchArgs...)(
-    scope Workspace workspace, scope Values values, scope Masses masses, real maximum, scope auto ref BatchArgs batchArgs)
+// Copy positive rows and detect their order in the same pass.
+private WeightedRowOrder copyWeightedRows(Workspace, Values, Masses)(
+    scope Workspace workspace, scope Values values, scope Masses masses)
 {
-    import mir.ndslice.sorting: sort;
     import mir.primitives: DeepElementType;
     alias Entry = DeepElementType!Workspace;
     WeightedRowOrder order;
@@ -1293,6 +1289,13 @@ package auto prepareWeightedQuantileWorkspace(
             ++j;
         }
 
+    return order;
+}
+
+private auto orderAndAccumulateWeightedRows(WeightInterpretation interpretation,
+    QuantileAlgo algorithm, RelativeQuantileMethod method, Workspace)(
+    scope Workspace workspace, WeightedRowOrder order, real maximum)
+{
     if (!order.ascending)
     {
         if (order.descending)
@@ -1303,16 +1306,20 @@ package auto prepareWeightedQuantileWorkspace(
         }
         else
         {
-            static if (BatchArgs.length)
-                if (tryWeightedBatch!(interpretation, algorithm)(workspace, maximum, batchArgs[0], batchArgs[1]))
-                {
-                    batchArgs[1].ready = true;
-                    return WeightedQuantileState!(interpretation, algorithm).init;
-                }
-            sort!(weightedEntryLess!Entry)(workspace);
+            import mir.ndslice.sorting: sort;
+            import mir.primitives: DeepElementType;
+            sort!(weightedEntryLess!(DeepElementType!Workspace))(workspace);
         }
     }
     return accumulateWeightedQuantileWorkspace!(interpretation, algorithm, method)(workspace, maximum);
+}
+
+package auto prepareWeightedQuantileWorkspace(WeightInterpretation interpretation,
+    QuantileAlgo algorithm, RelativeQuantileMethod method = RelativeQuantileMethod.automatic,
+    Workspace, Values, Masses)(scope Workspace workspace, scope Values values, scope Masses masses, real maximum)
+{
+    const order = copyWeightedRows(workspace, values, masses);
+    return orderAndAccumulateWeightedRows!(interpretation, algorithm, method)(workspace, order, maximum);
 }
 
 // Entries are in ascending observation order, then ascending raw weight order.
@@ -1978,19 +1985,11 @@ package auto allocatedWeightedQuantile(F, WeightInterpretation interpretation, Q
     enum selectRelative = interpretation == WeightInterpretation.relative && isIntegral!Weight &&
         isWeightedInverseCDF!algorithm;
     static if (scalar)
-    {
-        enum selectBatch = preparation == WeightedQuantilePreparation.automatic &&
-            (selectFrequency || selectRelative);
-        static if (selectBatch)
-            alias levels = probabilities;
-    }
+        alias levels = probabilities;
     else
-    {
         scope auto levels = quantileSlice(probabilities);
-        enum selectBatch = preparation == WeightedQuantilePreparation.automatic &&
-            (selectFrequency || selectRelative) &&
-            isPointer!(IteratorOf!(typeof(levels)));
-    }
+    enum selectBatch = preparation == WeightedQuantilePreparation.automatic &&
+        (selectFrequency || selectRelative) && (scalar || isPointer!(IteratorOf!(typeof(levels))));
     static if (preparation == WeightedQuantilePreparation.assumeSorted)
     {
         size_t count;
@@ -2007,9 +2006,13 @@ package auto allocatedWeightedQuantile(F, WeightInterpretation interpretation, Q
     }
     else static if (selectBatch)
     {
+        const order = copyWeightedRows(workspace, values.lightScope, masses.lightScope);
         WeightedBatchResult!(Unqual!F) batch;
-        const state = prepareWeightedQuantileWorkspace!(interpretation, algorithm, method)(
-            workspace, values.lightScope, masses.lightScope, input.maximum, levels, batch);
+        const selected = !order.ascending && !order.descending &&
+            tryWeightedBatch!(interpretation, algorithm)(workspace, input.maximum, levels, batch);
+        // A declined selection may have permuted whole rows. Sort that same copy.
+        const state = selected ? WeightedQuantileState!(interpretation, algorithm).init :
+            orderAndAccumulateWeightedRows!(interpretation, algorithm, method)(workspace, order, input.maximum);
     }
     else
         const state = prepareWeightedQuantileWorkspace!(interpretation, algorithm, method)(
@@ -2039,7 +2042,7 @@ package auto allocatedWeightedQuantile(F, WeightInterpretation interpretation, Q
     else static if (scalar)
     {
         static if (selectBatch)
-            if (batch.ready)
+            if (selected)
                 return batch.values[0];
         return preparedWeightedQuantileAt!(F, interpretation, algorithm)(workspace, probabilities, state);
     }
@@ -2059,7 +2062,7 @@ package auto allocatedWeightedQuantile(F, WeightInterpretation interpretation, Q
         static if (!fixedResultLength && allocation == QuantileAllocation.custom)
             scope(failure) releaseQuantiles(context, result);
         static if (selectBatch)
-            if (batch.ready)
+            if (selected)
             {
                 foreach (i; 0 .. levels.length)
                     result[i] = batch.values[i];
