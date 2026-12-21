@@ -112,6 +112,130 @@ enum WeightInterpretation
     assert(weightedVariance!(A.twoPass)(values[], counts[]).approxEqual(50));
 }
 
+// The exact population variances straddle half the smallest subnormal.
+// Rounding the residual scale too early loses the distinction.
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.descriptive.univariate.dispersions: weightedVariance;
+    import std.math: nextDown;
+
+    float[2] x = [0, 0.10910894721746445f];
+    float[2] w = [0x1p49f, 42 * 0x1p-100f];
+    // In units of the smallest subnormal, the variance rounds as 42*x[1]^2.
+    assert(42.0 * x[1] * x[1] > 0.5);
+    assert(weightedVariance(x[], w[], true) == float.min_normal * float.epsilon);
+    x[1] = nextDown(x[1]);
+    assert(42.0 * x[1] * x[1] < 0.5);
+    assert(weightedVariance(x[], w[], true) == 0);
+}
+
+// In units of the smallest subnormal, 48*x^2 is just above 1/2 for
+// the middle input. Rounding the product 48*x first puts it below 1/2.
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.descriptive.univariate.dispersions: WVarianceAccumulator, weightedVariance;
+    import std.math: nextDown, nextUp;
+
+    enum middle = 0x1.a20bd700c2c3ep-4;
+    enum unit = double.min_normal * double.epsilon;
+    double[2] w = [0x1p474, 48 * 0x1p-600];
+    foreach (value; [nextDown(middle), middle, nextUp(middle)])
+    {
+        double[2] x = [0, value];
+        const expected = value < middle ? 0.0 : unit;
+        assert(weightedVariance(x[], w[], true) == expected);
+        WVarianceAccumulator!double online;
+        online.put(x[0], w[0]);
+        online.put(x[1], w[1]);
+        assert(online.variance(true) == expected);
+    }
+
+    // Equal weights on the two zeros make the normalized moment exactly
+    // half a subnormal unit at the stored precision.
+    double[3] x = [0, 0, 1];
+    double[3] weights = [0x1p474, 0x1p474, 0x1p-600];
+    assert(weightedVariance(x[], weights[], true) == 0);
+}
+
+// The weight ratio is one or three subnormal units. Dividing it by two
+// rounds to zero or two units, even when the final result is normal.
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.descriptive.univariate.dispersions: WVarianceAccumulator, weightedVariance;
+    import mir.stat.descriptive.multivariate: WCovarianceAccumulator;
+    import mir.math.common: approxEqual;
+    import std.math: sqrt;
+    import std.meta: AliasSeq;
+
+    static foreach (T; AliasSeq!(float, double))
+    {{
+        enum T far = is(T == float) ? 0x1p60 : 0x1p500;
+        enum T light = is(T == float) ? 0x1p-100 : 0x1p-600;
+        enum T heavy = is(T == float) ? 0x1p49 : 0x1p474;
+        // Restoring only one factor of two before dividing by four
+        // would still round this variance to zero.
+        T[5] values = [2, 0, 0, 0, 0];
+        T[5] weights = [light, heavy, heavy, heavy, heavy];
+        assert(weightedVariance(values[], weights[], true) == T.min_normal * T.epsilon);
+
+        foreach (k; [1, 3])
+        {
+            T[3] x = [far, 0, 0], w = [k * light, heavy, heavy];
+            // The light observation contributes all the spread at this
+            // precision. Apply its weight before dividing by the total.
+            const mean = (far * w[0]) / (2 * heavy);
+            const population = far * mean;
+            assert(weightedVariance(x[], w[], true) == population);
+            WVarianceAccumulator!T online;
+            foreach (i; 0 .. x.length)
+                online.put(x[i], w[i]);
+            assert(online.variance(true) == population);
+
+            // With the light observation last, its share of the total
+            // underflows before multiplication by the distant value.
+            WVarianceAccumulator!T last, batch;
+            WCovarianceAccumulator!T paired, pairedBatch;
+            T[3] y = [-far, 0, 0];
+            foreach_reverse (i; 0 .. x.length)
+            {
+                last.put(x[i], w[i]);
+                paired.put(x[i], y[i], w[i]);
+            }
+            assert(last.mean == mean);
+            assert(paired.meanLeft == mean && paired.meanRight == -mean);
+            T[3] reversedX = [0, 0, far], reversedW = [heavy, heavy, w[0]];
+            batch.put(reversedX[], reversedW[]);
+            pairedBatch.put(reversedX[], reversedX[], reversedW[]);
+            assert(batch.mean == mean);
+            assert(pairedBatch.meanLeft == mean && pairedBatch.meanRight == mean);
+
+            foreach (reverse; [false, true])
+            {
+                WVarianceAccumulator!T[2] v;
+                WCovarianceAccumulator!T[2] c;
+                v[reverse].put(far, w[0]);
+                c[reverse].put(far, -far, w[0]);
+                foreach (i; 0 .. 2)
+                {
+                    v[!reverse].put(0, heavy);
+                    c[!reverse].put(0, 0, heavy);
+                }
+                v[0].put(v[1]);
+                c[0].put(c[1]);
+                assert(v[0].mean == mean);
+                assert(c[0].meanLeft == mean && c[0].meanRight == -mean);
+                assert(v[0].variance(true) == population);
+                assert(v[0].variance(false) == 2 * population);
+                assert(v[0].standardDeviation(true).approxEqual(sqrt(population), 8 * T.epsilon, T(0)));
+                assert(c[0].covariance(true) == -population);
+            }
+        }
+    }}
+}
+
 version(mir_stat_test)
 @safe pure nothrow @nogc unittest
 {

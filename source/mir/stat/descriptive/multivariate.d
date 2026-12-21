@@ -7020,9 +7020,19 @@ private struct WeightedPairAccumulator(T, WeightInterpretation interpretation,
                 originLeft = vx; originRight = vy;
                 offsetLeft = offsetRight = 0;
             }
-            const fraction = (b > a ? -a : b) / total;
-            shiftMean(originLeft, offsetLeft, dx * fraction);
-            shiftMean(originRight, offsetRight, dy * fraction);
+            // The total is bounded by the observation count. Multiply
+            // first when b / total could lose precision at that bound.
+            if (b < T.min_normal * size_t.max)
+            {
+                shiftMean(originLeft, offsetLeft, (dx * b) / total);
+                shiftMean(originRight, offsetRight, (dy * b) / total);
+            }
+            else
+            {
+                const fraction = (b > a ? -a : b) / total;
+                shiftMean(originLeft, offsetLeft, dx * fraction);
+                shiftMean(originRight, offsetRight, dy * fraction);
+            }
         }
         ++positiveCount;
     }
@@ -7096,6 +7106,7 @@ private struct WeightedPairAccumulator(T, WeightInterpretation interpretation,
     /// Merge the same accumulator type, including self-merges.
     void put(const ref WeightedPairAccumulator other)
     {
+        import std.math: abs;
         if (other.positiveCount == 0) return;
         // Only compare addresses; neither pointer escapes or is dereferenced.
         // The trusted boundary also supports builds without DIP1000.
@@ -7141,9 +7152,13 @@ private struct WeightedPairAccumulator(T, WeightInterpretation interpretation,
                 originLeft = other.originLeft; originRight = other.originRight;
                 offsetLeft = other.offsetLeft; offsetRight = other.offsetRight;
             }
-            const fraction = (b > a ? -a : b) / total;
-            shiftMean(originLeft, offsetLeft, dx * fraction);
-            shiftMean(originRight, offsetRight, dy * fraction);
+            // Divide the differences first if the smaller mass would lose
+            // precision when divided by the total.
+            const signedMass = b > a ? -a : b;
+            const fraction = signedMass / total;
+            const tiny = abs(fraction) < T.min_normal;
+            shiftMean(originLeft, offsetLeft, tiny ? (dx / total) * signedMass : dx * fraction);
+            shiftMean(originRight, offsetRight, tiny ? (dy / total) * signedMass : dy * fraction);
         }
         positiveCount += other.positiveCount;
     }
