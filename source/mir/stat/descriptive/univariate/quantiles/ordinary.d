@@ -1956,17 +1956,41 @@ private void writeQuantileEndpoints(P, O, T)(scope P levels, scope O output, T l
         output[i] = cast(O.DeepElement)(levels[i] == 0 ? low : high);
 }
 
-// Return the interior index of an eligible endpoint-first mixed batch.
-// Zero means ordinary selection: eligible interior indices are always 1 or 2.
-private size_t mixedQuantileInterior(P)(size_t observationCount, scope P levels)
+// Return the interior index, or levels.length for ordinary selection.
+private size_t mixedQuantileInterior(Element, P)(size_t observationCount, scope P levels)
 {
-    if (__ctfe || observationCount < 64 || levels.length != 3 ||
-        (levels[0] != 0 && levels[0] != 1))
-        return 0;
+    if (__ctfe || observationCount < 64 || levels.length != 3)
+        return levels.length;
+    if (levels[0] != 0 && levels[0] != 1)
+    {
+        // Keep interior-first integer batches on the usual selection path,
+        // which can reuse cached ranks for both endpoints.
+        static if (isFloatingPoint!Element)
+            if (levels[0] > 0 && levels[0] < 1 &&
+                ((levels[1] == 0 && levels[2] == 1) || (levels[1] == 1 && levels[2] == 0)))
+                return 0;
+        return levels.length;
+    }
     const other = 1 - levels[0];
     const interior = levels[1] == other ? 2 : 1;
     const p = levels[interior];
-    return levels[3 - interior] == other && p > 0 && p < 1 ? interior : 0;
+    return levels[3 - interior] == other && p > 0 && p < 1 ? interior : levels.length;
+}
+
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    const double[3][2] mixed = [[0.25, 0, 1], [0.25, 1, 0]];
+    foreach (ref levels; mixed)
+    {
+        assert(mixedQuantileInterior!double(63, levels[]) == levels.length);
+        assert(mixedQuantileInterior!double(64, levels[]) == 0);
+        assert(mixedQuantileInterior!float(64, levels[]) == 0);
+        assert(mixedQuantileInterior!int(256, levels[]) == levels.length);
+    }
+    const double[3][3] other = [[0.25, 0, 0], [0.25, 1, 1], [0.25, 0, 0.75]];
+    foreach (ref levels; other)
+        assert(mixedQuantileInterior!double(64, levels[]) == levels.length);
 }
 
 // Complete the observation copy even when floating data require ordinary
@@ -2032,8 +2056,8 @@ private auto allocatedQuantile(F, QuantileAlgo algorithm, bool modify,
                    (isIntegral!Element || is(Element == float) || is(Element == double)) &&
                    canScanEndpoints!(typeof(flat), Probability, Result))
         {
-            const interior = mixedQuantileInterior(flat.length, probability);
-            if (interior != 0)
+            const interior = mixedQuantileInterior!Element(flat.length, probability);
+            if (interior < probability.length)
             {
                 const p = probability[interior];
                 Element low, high;
@@ -4843,7 +4867,10 @@ version(mir_stat_test)
     {{
         T[65] values;
         foreach (i, ref value; values) value = cast(T)(cast(int)((i * 37) % 65) - 32);
-        const double[3][2] batches = [[1.0, 0.25, 0], [0.0, 1, 0.25]];
+        const double[3][6] batches = [
+            [0.0, 0.25, 1], [1.0, 0.25, 0], [0.0, 1, 0.25],
+            [1.0, 0, 0.25], [0.25, 0, 1], [0.25, 1, 0]];
+        const original = values;
         foreach (ref levels; batches)
         {
             QuantileTestAllocator!() allocator;
@@ -4851,17 +4878,33 @@ version(mir_stat_test)
             foreach (i, p; levels) assert(result[i] == (p == 0 ? -32 : p == 1 ? 32 : -16));
             assert(allocator.allocations == 2 && allocator.releases == 1);
             allocator.dispose(result.field);
+            assert(allocator.allocations == allocator.releases);
+            assert(values == original);
         }
-        values[] = 0;
-        values[0] = -1;
-        values[1] = 1;
-        values[2] = -T(0);
-        const double[3] levels = [1, 0.5, 0];
-        auto reference = values;
-        T[3] expected;
-        quantileInto(reference[], levels[], expected[]);
-        auto result = rcquantile(values[], levels[]);
-        foreach (i; 0 .. 3) assert(result[i] is expected[i]);
+        const double[3][3] zeroBatches = [[1, 0.5, 0], [0.5, 0, 1], [0.5, 1, 0]];
+        // Exercise negative zero both inside the sample and at the extrema.
+        foreach (extent; 0 .. 2)
+        {
+            values[] = 0;
+            values[2] = -T(0);
+            if (extent)
+            {
+                values[0] = -1;
+                values[1] = 1;
+            }
+            T[65] copy;
+            T low, high;
+            assert(!copyQuantileExtrema!true(values[], copy[], low, high));
+            foreach (i; 0 .. values.length) assert(copy[i] is values[i]);
+            foreach (ref levels; zeroBatches)
+            {
+                auto reference = values;
+                T[3] expected;
+                quantileInto(reference[], levels[], expected[]);
+                auto result = rcquantile(values[], levels[]);
+                foreach (i; 0 .. 3) assert(result[i] is expected[i]);
+            }
+        }
     }}
 }
 

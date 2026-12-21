@@ -117,12 +117,9 @@ flowchart TD
     UNCACHED --> NEXT
 ```
 
-Type and storage eligibility is checked by `allocatedQuantile` before it calls the helpers. `mixedQuantileInterior` recognizes a batch of exactly three probabilities with N >= 64, beginning with an endpoint and containing both endpoints and one strictly interior probability. It returns index 1 or 2; zero means ordinary selection. This shortcut applies to integers, `float`, and `double` when copying is required.
+When copying at least 64 directly stored observations, `allocatedQuantile` can collect the minimum and maximum during the copy and select only the interior rank or ranks. The batch must contain exactly three directly stored probabilities, both endpoints and one strictly interior probability. `mixedQuantileInterior` returns the interior index, or the batch length when ordinary selection should handle the request.
 
-For example, 100 integer observations and probabilities `[0, 0.5, 1]` use the copy to record the minimum and maximum, then select only the median. `[0.5, 0, 1]` retains ordinary caller-order selection. The shortcut does not apply to `real` mixed batches or to `allowModifySlice=true`.
-At 256 or more integer observations, `[0.5, 0, 1]` instead uses adaptive caching
-and the interior-first, endpoints-last schedule; `[0, 0.5, 1]` still takes the
-copy-and-extrema shortcut when copying is required.
+For `float` and `double` observations, both `[0, 0.5, 1]` and `[0.5, 0, 1]` qualify, as do the other four permutations. For integers, the first probability must be an endpoint. With 100 integer observations, `[0.5, 0, 1]` uses uncached caller-order selection. At 256 or more it uses adaptive caching and defers the endpoints. The shortcut does not apply to `real` observations or to `allowModifySlice=true`.
 
 ## Request scheduling
 
@@ -243,7 +240,7 @@ Freedman-Diaconis bin counts using either Harrell-Davis estimator sort the obser
 | Behavior | Integers | float/double | real |
 |---|---|---|---|
 | Endpoint-only extrema scan | Comparisons | Ordered bit keys | Comparisons with signed-zero handling |
-| Mixed-batch copy and extrema scan | Supported | Supported with fallback | Ordinary copy and selection |
+| Mixed-batch copy and extrema scan | Endpoint first | Any order, with fallback | Ordinary copy and selection |
 | Cached interior-first, endpoints-last schedule | Supported | Caller order | Caller order |
 
 - Endpoint-only scanning requires N >= 2, K >= 2, and every probability equal to 0 or 1. It requires directly stored observations and probabilities and a numeric result type. Direct quantileInto calls additionally require directly stored output.
