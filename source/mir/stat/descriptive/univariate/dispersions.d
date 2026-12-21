@@ -3315,7 +3315,13 @@ struct WVarianceAccumulator(T,
                 origin = value;
                 offset = 0;
             }
-            shiftMean(delta * ((b > a ? -a : b) / total));
+            // Each scaled weight is at most one, so size_t.max bounds the
+            // total. Only a very small incoming weight risks underflow in
+            // b / total. Such a weight cannot be the heavier side.
+            if (b < T.min_normal * size_t.max)
+                shiftMean((delta * b) / total);
+            else
+                shiftMean(delta * ((b > a ? -a : b) / total));
         }
         ++positiveCount;
     }
@@ -3383,6 +3389,7 @@ struct WVarianceAccumulator(T,
     /// Merge a partition with the same type, interpretation, algorithm and summation.
     void put(scope const ref WVarianceAccumulator other)
     {
+        import std.math: abs;
         if (other.positiveCount == 0) return;
         // Snapshot scalar state before mutation, including for self-merges.
         const otherCount = other.positiveCount;
@@ -3427,14 +3434,29 @@ struct WVarianceAccumulator(T,
         pairs.put((otherPairs * ratio) * ratio);
         pairs.put(a * b);
         mergeMoment(otherMoment * ratio, otherMomentScale);
-        addMoment(delta, (a / total) * b);
+        const signedMass = b > a ? -a : b;
+        const fraction = signedMass / total;
+        T adjustment;
+        if (abs(fraction) < T.min_normal)
+        {
+            // Dividing the smaller mass first can round it to zero.
+            // Divide the larger mass for M2 and the mean difference for
+            // the shift, so the smaller mass survives both products.
+            addMoment(delta, a < b ? (b / total) * a : (a / total) * b);
+            adjustment = (delta / total) * signedMass;
+        }
+        else
+        {
+            addMoment(delta, (a / total) * b);
+            adjustment = delta * fraction;
+        }
         // Keep both parts of the heavier mean as the starting point.
         if (b > a)
         {
             origin = otherOrigin;
             offset = otherOffset;
         }
-        shiftMean(delta * ((b > a ? -a : b) / total));
+        shiftMean(adjustment);
         positiveCount += otherCount;
     }
     /// Number of positive-weight input rows, not the sum of frequency counts.
@@ -3482,7 +3504,67 @@ struct WVarianceAccumulator(T,
     T variance(bool isPopulation = false) const @property
     {
         T normalized = cast(T) moment2.sum / varianceDenominator(isPopulation);
+        if (normalized < T.min_normal)
+            return restoreSmallVariance(isPopulation);
         return (normalized * momentScale) * momentScale;
+    }
+
+    private T restoreSmallVariance(bool isPopulation) const
+    {
+        if (momentScale == 0) return 0;
+        // All products and ratios of these float inputs fit in double.
+        // Round only once at the boundary between zero and a subnormal.
+        static if (is(T == float))
+        {
+            // DMD can elide the narrowing conversion when an inlined
+            // result is compared directly with zero.
+            version (DigitalMars) pragma(inline, false);
+            return cast(T) ((cast(double) moment2.sum / varianceDenominator(isPopulation))
+                * momentScale * momentScale);
+        }
+        else
+        {
+            // Leave room for residual scales below one. Using min_normal here
+            // would round the last factor to a subnormal before multiplication.
+            // The scaled quotient is at most epsilon, so the first product fits.
+            enum T factor = T.min_normal / T.epsilon;
+            const moment = cast(T) moment2.sum;
+            const denominator = varianceDenominator(isPopulation);
+            const scaled = (moment / factor) / denominator;
+            const result = (scaled * momentScale) * (momentScale * factor);
+            static if (is(T == double))
+            {
+                enum unit = double.min_normal * double.epsilon;
+                if (result <= unit && moment > 0)
+                    return roundSmallestVariance(moment / unit, momentScale, denominator);
+            }
+            return result;
+        }
+    }
+
+    // Compare the variance in subnormal units with 1/2 before rounding.
+    // The rounded first product alone can put the result on the wrong
+    // side of the midpoint. An exact tie rounds to zero.
+    private static double roundSmallestVariance(double units, double scale, double denominator)
+    {
+        // Dekker's split keeps the product errors without requiring a
+        // hardware fused multiply-add. Here units is at most the observation
+        // count divided by epsilon, and units * scale^^2 is at most about
+        // 1.5 * denominator, so the splits cannot overflow.
+        static double productError(double a, double b, double product)
+        {
+            enum splitter = 0x1p27 + 1.0;
+            const ca = splitter * a, cb = splitter * b;
+            const ah = ca - (ca - a), al = a - ah;
+            const bh = cb - (cb - b), bl = b - bh;
+            return ((ah * bh - product) + ah * bl + al * bh) + al * bl;
+        }
+        const first = units * scale;
+        const second = first * scale;
+        const error = productError(units, scale, first) * scale
+            + productError(first, scale, second);
+        return (second - denominator * 0.5) + error > 0
+            ? double.min_normal * double.epsilon : 0;
     }
 
     /// Standard deviation calculated without first forming the unscaled variance.
