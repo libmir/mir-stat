@@ -6844,12 +6844,92 @@ private void weightedScaleSum(T, Summation mode)(ref Summator!(T, mode) sum, T f
 // to overflow or underflow in an intermediate quotient or product.
 private T weightedRestoreProduct(T)(T value, T left, T right, T denominator)
 {
-    import std.math: frexp, ldexp;
+    import std.math: fabs, frexp, ldexp;
     if (value == 0 || left == 0 || right == 0) return T(0);
+    static if (is(T == float))
+    {
+        // Keep the final conversion out of the batch loop. The product
+        // and quotient fit in double, but rounding to double can create
+        // a false tie when the result is narrowed to a subnormal float.
+        pragma(inline, false);
+        const result = (cast(double) value * left) * right / denominator;
+        if (!(fabs(result) <= T.min_normal))
+        {
+            // A direct cast can retain excess precision in DMD's x87
+            // return register even when this function is not inlined.
+            T rounded = cast(T) result;
+            return rounded;
+        }
+    }
+
     int ev, el, er, ed;
     const v = frexp(value, ev), l = frexp(left, el), r = frexp(right, er);
     const d = frexp(denominator, ed);
-    return ldexp(((v * l) * r) / d, ev + el + er - ed);
+    const exponent = ev + el + er - ed;
+    static if (is(T == float) || is(T == double))
+    {
+        enum unitExponent = T.min_exp - T.mant_dig;
+        static if (is(T == double))
+        {
+            // The magnitude of the fraction is in [1/8, 2).
+            const fraction = ((v * l) * r) / d;
+            if (exponent > T.min_exp + 1)
+                return ldexp(fraction, exponent);
+            if (exponent >= T.min_exp - 1 &&
+                !(ldexp(fabs(fraction), exponent - T.min_exp + 1) <= 1))
+                return ldexp(fraction, exponent);
+        }
+        if (exponent < unitExponent - 1)
+            return value < 0 ? -T(0) : T(0);
+        const magnitude = subnormalCovariance(fabs(v), l, r, d, exponent - unitExponent);
+        return value < 0 ? -magnitude : magnitude;
+    }
+    else
+        return ldexp(((v * l) * r) / d, exponent);
+}
+
+// Compute the quotient and remainder in subnormal units before rounding
+// to even. Returning an integral number of units also avoids relying on
+// an x87 return register to narrow the result to the requested precision.
+private T subnormalCovariance(T)(T v, T l, T r, T d, int exponent)
+{
+    import mir.bignum.fixed: UInt;
+    enum bits = T.mant_dig;
+    enum scale = 1UL << bits;
+    // Each frexp mantissa contributes at most 53 bits. The numerator needs
+    // 3 * bits and the denominator at most 3 * bits + 1 since exponent >= -1.
+    alias Wide = UInt!(is(T == float) ? 128 : 192);
+    auto numerator = Wide(cast(ulong) (v * scale));
+    numerator *= cast(ulong) (l * scale);
+    numerator *= cast(ulong) (r * scale);
+    const denominator = Wide(cast(ulong) (d * scale)) << (2 * bits - exponent);
+    Wide remainder;
+    ulong units;
+    if (__ctfe)
+    {
+        // UInt.divMod reinterprets its storage, which CTFE cannot do.
+        // The quotient is below 2^^(exponent + 1), so start at bit
+        // exponent. For exponent == -1 only the remainder matters.
+        remainder = numerator;
+        foreach_reverse (i; 0 .. exponent + 1)
+        {
+            const divisor = denominator << i;
+            if (remainder >= divisor)
+            {
+                remainder -= divisor;
+                units |= 1UL << i;
+            }
+        }
+    }
+    else
+    {
+        remainder = denominator;
+        units = cast(ulong) numerator.divMod(remainder);
+    }
+    const twice = remainder << 1;
+    if (twice > denominator || (twice == denominator && (units & 1)))
+        ++units;
+    return units * (T.min_normal * T.epsilon);
 }
 
 private void weightedMergeSum(T, Summation mode)(ref Summator!(T, mode) target,
@@ -7637,6 +7717,134 @@ unittest
     const corr = weightedCorrelation!(CorrelationAlgo.hybrid, Summation.fast)(x[], y[], w[]);
     assert(cov.approxEqual(-736.0f / w[$ - 1], 8 * float.epsilon, 0.0f));
     assert(corr.approxEqual(-736.0f / 1636, 8 * float.epsilon, 0.0f));
+}
+
+// With two equal weights the population covariance is x[1] * y[1] / 4
+// when both first observations are zero.
+version(mir_stat_test)
+@safe pure nothrow @nogc
+unittest
+{
+    import std.meta: AliasSeq;
+    import mir.stat.descriptive.univariate.dispersions: weightedVariance;
+    static foreach (T; AliasSeq!(float, double))
+    {{
+        enum T unit = T.min_normal * T.epsilon;
+        enum T a = is(T == float) ? 0x1p-74 : 0x1p-537;
+        enum T b = is(T == float) ? 0x1p-74 : 0x1p-536;
+        T[2] x = [0, a], y = [0, -b], w = [1, 1];
+        // Exactly half a unit rounds to zero. The sample result is twice as large.
+        assert(weightedCovariance(x[], y[], w[], true) == 0);
+        assert(weightedCovariance(x[], y[], w[]) == -unit);
+
+        // (1 + eps) * (1 - eps/2) rounds to one, but is strictly larger.
+        x[1] *= 1 + T.epsilon;
+        y[1] *= 1 - T.epsilon / 2;
+        assert(weightedCovariance(x[], y[], w[], true) == -unit);
+        WCovarianceAccumulator!T acc;
+        acc.put(0, 0, 1);
+        acc.put(x[1], y[1], 1);
+        assert(acc.covariance(true) == -unit);
+
+        // The light observation puts the variance just above half a unit.
+        x[1] = is(T == float) ? 0.10910894721746445f : 0x1.a20bd700c2c3ep-4;
+        w[0] = is(T == float) ? 0x1p49 : 0x1p474;
+        w[1] = is(T == float) ? 42 * 0x1p-100 : 48 * 0x1p-600;
+        // Store the reference at T precision even on x87.
+        const T variance = weightedVariance(x[], w[], true);
+        assert(variance == unit);
+        assert(weightedCovariance(x[], x[], w[], true) == unit);
+    }}
+}
+
+// With equal weights, the population covariance is x[1] * y[1] / 4.
+version(mir_stat_test)
+@safe pure nothrow @nogc
+unittest
+{
+    import std.math: signbit;
+    double[2] w = [1, 1];
+    double[2] x = [0, 0x1.8p-510], y = [0, 0x1.8p-511];
+    // The mantissas place the result just above the normal boundary.
+    assert(weightedCovariance(x[], y[], w[], true) == 1.125 * double.min_normal);
+
+    // Both signs must survive rounding well below half a subnormal unit.
+    x[1] = 0x1p-540;
+    y[1] = -x[1];
+    const positive = weightedCovariance(x[], x[], w[], true);
+    const negative = weightedCovariance(x[], y[], w[], true);
+    assert(positive == 0 && !signbit(positive));
+    assert(negative == 0 && signbit(negative));
+}
+
+// The three float significands multiply to 2^^57 + 15. Rounding that
+// product to double loses the excess above half a subnormal unit.
+version(mir_stat_test)
+@safe pure nothrow @nogc
+unittest
+{
+    enum unit = float.min_normal * float.epsilon;
+    float[2] w = [0x1p49f, 167189 * 0x1p-100f];
+    float[2] x = [0, 236317 * 0x1p-29f], y = [0, 3647599 * 0x1p-29f];
+    assert(weightedCovariance(x[], y[], w[], true) == unit);
+    assert(weightedCovariance(y[], x[], w[], true) == unit);
+    WCovarianceAccumulator!float acc;
+    acc.put(0, 0, w[0]);
+    acc.put(x[1], y[1], w[1]);
+    assert(acc.covariance(true) == unit);
+
+    // Just above min_normal, the ordinary path must also round to float
+    // before a caller compares the return value directly on x87.
+    w[] = 1;
+    x[1] = 0x1.806fdp-74f;
+    y[1] = 0x1.54f21p-51f;
+    assert(weightedCovariance(x[], y[], w[], true) == float.min_normal);
+}
+
+// Subnormal weighted covariance must also work in constant expressions.
+version(mir_stat_test)
+@safe pure nothrow @nogc
+unittest
+{
+    static T population(T)(T value)
+    {
+        T[2] x = [0, value], w = [1, 1];
+        return weightedCovariance(x[], x[], w[], true);
+    }
+    static assert(population(0x1p-73f) == 2 * float.min_normal * float.epsilon);
+    static assert(population(0x1.deeea11683f49p-536) == 3 * double.min_normal * double.epsilon);
+    static assert(population(0x1.752e50db3a3a2p-535) == 9 * double.min_normal * double.epsilon);
+}
+
+// Rounding the product first can create a false tie at larger subnormals.
+version(mir_stat_test)
+@safe pure nothrow @nogc
+unittest
+{
+    enum unit = double.min_normal * double.epsilon;
+    enum e = double.epsilon;
+    double[2] w = [1, 1];
+    double[2] x = [0, 0x1p-536 * (1.5 + 2 * e)];
+    double[2] y = [0, 0x1p-536 * (1 - 1.5 * e)];
+    // (1.5 + 2e) * (1 - 1.5e) is just below 1.5 units.
+    assert(weightedCovariance(x[], y[], w[], true) == unit);
+    x[1] = 0x1p-536;
+    y[1] = 1.5 * x[1];
+    assert(weightedCovariance(x[], y[], w[], true) == 2 * unit);
+    y[1] = 2.5 * x[1];
+    assert(weightedCovariance(x[], y[], w[], true) == 2 * unit);
+
+    // The exact squares divided by four are just below 3.5 and above 8.5 units.
+    foreach (i, z; [0x1.deeea11683f49p-536, 0x1.752e50db3a3a2p-535])
+    {
+        x[1] = z;
+        const expected = (i == 0 ? 3 : 9) * unit;
+        assert(weightedCovariance(x[], x[], w[], true) == expected);
+        WCovarianceAccumulator!double acc;
+        acc.put(0, 0, 1);
+        acc.put(z, z, 1);
+        assert(acc.covariance(true) == expected);
+    }
 }
 
 // A dominant pair can disappear in the subtraction from a distant origin.
