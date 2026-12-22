@@ -1334,9 +1334,7 @@ private WeightedRowOrder copyWeightedRows(Workspace, Values, Masses)(
     return order;
 }
 
-private auto orderAndAccumulateWeightedRows(WeightInterpretation interpretation,
-    QuantileAlgo algorithm, RelativeQuantileMethod method, Workspace)(
-    scope Workspace workspace, WeightedRowOrder order, real maximum)
+private void orderWeightedRows(Workspace)(scope Workspace workspace, WeightedRowOrder order)
 {
     if (!order.ascending)
     {
@@ -1353,7 +1351,6 @@ private auto orderAndAccumulateWeightedRows(WeightInterpretation interpretation,
             sort!(weightedEntryLess!(DeepElementType!Workspace))(workspace);
         }
     }
-    return accumulateWeightedQuantileWorkspace!(interpretation, algorithm, method)(workspace, maximum);
 }
 
 package auto prepareWeightedQuantileWorkspace(WeightInterpretation interpretation,
@@ -1361,7 +1358,8 @@ package auto prepareWeightedQuantileWorkspace(WeightInterpretation interpretatio
     Workspace, Values, Masses)(scope Workspace workspace, scope Values values, scope Masses masses, real maximum)
 {
     const order = copyWeightedRows(workspace, values, masses);
-    return orderAndAccumulateWeightedRows!(interpretation, algorithm, method)(workspace, order, maximum);
+    orderWeightedRows(workspace, order);
+    return accumulateWeightedQuantileWorkspace!(interpretation, algorithm, method)(workspace, maximum);
 }
 
 // Entries are in ascending observation order, then ascending raw weight order.
@@ -1502,6 +1500,158 @@ package auto accumulateWeightedQuantileMasses(WeightInterpretation interpretatio
         return accumulateCumulativeQuantileMasses!(interpretation, algorithm)(cumulativeWeights, maximum, upperWeights);
 }
 
+private real massDivisor(real maximum) @safe pure nothrow @nogc
+{
+    import std.math: frexp;
+    int exponent;
+    // Recover the power of two exactly even for a subnormal maximum.
+    // The largest scaled weight is in [1, 2).
+    return maximum / (2 * frexp(maximum, exponent));
+}
+
+private enum narrowCdf(WeightInterpretation interpretation, QuantileAlgo algorithm) =
+    real.mant_dig == double.mant_dig && interpretation == WeightInterpretation.relative &&
+    isWeightedInverseCDF!algorithm;
+
+// Express both stored expansions in units of the smallest subnormal. Each
+// scaled weight is below two, so a size_t row count bounds the total.
+static if (real.mant_dig == double.mant_dig)
+private real exactCdfBoundary(WeightedQuantileExpansion mass, WeightedQuantileExpansion total)
+    @safe pure nothrow @nogc
+{
+    import mir.bignum.integer : BigInt;
+    import std.math : fabs, frexp, ldexp;
+    enum bits = real.mant_dig - real.min_exp + size_t.sizeof * 8 + 3;
+    alias Mass = BigInt!((bits + 63) / 64);
+
+    static Mass units(real value)
+    {
+        if (value == 0) return Mass.init;
+        int exponent;
+        const fraction = frexp(fabs(value), exponent);
+        auto significand = cast(ulong)ldexp(fraction, real.mant_dig);
+        // A subnormal significand has trailing zeros after frexp.
+        if (exponent < real.min_exp)
+            significand >>= real.min_exp - exponent;
+        Mass result = Mass(significand);
+        if (exponent > real.min_exp)
+            result <<= exponent - real.min_exp;
+        return result;
+    }
+
+    static Mass combined(WeightedQuantileExpansion value)
+    {
+        auto result = units(value.hi);
+        auto low = units(value.lo);
+        if (value.lo < 0) result -= low;
+        else result += low;
+        return result;
+    }
+
+    const part = combined(mass), width = combined(total);
+    if (!part.length) return 0;
+    if (part >= width) return 1;
+    return roundedMassFraction(part, width);
+}
+
+// When real has no extra precision, rounding a prefix or the total before
+// division can turn a strict inequality into a half-mass tie. Keep exact
+// scaled prefixes in place until the first addition that loses a bit.
+// Only a single-use workspace may replace irrelevant boundaries by 0 or 1.
+// Tables and batches omit the query and retain every boundary.
+private void accumulateRelativeCdf(Cumulative, P = typeof(null))(
+    scope Cumulative masses, real divisor, P query = P.init)
+{
+    alias E = WeightedQuantileExpansion;
+    enum singleQuery = !is(P == typeof(null));
+    E prefix;
+    size_t first;
+    for (; first < masses.length; ++first)
+    {
+        const next = E.normalized(prefix.hi, masses[first] / divisor);
+        if (next.lo != 0) break;
+        prefix = next;
+        masses[first] = prefix.hi;
+    }
+    if (first == masses.length) return;
+
+    static void add(ref E sum, real weight)
+    {
+        const next = E.normalized(sum.hi, weight);
+        sum.hi = next.hi;
+        sum.lo += next.lo;
+    }
+
+    // Entries from first onward still hold raw weights. Compute the total
+    // before replacing them with normalized boundaries.
+    auto total = prefix;
+    foreach (i; first .. masses.length)
+        add(total, masses[i] / divisor);
+    total = E.normalized(total.hi, total.lo);
+
+    static real boundary(E mass, E total)
+    {
+        import std.math : sqrt;
+        const q = mass.hi / total.hi;
+        if (mass.lo == 0 && total.lo == 0) return q;
+        // Leave room for products and residuals two significands below q.
+        enum tiny = real.min_normal / (real.epsilon * real.epsilon);
+        if (q < tiny) return exactCdfBoundary(mass, total);
+        const remainder = mass - total * E(q);
+        const corrected = E.normalized(q, remainder.hi / total.hi);
+        // The correction has a rounding error of order epsilon squared
+        // relative to q. Widen the trailing term by sqrt(epsilon) to
+        // cover that error near a midpoint. This only selects the exact
+        // fallback and never changes the type 2 averaging tolerance.
+        enum guardFactor = 1 + sqrt(real.epsilon);
+        if (corrected.hi + corrected.lo * guardFactor != corrected.hi)
+            return exactCdfBoundary(mass, total);
+        return corrected.hi;
+    }
+
+    size_t start;
+    static if (singleQuery)
+    {
+        // A block can be skipped only if its last corrected boundary is
+        // strictly below the query. Keep the prefix at the start of the
+        // first possible block so its rows can be evaluated individually.
+        enum stride = 16;
+        while (masses.length - start > stride)
+        {
+            const end = start + stride;
+            auto probe = prefix;
+            foreach (i; start .. end)
+                if (i >= first)
+                    add(probe, masses[i] / divisor);
+            const mass = end <= first ? E(masses[end - 1]) : E.normalized(probe.hi, probe.lo);
+            if (boundary(mass, total) >= query) break;
+            foreach (i; start .. end) masses[i] = 0;
+            prefix = probe;
+            start = end;
+        }
+    }
+    foreach (i; start .. masses.length - 1)
+    {
+        if (i >= first)
+            add(prefix, masses[i] / divisor);
+        const mass = i < first ? E(masses[i]) : E.normalized(prefix.hi, prefix.lo);
+        const cdf = boundary(mass, total);
+        masses[i] = cdf;
+        // Keep all neighbors within the type 2 averaging tolerance,
+        // including any that round to the same boundary.
+        static if (singleQuery)
+        {
+            if (compareIsolatedCdfBoundary!(QuantileAlgo.type2)(cast(real)query, cdf) < 0)
+            {
+                foreach (j; i + 1 .. masses.length) masses[j] = 1;
+                return;
+            }
+        }
+    }
+
+    masses[masses.length - 1] = 1;
+}
+
 private auto accumulateCumulativeQuantileMasses(WeightInterpretation interpretation, QuantileAlgo algorithm,
     Cumulative, Upper = typeof(null))(scope Cumulative cumulativeWeights, real maximum, scope Upper upperWeights = Upper.init)
 {
@@ -1510,15 +1660,7 @@ private auto accumulateCumulativeQuantileMasses(WeightInterpretation interpretat
     static if (interpretation == WeightInterpretation.relative)
     {
         static if (isWeightedInverseCDF!algorithm || isTrimmedHarrellDavis!algorithm)
-        {
-            import std.math: frexp;
-            int exponent;
-            // If maximum = fraction * 2^exponent, this gives 2^(exponent-1)
-            // exactly, including for a subnormal maximum. The largest scaled
-            // weight lies in [1, 2), and exact CDF and trimming edges survive
-            // normalization without a per-row exponent adjustment.
-            const divisor = maximum / (2 * frexp(maximum, exponent));
-        }
+            const divisor = massDivisor(maximum);
         else
             const divisor = maximum;
         struct ScaleMass
@@ -1575,6 +1717,8 @@ private auto accumulateCumulativeQuantileMasses(WeightInterpretation interpretat
     {
         cumulativeSumInto!(ulong, Summation.naive)(cumulativeWeights, cumulativeWeights);
     }
+    else static if (narrowCdf!(interpretation, algorithm))
+        accumulateRelativeCdf(cumulativeWeights, divisor);
     else
     {
         Summator!(real, Summation.kahan) cumulative;
@@ -1684,7 +1828,6 @@ private F interpolateRawFractionalRank(F, QuantileAlgo algorithm, Workspace, Mas
     scope Workspace workspace, size_t row, ref Mass remaining, ref Mass width,
     ref Mass mass, const ref Numerator numerator)
 {
-    import std.math : ldexp;
     const last = workspace.length - 1;
     // Express the ordinary offset as (base + slope*p) / denominator.
     enum denominator = uniformRankDenominator!algorithm;
@@ -1716,44 +1859,48 @@ private F interpolateRawFractionalRank(F, QuantileAlgo algorithm, Workspace, Mas
     complement -= remaining;
     if (!complement.length) return cast(F)workspace[row + 1].value;
 
-    // Extract only the representable quotient bits. The exact remainder
-    // decides rounding even when the ratio is adjacent to a subnormal tie.
-    real fraction(const ref Mass part)
-    {
-        import std.algorithm.comparison : min;
-        enum smallestExponent = real.min_exp - real.mant_dig;
-        Mass remainder = part;
-        int exponent = cast(int)part.bitLength - cast(int)width.bitLength;
-        remainder <<= -exponent;
-        if (remainder < width)
-        {
-            remainder <<= 1;
-            --exponent;
-        }
-        if (exponent < smallestExponent)
-        {
-            if (exponent == smallestExponent - 1 && remainder > width)
-                return ldexp(1.0L, smallestExponent);
-            return 0;
-        }
-        remainder -= width;
-        const digits = min(real.mant_dig - 1, exponent - smallestExponent);
-        real significand = 1;
-        bool odd = true;
-        foreach (i; 0 .. digits)
-        {
-            remainder <<= 1;
-            odd = remainder >= width;
-            if (odd) remainder -= width;
-            significand = significand * 2 + odd;
-        }
-        remainder <<= 1;
-        if (remainder > width || (remainder == width && odd)) ++significand;
-        return ldexp(significand, exponent - digits);
-    }
     if (remaining <= complement)
-        return interpolateQuantile!F(workspace[row].value, workspace[row + 1].value, fraction(remaining));
-    return interpolateQuantile!F(workspace[row + 1].value, workspace[row].value, fraction(complement));
+        return interpolateQuantile!F(workspace[row].value, workspace[row + 1].value,
+            roundedMassFraction(remaining, width));
+    return interpolateQuantile!F(workspace[row + 1].value, workspace[row].value,
+        roundedMassFraction(complement, width));
+}
+
+// Extract only the representable quotient bits for 0 < part < width.
+// The exact remainder decides rounding even next to a subnormal tie.
+private real roundedMassFraction(Mass)(const ref Mass part, const ref Mass width)
+{
+    import std.algorithm.comparison : min;
+    import std.math : ldexp;
+    enum smallestExponent = real.min_exp - real.mant_dig;
+    Mass remainder = part;
+    int exponent = cast(int)part.bitLength - cast(int)width.bitLength;
+    remainder <<= -exponent;
+    if (remainder < width)
+    {
+        remainder <<= 1;
+        --exponent;
+    }
+    if (exponent < smallestExponent)
+    {
+        if (exponent == smallestExponent - 1 && remainder > width)
+            return ldexp(1.0L, smallestExponent);
+        return 0;
+    }
+    remainder -= width;
+    const digits = min(real.mant_dig - 1, exponent - smallestExponent);
+    real significand = 1;
+    bool odd = true;
+    foreach (i; 0 .. digits)
+    {
+        remainder <<= 1;
+        odd = remainder >= width;
+        if (odd) remainder -= width;
+        significand = significand * 2 + odd;
+    }
+    remainder <<= 1;
+    if (remainder > width || (remainder == width && odd)) ++significand;
+    return ldexp(significand, exponent - digits);
 }
 
 // Locate p in the cumulative masses, retaining both terms at each boundary.
@@ -2044,21 +2191,35 @@ package auto allocatedWeightedQuantile(F, WeightInterpretation interpretation, Q
                         "weightedQuantileAssumeSorted requires ascending values and ascending weights within ties");
                 ++count;
             }
-        const state = accumulateWeightedQuantileWorkspace!(interpretation, algorithm, method)(workspace, input.maximum);
-    }
-    else static if (selectBatch)
-    {
-        const order = copyWeightedRows(workspace, values.lightScope, masses.lightScope);
-        WeightedBatchResult!(Unqual!F) batch;
-        const selected = !order.ascending && !order.descending &&
-            tryWeightedBatch!(interpretation, algorithm)(workspace, input.maximum, levels, batch);
-        // A declined selection may have permuted whole rows. Sort that same copy.
-        const state = selected ? WeightedQuantileState!(interpretation, algorithm).init :
-            orderAndAccumulateWeightedRows!(interpretation, algorithm, method)(workspace, order, input.maximum);
     }
     else
-        const state = prepareWeightedQuantileWorkspace!(interpretation, algorithm, method)(
-            workspace, values.lightScope, masses.lightScope, input.maximum);
+    {
+        const order = copyWeightedRows(workspace, values.lightScope, masses.lightScope);
+        static if (selectBatch)
+        {
+            WeightedBatchResult!(Unqual!F) batch;
+            const selected = !order.ascending && !order.descending &&
+                tryWeightedBatch!(interpretation, algorithm)(workspace, input.maximum, levels, batch);
+            // A declined selection may have permuted whole rows. Sort that same copy.
+            if (!selected) orderWeightedRows(workspace, order);
+        }
+        else
+            orderWeightedRows(workspace, order);
+    }
+
+    static if (scalar && narrowCdf!(interpretation, algorithm))
+    {
+        import mir.ndslice.topology : map;
+        static if (!selectBatch) enum selected = false;
+        if (!selected)
+            accumulateRelativeCdf(workspace.map!"a.cumulative", massDivisor(input.maximum), probabilities);
+        const state = WeightedQuantileState!(interpretation, algorithm).init;
+    }
+    else static if (selectBatch)
+        const state = selected ? WeightedQuantileState!(interpretation, algorithm).init :
+            accumulateWeightedQuantileWorkspace!(interpretation, algorithm, method)(workspace, input.maximum);
+    else
+        const state = accumulateWeightedQuantileWorkspace!(interpretation, algorithm, method)(workspace, input.maximum);
     // Keep custom workspace/result cleanup in the same owning frame, including
     // when a probability assertion fails in a debug build.
     static if (computeSpread)
@@ -2447,6 +2608,16 @@ package void weightedQuantileIntoImpl(WeightInterpretation interpretation, Quant
                 if (workspace.firstSkippedRank == size_t.max) workspace.firstSkippedRank = k;
                 else workspace.secondSkippedRank = k;
             }
+    }
+    static if (narrowCdf!(interpretation, algorithm))
+    {
+        if (levels.length == 1)
+        {
+            const p = levels[0];
+            accumulateRelativeCdf(workspace.cumulative.sliced, massDivisor(input.maximum), p);
+            destination[0] = weightedQuantileAt!(F, interpretation, algorithm)(workspace, p, 1);
+            return;
+        }
     }
     static if (wideType3)
     {
