@@ -766,10 +766,17 @@ probabilities close to a boundary; arbitrary rescaling is not promised to give
 bitwise-identical results. Endpoints select the extrema of positive-weight data.
 Signed zeros compare equal; the sign of a selected zero is unspecified.
 
-All requested probabilities share one workspace ordered by value, then by weight.
-Preparation takes linear time when the positive-weight entries can be used
-directly or reversed. Other inputs use the usual sort, including equal-weight
-ties between opposite signed zeros. For n observations and k probabilities,
+All requested probabilities share one workspace. For types 1 and 2 with
+integer-typed relative weights, a scalar or small batch can use partition
+selection on unordered rows. If selection declines or exceeds its work
+budget, the same workspace is ordered by value, then by weight within ties.
+Ordered preparation takes linear time when the rows can be used directly
+or reversed. Otherwise it sorts the positive-weight rows.
+
+Use $(LREF weightedQuantileSortFirst) to request ordered preparation or
+$(LREF weightedQuantileAssumeSorted) when the input already has that order.
+
+For n observations and k probabilities,
 the following bounds include the cost of sorting.
 Relative type1 and type2 and the supported frequency algorithms take
 $(TT O(n log n + k log n)) time. Harrell-Davis takes
@@ -3272,6 +3279,26 @@ auto tryWeightedQuantileTableByPartition(QuantileAlgo algorithm,
     QuantileContext context;
     return allocatePartitionTable!(QuantileAllocation.gc, WeightInterpretation.relative, algorithm, method)(
         context, data, weights);
+}
+
+/// Keep the fractional-rank method when partitioning declines.
+@safe pure nothrow unittest
+{
+    import mir.math.common: approxEqual;
+
+    alias A = QuantileAlgo;
+    alias M = RelativeQuantileMethod;
+    int[3] values = [0, 10, 100];
+    double[3] weights = [1, 0x1p-80, 1];
+    auto candidate = tryWeightedQuantileTableByPartition!(A.type7, M.fractionalRank)(values, weights);
+    // The partition grid cannot represent both 1 and this tiny weight exactly.
+    assert(candidate.isNull);
+    const median = candidate.isNull
+        ? weightedQuantileTableSortFirst!(A.type7, M.fractionalRank)(values, weights).median
+        : candidate.get.median;
+    assert(median == 10);
+    // Omitting the method selects Akinshin, whose median is close to 50.
+    assert(weightedQuantileTableSortFirst!(A.type7)(values, weights).median.approxEqual(50.0));
 }
 
 /// Share one partitioned table between both trimmed Harrell-Davis estimators.
