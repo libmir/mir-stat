@@ -59,31 +59,58 @@ assert(table.quantile(0.25) == 7.5);
 assert(table.median == 10);
 ------
 
+## Choosing a table
+
+Partitioning can save work for a few nearby queries on unordered data.
+For many queries spread across the sample, consider sorting once.
+
+$(BOOKTABLE ,
+    $(TR $(TH Input) $(TH Default table) $(TH Sorted queries) $(TH Partitioned queries))
+    $(TR $(TD Ordinary) $(TD Partitioned)
+        $(TD $(QREF ordinary, quantileAssumeSorted) on already sorted data)
+        $(TD $(QREF ordinary, quantileTable)))
+    $(TR $(TD Frequency) $(TD Sorted)
+        $(TD $(QREF frequency, frequencyQuantileTableSortFirst))
+        $(TD $(QREF frequency, frequencyQuantileTableByPartition)))
+    $(TR $(TD Relative) $(TD Sorted)
+        $(TD $(QREF weighted, weightedQuantileTableSortFirst))
+        $(TD $(QREF weighted, tryWeightedQuantileTableByPartition)))
+)
+
+$(QREF frequency, frequencyQuantileTable) and $(QREF weighted, weightedQuantileTable)
+always use the same sorted preparation as their `SortFirst` counterparts.
+Neither switches to partitioning as queries arrive.
+
 $(UL
-    $(LI For ordinary data, $(QREF ordinary, quantileTable)
-        copies the observations and partitions them as queries arrive.)
-    $(LI For many queries spread across the sample, sort once with
-        $(QREF frequency, frequencyQuantileTable)
-        or $(QREF weighted, weightedQuantileTable).
-        The frequency table supports all estimators. The default relative
-        table supports types 1 and 2. For other relative estimators, specify
-        one at construction, as in `weightedQuantileTableSortFirst!(QuantileAlgo.type7)(values, weights)`.)
-    $(LI For a few or clustered queries with counts, consider
-        $(QREF frequency, frequencyQuantileTableByPartition).
-        The default table supports types 1 through 9. Zeros with the same
-        positive count must have the same sign.)
-    $(LI For a few or clustered queries with relative weights, consider
-        $(QREF weighted, tryWeightedQuantileTableByPartition).
-        The default table supports types 1 and 2. For types 3 through 9,
-        specify the estimator at construction. Check `isNull` before
-        calling `get`. If the required sums cannot be certified or the
-        positive-weight observations include both signs of zero, use
-        $(QREF weighted, weightedQuantileTableSortFirst)
-        with the same estimator.)
+    $(LI The sorted frequency table supports all estimators. The default
+        partitioned frequency table supports types 1 through 9.
+        Zero observations with the same positive count must have the same
+        sign for partitioning.)
+    $(LI Both default relative tables support types 1 and 2. For types 3
+        through 9, specify the estimator at construction. The partition
+        factory can decline if it cannot certify exact sums or if the
+        positive-weight observations include both signs of zero. Check
+        `isNull` before calling `get`. For a sorted fallback, pass the same
+        estimator and method to $(QREF weighted, weightedQuantileTableSortFirst).
+        Omitting `fractionalRank` for types 4 through 9 selects Akinshin.)
     $(LI For trimmed Harrell-Davis, specify the estimator when building a
         frequency or relative partitioned table. Untrimmed Harrell-Davis
         requires a full ordering and is unavailable on partitioned tables.)
 )
+
+Use $(QREF weighted, weightedQuantileTableSortFirst) to choose the
+estimator and method for a sorted relative-weight table. This example
+uses type 7 with fractional ranks.
+
+------
+import mir.stat.descriptive.univariate.quantiles;
+
+int[3] values = [0, 12, 24];
+int[3] weights = [1, 2, 1];
+auto table = weightedQuantileTableSortFirst!(
+    QuantileAlgo.type7, RelativeQuantileMethod.fractionalRank)(values, weights);
+assert(table.quantile(0.375) == 10.5);
+------
 
 ## Ordering and storage
 

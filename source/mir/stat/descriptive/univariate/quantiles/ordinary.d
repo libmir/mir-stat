@@ -1433,13 +1433,15 @@ struct QuantileTable(Iterator, BitmapIterator, bool customAllocated = false)
     assert(table.quantile(0.25) == 2);
 }
 
-/++ Copy observations into a GC-managed $(LREF QuantileTable).
-Inputs are flattened in iteration order and are not modified. Construction
-does not sort or partition. The table retains its copy for future queries.
-There is no allowModifySlice option: this factory always owns a snapshot.
+/++ Copy observations for repeated queries. Construction leaves the input
+unchanged. Queries partition the copy on demand. Serialize queries through
+all copies of the table because they share mutable storage.
 
 Params:
-    data = nonempty numeric observations without NaNs
+    data = nonempty numeric observations without NaNs, flattened in iteration order
+Returns:
+    A GC-managed $(LREF QuantileTable) supporting types 1 through 9 (default
+    type 7) and both trimmed Harrell-Davis estimators.
 +/
 auto quantileTable(Data)(scope auto ref Data data)
 {
@@ -1448,7 +1450,14 @@ auto quantileTable(Data)(scope auto ref Data data)
 }
 
 /++ Like $(LREF quantileTable), with reference-counted storage.
-Use for deterministic release without the garbage collector. +/
+Serialize queries through all copies. The last owner releases the storage.
+
+Params:
+    data = nonempty numeric observations without NaNs, copied in iteration order
+Returns:
+    A reference-counted $(LREF QuantileTable) supporting types 1 through 9
+    (default type 7) and both trimmed Harrell-Davis estimators.
++/
 auto rcQuantileTable(Data)(scope auto ref Data data)
 {
     QuantileContext context;
@@ -1468,10 +1477,18 @@ auto rcQuantileTable(Data)(scope auto ref Data data)
     assert(second.median == 4);
 }
 
-/++ Like $(LREF quantileTable), using a custom allocator for the observations
-and bitmap. Use for an arena, pool, or another allocation policy. Release the
-storage with `table.dispose(allocator)` after all shared copies are no longer
-needed. Temporary allocators must leave their backing state valid. +/
+/++ Like $(LREF quantileTable), using a custom allocator. Serialize queries
+through all copies. Call `table.dispose(allocator)` once after the last use
+of any copy.
+
+Params:
+    allocator = allocator for the observations and bitmap. Its backing state
+        must remain valid through disposal.
+    data = nonempty numeric observations without NaNs, copied in iteration order
+Returns:
+    A custom-allocated $(LREF QuantileTable) supporting types 1 through 9
+    (default type 7) and both trimmed Harrell-Davis estimators.
++/
 auto makeQuantileTable(Allocator, Data)(auto ref Allocator allocator, scope auto ref Data data)
 {
     return allocatedQuantileTable!(QuantileAllocation.custom)(allocator, data);

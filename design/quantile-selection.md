@@ -478,7 +478,9 @@ if (!candidate.isNull)
 }
 ```
 
-Partitioning can save sorting work for a few queries on large unordered samples, especially when the probabilities are close together. Sorted preparation generally favors small or already ordered samples and long sequences of spread probabilities. If construction declines, use the corresponding `SortFirst` factory with the same estimator and method.
+Partitioning can save sorting work for a few queries on large unordered samples, especially when the probabilities are close together. Sorted preparation generally favors small or already ordered samples and long sequences of spread probabilities. If construction declines, pass the same estimator and method to the corresponding `SortFirst` factory. Omitting `fractionalRank` for type 7 would switch the median to Akinshin.
+
+To answer both queries in the example after a decline, prepare two sorted tables. Use `weightedQuantileTableSortFirst!(A.type7, M.fractionalRank)(values, weights)` for the median and `weightedQuantileTableSortFirst!(A.type3)(values, weights)` for nearest-even selection. For unequal weights, sorted type 3 retains raw masses to resolve exact ties. Sorted fractional-rank types 4 through 9 normally store two-term prefixes for interpolation and retain raw masses only when tiny weights require them. Partitioned tables can share one representation across all seven types because construction certifies exact partial sums.
 
 The exact-sum and signed-zero checks above apply before allocation. Each positive row retains its observation and one scaled mass. The pivot comparison orders equal observations by weight, matching sorted fractional ranks. A node can span several identical pairs. A binary search within that group resolves the individual row. Selection compares cumulative masses with a two-term product of probability and total mass. Type 3 compares that product with the halfway mass and uses the one-based rank to resolve ties. Equal positive weights use ordinary ranks.
 
