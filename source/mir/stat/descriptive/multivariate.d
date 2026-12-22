@@ -6930,9 +6930,24 @@ private struct WeightedPairAccumulator(T, WeightInterpretation interpretation,
 {
     private alias Sum = Summator!(T, summation);
     private alias Moments = WeightedCrossMoments!(T, summation, withSquares);
-    private Sum mass, weightSquares, weightPairs;
+    // Aim for a power of four as the largest normalized weight. This
+    // leaves room for fractional products at the smallest representable
+    // weight ratio, and square roots only shift the scaling exponent.
+    private enum T weightUnit = (T.mant_dig % 2 ? 4 : 2) / T.epsilon;
+    private Sum mass, weightSquares;
+    private enum needPairs = !withSquares && interpretation == WeightInterpretation.relative;
+    static if (needPairs)
+    {
+        // Pair totals grow quadratically in count. With the extra scaling
+        // they can exceed float range well before count reaches size_t.max.
+        import std.traits: CommonType;
+        private alias Pair = CommonType!(T, double);
+        private Summator!(Pair, summation) weightPairs;
+    }
     private Moments moments;
-    private T weightScale = 0;
+    // A positive divisor no larger than any input weight keeps the
+    // largest normalized weight at least one even for subnormal inputs.
+    private T weightScale = T.min_normal * T.epsilon;
     private T originLeft = 0, originRight = 0, offsetLeft = 0, offsetRight = 0;
     private real frequency = 0;
     private size_t positiveCount;
@@ -6947,18 +6962,42 @@ private struct WeightedPairAccumulator(T, WeightInterpretation interpretation,
         offset = (leading - (origin - rounded)) + (trailing - rounded);
     }
 
-    private void rescale(bool trackMoments = true)(T scale)
+    private void scaleSums(bool trackMoments)(T ratio)
     {
-        if (weightScale == 0) { weightScale = scale; return; }
-        if (scale <= weightScale) return;
-        const ratio = weightScale / scale;
         weightedScaleSum(mass, ratio);
         weightedScaleSum(weightSquares, ratio);
         weightedScaleSum(weightSquares, ratio);
-        weightedScaleSum(weightPairs, ratio);
-        weightedScaleSum(weightPairs, ratio);
+        static if (needPairs)
+        {
+            weightedScaleSum(weightPairs, Pair(ratio));
+            weightedScaleSum(weightPairs, Pair(ratio));
+        }
         static if (trackMoments)
             moments.scaleWeight(ratio);
+    }
+
+    private void rescale(bool trackMoments = true)(T scale)
+    {
+        if (!positiveCount) { weightScale = scale; return; }
+        if (scale <= weightScale) return;
+        const ratio = weightScale / scale;
+        if (ratio < T.min_normal)
+        {
+            // Split the change of units so the ratio keeps its low bits.
+            // The smaller scale times weightUnit fits here since the
+            // two scales are at least a factor of 1 / min_normal apart.
+            scaleSums!trackMoments(1 / weightUnit);
+            scaleSums!trackMoments((weightScale * weightUnit) / scale);
+            if (mass.sum == 0)
+            {
+                // Keep the observation count, but a partition with no
+                // remaining mass must not set the scale of later moments.
+                originLeft = originRight = offsetLeft = offsetRight = 0;
+                static if (trackMoments)
+                    moments.scaleLeft = moments.scaleRight = 0;
+            }
+        }
+        else scaleSums!trackMoments(ratio);
         weightScale = scale;
     }
 
@@ -6989,9 +7028,13 @@ private struct WeightedPairAccumulator(T, WeightInterpretation interpretation,
                 "weighted moments: frequencies must be whole counts with an exactly representable total");
             frequency += raw;
         }
-        rescale!trackMoments(weight);
+        // Scale the divisor before division to avoid first rounding a
+        // tiny quotient. Only a new maximum can increase the divisor.
+        const scale = weight * (1 / weightUnit);
+        if (scale > weightScale) rescale!trackMoments(scale);
         const a = cast(T) mass.sum, b = weight / weightScale;
-        mass.put(b); weightSquares.put(b * b); weightPairs.put(a * b);
+        mass.put(b); weightSquares.put(b * b);
+        static if (needPairs) weightPairs.put(Pair(a) * b);
         if (positiveCount == 0) { originLeft = vx; originRight = vy; }
         else
         {
@@ -7008,9 +7051,9 @@ private struct WeightedPairAccumulator(T, WeightInterpretation interpretation,
                 originLeft = vx; originRight = vy;
                 offsetLeft = offsetRight = 0;
             }
-            // The total is bounded by the observation count. Multiply
-            // first when b / total could lose precision at that bound.
-            if (b < T.min_normal * size_t.max)
+            // Allow for rounding a subnormal divisor down by up to half
+            // a unit. Multiply first when b / total could lose precision.
+            if (b < T.min_normal * size_t.max * (2 * weightUnit))
             {
                 shiftMean(originLeft, offsetLeft, (dx * b) / total);
                 shiftMean(originRight, offsetRight, (dy * b) / total);
@@ -7051,24 +7094,33 @@ private struct WeightedPairAccumulator(T, WeightInterpretation interpretation,
         if (isIterable!X && isIterable!Y && isIterable!W)
     {
         WeightedPairAccumulator batch;
+        batch.initializeBatch(x, y, w);
+        put(batch);
+    }
+
+    // One-shot reductions already have an empty accumulator. Fill it
+    // directly instead of building and merging a second copy.
+    private void initializeBatch(X, Y, W)(scope ref X x, scope ref Y y, scope ref W w)
+    {
+        assert(positiveCount == 0);
         enum replayable = weightedPairReplayable!X && weightedPairReplayable!Y && weightedPairReplayable!W;
         static if (algorithm == CovarianceAlgo.twoPass)
             static assert(replayable, "weighted moments: twoPass requires replayable inputs");
         // The centered pass replaces the online moments. Retain only the
         // weight statistics and corrected means needed to start that pass.
         enum replay = algorithm != CovarianceAlgo.online && replayable;
-        weightedPairEach!replay(batch, x, y, w);
+        weightedPairEach!replay(this, x, y, w);
         static if (replay)
         {
-            if (batch.positiveCount)
+            if (positiveCount)
             {
                 CenteredPass second;
-                second.originLeft = batch.originLeft; second.originRight = batch.originRight;
-                second.offsetLeft = batch.offsetLeft; second.offsetRight = batch.offsetRight;
-                second.weightScale = batch.weightScale;
+                second.originLeft = originLeft; second.originRight = originRight;
+                second.offsetLeft = offsetLeft; second.offsetRight = offsetRight;
+                second.weightScale = weightScale;
                 weightedPairEach(second, x, y, w);
                 const rx = cast(T) second.residualLeft.sum, ry = cast(T) second.residualRight.sum;
-                const total = cast(T) batch.mass.sum;
+                const total = cast(T) mass.sum;
                 second.moments.cross.put(-multivariateMergeProduct(rx, ry, T(1) / total));
                 static if (withSquares)
                 {
@@ -7077,18 +7129,15 @@ private struct WeightedPairAccumulator(T, WeightInterpretation interpretation,
                     if (second.moments.left.sum < 0) second.moments.left = T(0);
                     if (second.moments.right.sum < 0) second.moments.right = T(0);
                 }
-                // Replace moments through scalar resets, then merge their stored
-                // corrections. This also supports older precise-summator compilers.
-                batch.moments.cross = T(0);
-                static if (withSquares) { batch.moments.left = T(0); batch.moments.right = T(0); }
-                batch.moments.scaleLeft = second.moments.scaleLeft;
-                batch.moments.scaleRight = second.moments.scaleRight;
-                batch.moments.merge(second.moments);
-                shiftMean(batch.originLeft, batch.offsetLeft, (rx / total) * second.moments.scaleLeft);
-                shiftMean(batch.originRight, batch.offsetRight, (ry / total) * second.moments.scaleRight);
+                // The mean pass left moments empty. Merge to retain stored
+                // corrections without copying precise summator storage.
+                moments.scaleLeft = second.moments.scaleLeft;
+                moments.scaleRight = second.moments.scaleRight;
+                moments.merge(second.moments);
+                shiftMean(originLeft, offsetLeft, (rx / total) * second.moments.scaleLeft);
+                shiftMean(originRight, offsetRight, (ry / total) * second.moments.scaleRight);
             }
         }
-        put(batch);
     }
 
     /// Merge the same accumulator type, including self-merges.
@@ -7116,13 +7165,28 @@ private struct WeightedPairAccumulator(T, WeightInterpretation interpretation,
         const commonScale = weightScale > other.weightScale ? weightScale : other.weightScale;
         rescale(commonScale);
         const ratio = other.weightScale / weightScale;
+        static if (interpretation == WeightInterpretation.relative)
+        {
+            if (ratio < T.min_normal)
+            {
+                // Use the same split rescaling for either partition.
+                WeightedPairAccumulator scaled;
+                scaled.put(other);
+                scaled.rescale(weightScale);
+                put(scaled);
+                return;
+            }
+        }
         const a = cast(T) mass.sum, b = cast(T) other.mass.sum * ratio;
         const dx = (other.originLeft - originLeft) + (other.offsetLeft - offsetLeft);
         const dy = (other.originRight - originRight) + (other.offsetRight - offsetRight);
         weightedMergeSum(mass, other.mass, ratio);
         weightedMergeSum(weightSquares, other.weightSquares, ratio, ratio);
-        weightedMergeSum(weightPairs, other.weightPairs, ratio, ratio);
-        weightPairs.put(a * b);
+        static if (needPairs)
+        {
+            weightedMergeSum(weightPairs, other.weightPairs, Pair(ratio), Pair(ratio));
+            weightPairs.put(Pair(a) * b);
+        }
         moments.merge(other.moments, ratio);
         if (positiveCount == 0)
         {
@@ -7140,13 +7204,13 @@ private struct WeightedPairAccumulator(T, WeightInterpretation interpretation,
                 originLeft = other.originLeft; originRight = other.originRight;
                 offsetLeft = other.offsetLeft; offsetRight = other.offsetRight;
             }
-            // Divide the differences first if the smaller mass would lose
+            // Multiply the differences first if the smaller mass would lose
             // precision when divided by the total.
             const signedMass = b > a ? -a : b;
             const fraction = signedMass / total;
             const tiny = abs(fraction) < T.min_normal;
-            shiftMean(originLeft, offsetLeft, tiny ? (dx / total) * signedMass : dx * fraction);
-            shiftMean(originRight, offsetRight, tiny ? (dy / total) * signedMass : dy * fraction);
+            shiftMean(originLeft, offsetLeft, tiny ? (dx * signedMass) / total : dx * fraction);
+            shiftMean(originRight, offsetRight, tiny ? (dy * signedMass) / total : dy * fraction);
         }
         positiveCount += other.positiveCount;
     }
@@ -7169,19 +7233,22 @@ private struct WeightedPairAccumulator(T, WeightInterpretation interpretation,
     private T denominator(bool isPopulation) const
     {
         assert(positiveCount, "weighted moments: no positive-weight observations");
-        if (isPopulation) return cast(T) mass.sum;
-        static if (interpretation == WeightInterpretation.frequency)
+        static if (!withSquares)
         {
-            assert(frequency > 1, "weighted moments: total frequency must exceed one");
-            T result = cast(T) ((frequency - 1) / weightScale);
+            if (!isPopulation)
+            {
+                static if (interpretation == WeightInterpretation.frequency)
+                {
+                    assert(frequency > 1, "weighted moments: total frequency must exceed one");
+                    T result = cast(T) ((frequency - 1) / weightScale);
+                }
+                else
+                    T result = cast(T) (2 * (cast(Pair) weightPairs.sum / cast(T) mass.sum));
+                assert(result > 0, "weighted moments: insufficient effective weight");
+                return result;
+            }
         }
-        else
-        {
-            static assert(interpretation == WeightInterpretation.relative);
-            T result = 2 * (cast(T) weightPairs.sum / cast(T) mass.sum);
-        }
-        assert(result > 0, "weighted moments: insufficient effective weight");
-        return result;
+        return cast(T) mass.sum;
     }
     /// Covariance under the selected policy (population for WCorrelationAccumulator).
     private T covarianceResult(bool isPopulation) const
@@ -7210,7 +7277,10 @@ private struct WeightedPairAccumulator(T, WeightInterpretation interpretation,
             assert(positiveCount, "weighted correlation: no positive-weight observations");
             const xx = cast(T) moments.left.sum, yy = cast(T) moments.right.sum;
             if (xx <= 0 || yy <= 0) return T.nan;
-            const sx = sqrt(xx), sy = sqrt(yy), xy = cast(T) moments.cross.sum;
+            const xy = cast(T) moments.cross.sum;
+            // Avoid rounding two roots for identical or opposite inputs.
+            if (xx == yy) return xy / xx;
+            const sx = sqrt(xx), sy = sqrt(yy);
             // Dividing by the smaller root first avoids premature underflow.
             return sx < sy ? (xy / sx) / sy : (xy / sy) / sx;
         }
@@ -7335,7 +7405,7 @@ template weightedCovariance(F,
         import mir.math.sum: ResolveSummationType;
         WCovarianceAccumulator!(F, interpretation, covarianceAlgo,
             ResolveSummationType!(summation, F[], F)) accumulator;
-        accumulator.put(x, y, weights);
+        accumulator.initializeBatch(x, y, weights);
         return accumulator.covariance(isPopulation);
     }
 }
@@ -7418,7 +7488,7 @@ template weightedCorrelation(F,
         import mir.math.sum: ResolveSummationType;
         WCorrelationAccumulator!(F, correlationAlgo,
             ResolveSummationType!(summation, F[], F)) accumulator;
-        accumulator.put(x, y, weights);
+        accumulator.initializeBatch(x, y, weights);
         return accumulator.correlation;
     }
 }
@@ -7607,6 +7677,182 @@ unittest
         assert(weightedCovariance(x, y, weights, true).approxEqual(weightedCovariance(x, y, ordinary, true)));
         assert(weightedCorrelation(x, y, weights).approxEqual(weightedCorrelation(x, y, ordinary)));
     }
+}
+
+// After normalizing each input by its scale, the light observations
+// contribute -1/2 - 1/2 to the cross product and 1 + 1/4 to each
+// square sum in units of the smallest weight.
+// Rounding those terms separately can erase the correlation entirely.
+version(mir_stat_test)
+@safe pure nothrow @nogc
+unittest
+{
+    import mir.math.common: approxEqual;
+    import std.meta: AliasSeq;
+    static foreach (T; AliasSeq!(float, double))
+    {{
+        enum unit = T.min_normal * T.epsilon;
+        T[3] x = [0, 1, 0.5], y = [0, -4, -8], w = [1, unit, unit];
+        enum expected = -T(4) / 5;
+        static foreach (algo; [CorrelationAlgo.online, CorrelationAlgo.twoPass, CorrelationAlgo.hybrid])
+        {{
+            auto r = weightedCorrelation!algo(x[], y[], w[]);
+            assert(r.approxEqual(expected, 8 * T.epsilon, T(0)));
+        }}
+        WCorrelationAccumulator!T stream, left, right;
+        foreach (i; 0 .. x.length) stream.put(x[i], y[i], w[i]);
+        left.put(x[1 .. $], y[1 .. $], w[1 .. $]);
+        right.put(x[0], y[0], w[0]);
+        left.put(right);
+        assert(stream.correlation.approxEqual(expected, 8 * T.epsilon, T(0)));
+        assert(left.correlation.approxEqual(expected, 8 * T.epsilon, T(0)));
+        assert(stream.covariance == -8 * unit);
+        assert(left.covariance == -8 * unit);
+        assert(weightedCovariance(x[], y[], w[], true) == -8 * unit);
+    }}
+}
+
+// Normalizing the first weight by 3/4 can round it back to one unit.
+// When the maximum later reaches 1, that would leave only 3/4 of its
+// contribution. The two light points must contribute equally to y.
+version(mir_stat_test)
+@safe pure nothrow @nogc
+unittest
+{
+    import mir.math.common: approxEqual;
+    import std.math: sqrt;
+    import std.meta: AliasSeq;
+    static foreach (T; AliasSeq!(float, double))
+    {{
+        enum u = T.min_normal * T.epsilon;
+        enum T a = is(T == float) ? 0x1p74 : 0x1p537;
+        T[4] x = [a, 0, 0, 0], y = [a, 0, 0, a], w = [u, 0.75, 1, u];
+        enum T corr = sqrt(T(0.5));
+        enum T pop = ((u * a) * a) / T(1.75);
+        enum T sample = ((u * a) * a) * T(7) / 6;
+        enum tol = 8 * T.epsilon;
+        assert(weightedCorrelation(x[], y[], w[]).approxEqual(corr, tol, T(0)));
+        assert(weightedCorrelation!(CorrelationAlgo.online)(x[], y[], w[]).approxEqual(corr, tol, T(0)));
+        assert(weightedCovariance!(CovarianceAlgo.online)(x[], y[], w[], true).approxEqual(pop, tol, T(0)));
+        WCorrelationAccumulator!T stream;
+        foreach (i; 0 .. x.length) stream.put(x[i], y[i], w[i]);
+        assert(stream.correlation.approxEqual(corr, tol, T(0)));
+        assert(stream.covariance.approxEqual(pop, tol, T(0)));
+        foreach (cut; 1 .. x.length)
+        {
+            WCorrelationAccumulator!T left, right;
+            WCovarianceAccumulator!T first, last;
+            left.put(x[0 .. cut], y[0 .. cut], w[0 .. cut]);
+            right.put(x[cut .. $], y[cut .. $], w[cut .. $]);
+            first.put(x[0 .. cut], y[0 .. cut], w[0 .. cut]);
+            last.put(x[cut .. $], y[cut .. $], w[cut .. $]);
+            left.put(right);
+            last.put(first);
+            assert(left.correlation.approxEqual(corr, tol, T(0)));
+            assert(left.covariance.approxEqual(pop, tol, T(0)));
+            assert(last.covariance(true).approxEqual(pop, tol, T(0)));
+            assert(last.covariance(false).approxEqual(sample, tol, T(0)));
+        }
+    }}
+}
+
+// A common power of two can make the ratio between partition divisors
+// subnormal. Merging either way must retain the lighter partition's spread.
+version(mir_stat_test)
+@safe pure nothrow @nogc
+unittest
+{
+    import mir.math.common: approxEqual;
+    enum a = 0x1p537;
+    double[3] x = [a, -a, 0], w = [0x1p-968, 0x1p-968, 0x1.8p105];
+    WCovarianceAccumulator!double light, heavy, forward, reverse;
+    light.put(x[0 .. 2], x[0 .. 2], w[0 .. 2]);
+    heavy.put(0, 0, w[2]);
+    forward.put(light);
+    forward.put(heavy);
+    reverse.put(heavy);
+    reverse.put(light);
+    // 2 * a^^2 * w[0] / w[2] rounds to 8/3.
+    foreach (result; [forward.covariance(true), reverse.covariance(true),
+        weightedCovariance(x[], x[], w[], true)])
+        assert(result.approxEqual(8.0 / 3, 8 * double.epsilon, 0.0));
+}
+
+// Equal weights must preserve a small normalized cross product even
+// when every weight is the smallest subnormal. The two nonzero products
+// are both one, so the population covariance is exactly 1/2.
+version(mir_stat_test)
+@safe pure nothrow @nogc
+unittest
+{
+    import std.meta: AliasSeq;
+    static foreach (T; AliasSeq!(float, double))
+    {{
+        enum T a = is(T == float) ? 0x1p65 : 0x1p515;
+        enum T b = 1 / a;
+        T[4] x = [0, 0, a, -a], y = [a, -a, b, -b], w = T.min_normal * T.epsilon;
+        assert(weightedCovariance(x[], y[], w[], true) == 0.5);
+        assert(weightedCovariance!(CovarianceAlgo.online)(x[], y[], w[], true) == 0.5);
+        assert(weightedCorrelation(x[], y[], w[]) == b * b);
+        WCorrelationAccumulator!T left, right;
+        left.put(x[0 .. 2], y[0 .. 2], w[0 .. 2]);
+        right.put(x[2 .. $], y[2 .. $], w[2 .. $]);
+        left.put(right);
+        assert(left.covariance == 0.5);
+        assert(left.correlation == b * b);
+        assert(left.weight == 4 * w[0]);
+    }}
+}
+
+// A partition whose mass rounds to zero must not rescale the other
+// partition's moments, even if its observation scale is much larger.
+version(mir_stat_test)
+@safe pure nothrow @nogc
+unittest
+{
+    enum u = double.min_normal * double.epsilon;
+    double[4] x = [1, -1, 0x1p600, -0x1p600], w = [0x1p1000, 0x1p1000, u, u];
+    WCorrelationAccumulator!double light, heavy, forward, reverse, stream;
+    heavy.put(x[0 .. 2], x[0 .. 2], w[0 .. 2]);
+    light.put(x[2 .. $], x[2 .. $], w[2 .. $]);
+    forward.put(heavy);
+    forward.put(light);
+    reverse.put(light);
+    reverse.put(heavy);
+    foreach_reverse (i; 0 .. x.length) stream.put(x[i], x[i], w[i]);
+    foreach (state; [forward, reverse, stream])
+    {
+        assert(state.count == 4);
+        assert(state.weight == 0x1p1001);
+        assert(state.covariance == 1);
+        assert(state.correlation == 1);
+    }
+}
+
+// The scaled pair sum can exceed float.max long before count overflows.
+version(mir_stat_test)
+@safe pure nothrow @nogc
+unittest
+{
+    static if (size_t.sizeof == 8)
+    {
+        WCovarianceAccumulator!float state;
+        state.put(-1, -1);
+        state.put(1, 1);
+        foreach (i; 0 .. 41) state.put(state);
+        assert(state.count == 1UL << 42);
+        assert(state.covariance(false) == 1);
+    }
+}
+
+// Dividing by two rounded square roots can overshoot a perfect correlation.
+version(mir_stat_test)
+@safe pure nothrow @nogc
+unittest
+{
+    double[3] x = [0, 1, 2], y = [0, -1, -2], w = [1, 10, 1];
+    assert(weightedCorrelation(x[], x[], w[]) == 1);
+    assert(weightedCorrelation(x[], y[], w[]) == -1);
 }
 
 // A dominant final weight must not erase the cross product or either spread.
