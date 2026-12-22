@@ -3236,9 +3236,24 @@ struct WVarianceAccumulator(T,
         offset = (leading - (origin - roundedTrailing)) + (trailing - roundedTrailing);
     }
 
+    // Opposite finite values can be more than T.max apart. In that case
+    // carry half the residual until it has been normalized or weighted.
+    private static T difference(T x, T y, T correction, out T factor)
+    {
+        import std.math: isFinite;
+        T delta = (x - y) + correction;
+        if (isFinite(delta))
+        {
+            factor = 1;
+            return delta;
+        }
+        factor = 2;
+        return (x / 2 - y / 2) + correction / 2;
+    }
+
     // Store M2 / momentScale^^2. The scale is a residual magnitude rather
     // than its square, so standard deviation can survive unrepresentable M2.
-    private void addMoment(T delta, T coefficient)
+    private void addMoment(T delta, T coefficient, T factor)
     {
         import std.math: abs;
         if (delta == 0 || coefficient == 0) return;
@@ -3250,7 +3265,7 @@ struct WVarianceAccumulator(T,
             multiply(moment2, ratio);
             momentScale = magnitude;
         }
-        T normalized = delta / momentScale;
+        T normalized = (delta / momentScale) * factor;
         moment2.put((normalized * coefficient) * normalized);
     }
 
@@ -3304,10 +3319,11 @@ struct WVarianceAccumulator(T,
             origin = value;
         else
         {
-            T delta = (value - origin) - offset;
+            T factor;
+            T delta = difference(value, origin, -offset, factor);
             T total = cast(T) mass.sum;
             static if (trackMoments)
-                addMoment(delta, (a / total) * b);
+                addMoment(delta, (a / total) * b, factor);
             // Shift from the heavier side. If b / total rounds to one,
             // adding the full delta to a distant origin can erase value.
             if (b > a)
@@ -3319,9 +3335,9 @@ struct WVarianceAccumulator(T,
             // total. Only a very small incoming weight risks underflow in
             // b / total. Such a weight cannot be the heavier side.
             if (b < T.min_normal * size_t.max)
-                shiftMean((delta * b) / total);
+                shiftMean((delta * (factor * b)) / total);
             else
-                shiftMean(delta * ((b > a ? -a : b) / total));
+                shiftMean(delta * (factor * ((b > a ? -a : b) / total)));
         }
         ++positiveCount;
     }
@@ -3338,7 +3354,8 @@ struct WVarianceAccumulator(T,
             T weight = cast(T) b / scale;
             // An underflowed mass must not change the residual scale.
             if (weight == 0) return;
-            T delta = (cast(T) a - origin) - offset;
+            T factor;
+            T delta = difference(cast(T) a, origin, -offset, factor);
             if (delta == 0) return;
             T magnitude = abs(delta);
             if (magnitude > momentScale)
@@ -3349,7 +3366,7 @@ struct WVarianceAccumulator(T,
                 multiply(centered, ratio);
                 momentScale = magnitude;
             }
-            T normalized = delta / momentScale;
+            T normalized = (delta / momentScale) * factor;
             residuals.put(weight * normalized);
             centered.put((weight * normalized) * normalized);
         }
@@ -3423,7 +3440,8 @@ struct WVarianceAccumulator(T,
                 "weighted variance: merged frequency total is too large");
             frequency += otherFrequency;
         }
-        T delta = (otherOrigin - origin) + (otherOffset - offset);
+        T factor;
+        T delta = difference(otherOrigin, origin, otherOffset - offset, factor);
         rescale(otherScale);
         T ratio = otherScale / scale;
         T a = cast(T) mass.sum;
@@ -3442,13 +3460,13 @@ struct WVarianceAccumulator(T,
             // Dividing the smaller mass first can round it to zero.
             // Divide the larger mass for M2 and the mean difference for
             // the shift, so the smaller mass survives both products.
-            addMoment(delta, a < b ? (b / total) * a : (a / total) * b);
-            adjustment = (delta / total) * signedMass;
+            addMoment(delta, a < b ? (b / total) * a : (a / total) * b, factor);
+            adjustment = (delta / total) * (factor * signedMass);
         }
         else
         {
-            addMoment(delta, (a / total) * b);
-            adjustment = delta * fraction;
+            addMoment(delta, (a / total) * b, factor);
+            adjustment = delta * (factor * fraction);
         }
         // Keep both parts of the heavier mean as the starting point.
         if (b > a)
@@ -3572,7 +3590,11 @@ struct WVarianceAccumulator(T,
     {
         import std.math: sqrt;
         T denominator = varianceDenominator(isPopulation);
-        return (sqrt(cast(T) moment2.sum) / sqrt(denominator)) * momentScale;
+        T result = (sqrt(cast(T) moment2.sum) / sqrt(denominator)) * momentScale;
+        // Population SD is bounded by half the range, at most T.max.
+        // A rounded scale factor just above one can overflow at this bound.
+        // Sample corrections can legitimately exceed it.
+        return isPopulation && result > T.max ? T.max : result;
     }
 
     /// Standard deviation divided by the positive weighted mean.
@@ -4173,6 +4195,89 @@ unittest
     double[6] flat = [1, 2, 3, 4, 5, 6];
     assert(evaluate(rows, weights).approxEqual(weightedVariance(flat[], flat[], true)));
 }
+// Opposite endpoints can have a finite population SD even when their
+// difference, or a residual from the weighted mean, overflows.
+version(mir_stat_test)
+@safe pure nothrow @nogc
+unittest
+{
+    import std.math: isInfinity, sqrt;
+    import std.meta: AliasSeq;
+    import mir.math.common: approxEqual;
+    static foreach (T; AliasSeq!(float, double, real))
+    static foreach (algo; [VarianceAlgo.online, VarianceAlgo.twoPass, VarianceAlgo.hybrid])
+    {{
+        T[2] x = [-T.max, T.max];
+        foreach (weight; [T(1), 1 + T.epsilon, T(3)])
+        foreach (reverse; [false, true])
+        {
+            T[2] w = reverse ? [weight, T(1)] : [T(1), weight];
+            // For 1 and 1+epsilon the exact SD rounds to T.max.
+            T expected = weight == 3 ? T.max * (sqrt(T(3)) / 2) : T.max;
+            auto sd = weightedStandardDeviation!algo(x[], w[], true);
+            assert(sd.approxEqual(expected, 8 * T.epsilon, T(0)));
+            WVarianceAccumulator!(T, algo) left, right;
+            left.put(x[0], w[0]);
+            right.put(x[1], w[1]);
+            left.put(right);
+            assert(left.standardDeviation(true).approxEqual(expected, 8 * T.epsilon, T(0)));
+            if (weight == 3)
+                assert(left.mean == (reverse ? -T.max / 2 : T.max / 2));
+            if (weight == 1)
+                assert(isInfinity(left.standardDeviation(false)));
+        }
+    }}
+}
+
+// The distance overflows, but the sample SD for two equally weighted
+// observations is their distance divided by sqrt(2).
+version(mir_stat_test)
+@safe pure nothrow @nogc
+unittest
+{
+    import std.math: sqrt;
+    import mir.math.common: approxEqual;
+    double[2] x = [-double.max, double.max / 4];
+    double[2] w = [1, 1];
+    double expected = double.max * (1.25 / sqrt(2.0));
+    static foreach (algo; [VarianceAlgo.online, VarianceAlgo.twoPass, VarianceAlgo.hybrid])
+    {{
+        auto sd = weightedStandardDeviation!algo(x[], w[], false);
+        assert(sd.approxEqual(expected, 8 * double.epsilon, 0.0));
+        WVarianceAccumulator!(double, algo) left, right;
+        left.put(x[0], w[0]);
+        right.put(x[1], w[1]);
+        left.put(right);
+        assert(left.standardDeviation(false).approxEqual(expected, 8 * double.epsilon, 0.0));
+    }}
+}
+
+// The smallest positive weight rounds to zero if divided by the total
+// before taking the square root. The population SD is still large.
+version(mir_stat_test)
+@safe pure nothrow @nogc
+unittest
+{
+    import std.math: sqrt;
+    import mir.math.common: approxEqual;
+    double tiny = double.min_normal * double.epsilon;
+    double[3] x = [-double.max, -double.max, double.max];
+    double[3] w = [1, 1, tiny];
+    // The exact SD is max * sqrt(2 * tiny) / (1 + tiny / 2).
+    double expected = double.max * sqrt(2 * tiny);
+    static foreach (algo; [VarianceAlgo.online, VarianceAlgo.twoPass, VarianceAlgo.hybrid])
+    {{
+        auto sd = weightedStandardDeviation!algo(x[], w[], true);
+        assert(sd.approxEqual(expected, 8 * double.epsilon, 0.0));
+        WVarianceAccumulator!(double, algo) left, right;
+        left.put(x[0], w[0]);
+        left.put(x[1], w[1]);
+        right.put(x[2], w[2]);
+        left.put(right);
+        assert(left.standardDeviation(true).approxEqual(expected, 8 * double.epsilon, 0.0));
+    }}
+}
+
 // Preserve standard deviation even when variance cannot be represented.
 version(mir_stat_test)
 @safe pure nothrow @nogc
