@@ -35,6 +35,7 @@ sources_list = [
     'mir/math/internal/log_binomial',
     'mir/math/internal/log_gamma',
     'mir/math/internal/xlogy',
+    'mir/stat/descriptive/internal/weighted_product',
     'mir/stat/descriptive/multivariate',
     'mir/stat/descriptive/weighting',
     'mir/stat/descriptive/univariate/package',
