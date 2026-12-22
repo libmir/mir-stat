@@ -422,6 +422,147 @@ version(mir_stat_test)
     }
 }
 
+// Rounding the total to 2 would give the first observation half the mass.
+// The exact ratio rounds to the double immediately below 0.5.
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.math: nextDown;
+    const double[2] values = [0, 10], weights = [1, 1 + double.epsilon];
+    assert(rcWeightedMedian(values, weights) == 10);
+    const table = rcWeightedQuantileTableSortFirst(values, weights);
+    assert(table.median == 10);
+    assert(table.quantile(nextDown(0.5)) == 0);
+    assert(table.quantile(0.5) == 10);
+    assert(table.quantile!(QuantileAlgo.type2)(nextDown(0.5)) == 5);
+
+    // The type 2 tolerance still applies just below the boundary when
+    // the heavier observation comes first.
+    const double[2] reversed = [1 + double.epsilon, 1];
+    assert(rcWeightedMedian(values, reversed) == 5);
+}
+
+// A rounded prefix can also hide a boundary that rounds to exactly 0.5.
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    alias A = QuantileAlgo;
+    const double[3] values = [0, 10, 20];
+    const double[3] weights = [0.5, 0.5 + double.epsilon / 2, 1 + double.epsilon];
+    const double[1] levels = [0.5];
+    double[1] result;
+    real[weightedQuantileScratchLength!(A.type2)(3, 3)] scratch;
+    weightedQuantileAssumeSortedInto!(A.type2)(values, weights, levels, result, scratch[]);
+    assert(result[0] == 15);
+    assert(rcWeightedMedian(values, weights) == 15);
+
+    const double[3] split = [1, 0.5, 0.5 + double.epsilon];
+    assert(rcWeightedMedian(values, split) == 10);
+    assert(rcWeightedMedianAbsoluteDeviation(values, split) == 10);
+}
+
+// The first group's share is (1.5 - 5u) / (3 - 4u), just below the
+// midpoint 0.5 - u. Rounding the correction first would create a tie.
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.math : nextDown, nextUp;
+    enum u = 0x1p-55;
+    const double[4] values = [0, 0, 10, 10];
+    const double[4] weights = [0.125 - 5 * u, 1.375, 0.125 + u, 1.375];
+    const table = rcWeightedQuantileTableSortFirst(values, weights);
+    assert(rcWeightedMedian(values, weights) == 10);
+    assert(table.median == 10);
+    assert(table.quantile(0.5) == 10);
+    assert(table.quantile!(QuantileAlgo.type2)(nextDown(0.5)) == 5);
+
+    // Exact midpoints on either side of the odd predecessor of 0.5
+    // must round to its even neighbors.
+    foreach (delta; [2 * u, 6 * u])
+    {
+        const double[4] tied = [0.5 - delta, 0.5, delta, 1];
+        const p = delta == 2 * u ? 0.5 : nextDown(nextDown(0.5));
+        assert(rcWeightedQuantile!(QuantileAlgo.type1)(values, tied, p) == 0);
+        assert(rcWeightedQuantile!(QuantileAlgo.type1)(values, tied, nextUp(p)) == 10);
+        assert(rcWeightedQuantile!(QuantileAlgo.type2)(values, tied, p) == 5);
+    }
+}
+
+// The first share rounds to the smallest positive double. Multiplying
+// that rounded quotient by 1.5 would round the product up to two units.
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    alias A = QuantileAlgo;
+    const double unit = double.min_normal * double.epsilon;
+    const double[2] values = [0, 10], weights = [unit, 1.5];
+    const table = rcWeightedQuantileTableSortFirst(values, weights);
+    static foreach (algo; [A.type1, A.type2])
+    {{
+        const expected = algo == A.type1 ? 0 : 5;
+        assert(rcWeightedQuantile!algo(values, weights, unit) == expected);
+        assert(table.quantile!algo(unit) == expected);
+        assert(table.quantile!algo(2 * unit) == 10);
+    }}
+}
+
+// Move the first inexact addition across the blocks skipped by a single
+// query. The extra weight is too small to change any rounded quartile.
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.math: nextDown, nextUp;
+    alias A = QuantileAlgo;
+    double[64] values, weights;
+    foreach (i, ref value; values) value = i;
+    foreach (extra; [1, 16, 47])
+    {
+        weights[] = 1;
+        weights[extra] += double.epsilon;
+        const table = rcWeightedQuantileTableSortFirst(values, weights);
+        foreach (end; [16, 32, 48])
+        {
+            const p = end / 64.0;
+            const double[3] levels = [nextDown(p), p, nextUp(p)];
+            static foreach (algo; [A.type1, A.type2])
+            {{
+                const double hit = algo == A.type1 ? end - 1 : end - 0.5;
+                const double[3] expected = [hit, hit, end];
+                real[weightedQuantileScratchLength!algo(64, 64)] scratch;
+                double[3] batch;
+                weightedQuantileAssumeSortedInto!algo(values, weights, levels, batch, scratch[]);
+                assert(batch == expected);
+                foreach (i, level; levels)
+                {
+                    double[1] single;
+                    weightedQuantileAssumeSortedInto!algo(values, weights, levels[i .. i + 1], single, scratch[]);
+                    assert(single[0] == expected[i]);
+                    assert(rcWeightedQuantile!algo(values, weights, level) == expected[i]);
+                    assert(table.quantile!algo(level) == expected[i]);
+                }
+            }}
+        }
+    }
+}
+
+// The two boundaries on either side of row 17 both round to 0.5.
+// The lookup must retain the next block to see the collision, which
+// disables averaging immediately below the boundary.
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import std.math: nextDown;
+    double[33] values, weights;
+    foreach (i, ref value; values) value = i;
+    weights[] = 1;
+    weights[16] = 0x1p-50;
+    const table = rcWeightedQuantileTableSortFirst(values, weights);
+    const p = nextDown(0.5);
+    assert(table.quantile!(QuantileAlgo.type2)(p) == 15);
+    assert(rcWeightedQuantile!(QuantileAlgo.type2)(values, weights, p) == 15);
+    assert(rcWeightedMedian(values, weights) == table.median);
+}
+
 // Query precision and the order of equal-value rows must agree across paths.
 version(mir_stat_test)
 @safe unittest
@@ -607,12 +748,19 @@ rescaling of all weights. Frequency interpretation uses exact cumulative integer
 For probability-weight algorithms, cumulative masses use compensated summation
 in $(TT real). Types 1, 2, and trimmed Harrell-Davis scale relative weights by a common power
 of two to avoid raw-sum overflow without introducing division roundoff into
-otherwise exactly representable weights. The compensated uniform-window path also uses a power-of-two scale.
+otherwise exactly representable weights. When $(TT real) has the precision of
+$(TT double) and a prefix sum loses precision, types 1 and 2 retain the
+rounding errors in the prefix and total while computing normalized boundaries.
+The compensated uniform-window path also uses a power-of-two scale.
 Other effective-size calculations divide by the largest weight. For type1 and type2, compare the query with the cumulative mass of each
 distinct outcome divided by total mass, rounded to the probability type promoted
 to at least double. Type 2 also averages immediately below an isolated boundary
 when the ordinary type 2 tolerance reaches it. If adjacent boundaries coincide
 in query precision, compare their $(TT real) ratios and average only at equality.
+For example, with values [0, 10, 20] and weights [1, $(TT 0x1p-54), 1], both interior
+boundaries round to 0.5 in $(TT double). With a 64-bit significand, $(TT real)
+distinguishes the boundaries and the median is 10. With a 53-bit significand,
+the first boundary matches 0.5 and the median is 5.
 Rounding and underflow can affect tiny masses or
 probabilities close to a boundary; arbitrary rescaling is not promised to give
 bitwise-identical results. Endpoints select the extrema of positive-weight data.

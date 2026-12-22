@@ -369,19 +369,43 @@ the two operations round differently does it defer to sorted lookup. Smaller wor
 
 The internal `compareRelativeCdfBoundary` helper compares an interior type 1 or type 2 query with the cumulative mass at the end of a distinct observation value. It takes the cumulative masses at the neighboring distinct values so splitting a weight across tied rows does not introduce a boundary. For an isolated boundary, it uses the same comparison precision and type 2 tolerance as the ordinary estimator. If neighboring boundaries coincide in that precision, it compares against the stored `real` ratio with exact-boundary averaging. `relativeCdfBoundary` handles the rare case where first rounding a ratio to `real` and then to the comparison precision would select the wrong neighbor. Sorted lookup starts with a wide cumulative-mass search. When a boundary can affect the result, it checks the neighboring distinct values by row index. Borrowed sorted lookup uses the same comparison and reads only the selected observation when both neighboring row boundaries are outside the comparison window.
 
-`accumulateWeightedQuantileWorkspace` receives ordered rows from both
-sorted preparation and assume-sorted calls. Its forward prefix pass uses
-`cumulativeSumInto` over a writable view of the existing cumulative-weight field:
+Sorted and assume-sorted calls reuse the weight fields for cumulative masses.
+Frequency counts use `cumulativeSumInto` with `ulong` and `Summation.naive`,
+preserving exact integer addition after validation. The usual relative type 1
+and 2 path scales weights by a common power of two and uses Kahan summation.
+Estimators that use an effective sample size also retain the final summation
+state. Their usual scale is the largest positive weight, except that trimmed
+Harrell–Davis uses a power of two.
 
-- Frequency counts use `ulong` and `Summation.naive`, preserving exact integer
-  addition after validating the counts.
-- Relative inverse-CDF definitions apply power-of-two normalization
-  lazily, then insert each mass into the Kahan accumulator.
-- Effective-size definitions lazily divide each mass by the maximum positive weight,
-  using that same Kahan accumulation order and retaining its final state.
+For types 1 and 2, when `real` has the precision of `double`, rounding the total can move a
+boundary onto the query. For example, the weights `[1, 1 + double.epsilon]`
+sum to 2 in that precision, but the first weight's share rounds to the
+`double` immediately below 0.5. Averaging at 0.5 would give the wrong median.
 
-These views allocate no temporary arrays and add no traversal. Each raw weight
-is read and normalized before its field is replaced by the inclusive prefix.
+On these platforms, `accumulateRelativeCdf` stores exact scaled prefixes until
+an addition loses precision. It then scans the remaining raw weights to
+compute a two-term total. A second pass uses the division remainder to
+correct each normalized boundary before storing it in the same workspace.
+Tables and batches retain the complete boundary sequence.
+
+The correction can itself round a ratio onto a midpoint. When the result
+is close to a midpoint or the residual calculation could underflow,
+`exactCdfBoundary` converts the two stored masses to integer multiples of
+the smallest positive subnormal. The integers have a fixed capacity because
+each scaled weight is below two and the row count fits in `size_t`.
+The same division routine used for fractional ranks rounds the ratio to
+nearest, with ties to even. This preserves the information in both terms
+of each mass. It cannot recover bits lost earlier during weight scaling
+or summation.
+
+For a single query, the last corrected boundary of a 16-row block can rule
+out that entire block if it falls strictly below the query. The search keeps
+the prefix at the start of the first possible block and evaluates its rows
+individually. It continues through the type 2 averaging tolerance so that
+neighboring boundaries that round together remain visible. Skipped prefixes
+become zero and the unused suffix becomes one. These markers are valid only
+for that query. The block size affects the work repeated at the candidate
+and does not enter the numerical comparison. No extra array is required.
 
 ## Relative types 4 through 9 query intervals
 
