@@ -2189,11 +2189,14 @@ version(mir_stat_test)
         values[i] = (461 * i + count / 2) % count;
         counts[i] = 1 + values[i] % 3;
     }
-    real[8] levels;
-    foreach (i, ref p; levels)
-        p = cast(real) i / 7;
+    // Repeat the requests to exhaust the same budget at both batch sizes.
+    real[16] probabilities;
+    foreach (i, ref p; probabilities)
+        p = cast(real)(i % 8) / 7;
+    foreach (k; [8, 16])
     static foreach (algorithm; [A.type7, A.type8])
     {{
+        auto levels = probabilities[0 .. k];
         alias Entry = WeightedQuantileEntry!(int, W.frequency, algorithm);
         Entry[count] rows;
         foreach (i, ref row; rows)

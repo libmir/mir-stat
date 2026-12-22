@@ -299,9 +299,9 @@ uses constant extra storage and takes at most linear time.
 
 ### Small relative inverse-CDF batches
 
-For `type1` and `type2` batches of 2 through 8 directly stored
-probabilities, integer-typed relative weights can make selection cheaper than sorting. The GC, RC, and custom
-allocator calls share the eligibility checks in `tryWeightedBatch`.
+For `type1` and `type2` with integer-typed relative weights, batches of 2 through 8 directly stored probabilities can use selection at any sample size. Batches of 9 through 16 require at least 1,024 positive-weight rows. Larger batches use sorted preparation. The GC, RC, and custom allocator calls share the eligibility checks in `tryWeightedBatch`.
+
+Frequency and relative-weight calls use the same cutoff for 9 through 16 probabilities. Partitioning can save a full sort on large shuffled samples, especially for clustered queries. Sorting can be faster on small samples with dispersed queries or on nearly sorted observations. The fixed stack buffers reserve space for the maximum batch even for shorter requests. The partition work budget remains eight times the positive row count.
 
 A single `type1` or `type2` request can also use selection for
 integer-typed relative weights when its probability is strictly between 0 and 1.
@@ -320,7 +320,7 @@ For example, a batch requesting the 25th and 75th percentiles partitions the
 unordered workspace around a pivot. The total weights below and equal to the
 pivot identify which requests it answers and which still need a lower or higher
 value. Selection visits only ranges with outstanding requests and writes answers
-in caller order. It keeps at most eight requests and answers on the stack.
+in caller order. It keeps at most sixteen requests and answers on the stack.
 
 `tryWeightedBatch` checks that the maximum weight times the number of positive
 weights fits an exact integer bound for the accumulator. This makes partition
@@ -344,16 +344,16 @@ successor. Repeated requests at that boundary share the midpoint. Plain
 For supported frequency estimators, a scalar probability or a directly stored
 one-element batch can use partition selection when the probability is strictly
 between 0 and 1 and the unordered workspace contains at least 32 positive-weight rows. Batches of
-2 through 8 directly stored probabilities use a 64-row cutoff. Both cutoffs
-count stored positive-weight observations, regardless of the sum of their
-occurrence counts. GC, RC, and custom allocator calls share this path.
+2 through 8 directly stored probabilities require at least 64 positive-count
+rows. Batches of 9 through 16 require at least 1,024. These cutoffs count
+positive rows, regardless of the sum of their occurrence counts. GC, RC, and custom allocator calls share this path.
 
 `frequencyQuantileRank` supplies the same zero-based rank and interpolation
 fraction for sorted lookup and batch selection, including the compensated
 calculation for large totals. Each probability requests its rank and, for a
 nonzero fraction, the adjacent rank. The partition traversal compares these
 as one-based positions against exact cumulative occurrence counts. It keeps
-one request per probability for types 1 and 3 and writes the selected observations directly to the batch. Interpolating estimators keep up to sixteen requests and selected observations on the stack. If the ranks
+one request per probability for types 1 and 3 and writes the selected observations directly to the batch. Interpolating estimators keep up to 32 requests and selected observations on the stack. If the ranks
 select different values, their interpolation uses the original observation
 type before conversion to the result type. For example, with values
 `[10, 20, 30]` and counts `[1, 2, 1]`, the type 7 median is 20 and the 75th
