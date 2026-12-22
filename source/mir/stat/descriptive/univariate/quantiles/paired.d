@@ -978,7 +978,7 @@ private struct WeightedRowOrder
     }
 }
 
-private enum maxWeightedBatch = 8;
+private enum maxWeightedBatch = 16;
 
 private struct WeightedBatchRequest(Target)
 {
@@ -1154,7 +1154,9 @@ package bool tryWeightedBatch(WeightInterpretation interpretation, QuantileAlgo 
     }
     else
         alias levels = probabilities;
-    if (!levels.length || levels.length > maxWeightedBatch)
+    // Larger batches need enough positive rows to amortize rank selection.
+    if (!levels.length || levels.length > maxWeightedBatch ||
+        (levels.length > 8 && workspace.length < 1024))
         return false;
     if (levels.length == 1 && !(levels[0] > 0 && levels[0] < 1))
         return false;
@@ -1268,6 +1270,46 @@ package bool tryWeightedBatch(WeightInterpretation interpretation, QuantileAlgo 
             typeof(workspace[0].value).init);
     else
         return selectWeightedBatch!Work(workspace, requests, 0.0L, total, batch.values, budget);
+}
+
+// Check selection directly so sorted fallback cannot hide a missed cutoff.
+version(mir_stat_test)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+    alias W = WeightInterpretation;
+    alias A = QuantileAlgo;
+    enum count = 1024;
+    double[17] levels;
+    foreach (i, ref p; levels)
+        p = (2 * ((5 * i) % 16) + 1) / 32.0;
+
+    static foreach (meaning; [W.frequency, W.relative])
+    {{
+        enum algorithm = meaning == W.frequency ? A.type7 : A.type1;
+        alias Entry = WeightedQuantileEntry!(int, meaning, algorithm);
+        Entry[count] rows;
+        WeightedBatchResult!double batch;
+        foreach (k; [8, 9, 16, 17])
+        foreach (n; [count - 1, count])
+        {
+            foreach (i, ref row; rows)
+                row = Entry(cast(int)(379 * i % count), 1);
+            const selected = tryWeightedBatch!(meaning, algorithm)(
+                rows[0 .. n].sliced, 1, levels[0 .. k], batch);
+            assert(selected == (k == 8 || (n == count && k <= 16)));
+            // Unit weights on 0..1023. Each type 7 request needs two
+            // ranks, filling all 32 slots for the largest eligible batch.
+            if (selected && n == count)
+                foreach (i, p; levels[0 .. k])
+                {
+                    static if (meaning == W.frequency)
+                        assert(batch.values[i] == (count - 1) * p);
+                    else
+                        assert(batch.values[i] == count * p - 1);
+                }
+        }
+    }}
 }
 
 // Copy positive rows and detect their order in the same pass.
