@@ -3522,23 +3522,43 @@ struct WVarianceAccumulator(T,
     T variance(bool isPopulation = false) const @property
     {
         T normalized = cast(T) moment2.sum / varianceDenominator(isPopulation);
-        if (normalized < T.min_normal)
+        static if (is(T == float) || is(T == double))
+        {
+            import std.math: sqrt;
+            // Above both bounds, normalized * momentScale^^2 is beyond
+            // the interval with subnormal spacing.
+            // Check the factors here so ordinary reads can return the
+            // product directly without testing a rounded intermediate.
+            enum T varianceLimit = sqrt(2 * T.min_normal);
+            enum T scaleLimit = sqrt(varianceLimit);
+            if (normalized <= varianceLimit || momentScale <= scaleLimit)
+                return restoreSmallVariance(isPopulation);
+        }
+        else if (normalized < T.min_normal)
             return restoreSmallVariance(isPopulation);
         return (normalized * momentScale) * momentScale;
     }
 
     private T restoreSmallVariance(bool isPopulation) const
     {
+        pragma(inline, false);
         if (momentScale == 0) return 0;
-        // All products and ratios of these float inputs fit in double.
-        // Round only once at the boundary between zero and a subnormal.
-        static if (is(T == float))
+        const moment = cast(T) moment2.sum;
+        const denominator = varianceDenominator(isPopulation);
+        static if (is(T == float) || is(T == double))
         {
-            // DMD can elide the narrowing conversion when an inlined
-            // result is compared directly with zero.
-            version (DigitalMars) pragma(inline, false);
-            return cast(T) ((cast(double) moment2.sum / varianceDenominator(isPopulation))
-                * momentScale * momentScale);
+            import mir.stat.descriptive.internal.weighted_product: weightedRestoreProduct;
+            // Rounding the quotient and products can move a subnormal
+            // above min_normal. Keep the same spacing up to 2 * min_normal.
+            T normalized = moment / denominator;
+            if (normalized >= T.min_normal)
+            {
+                T result = (normalized * momentScale) * momentScale;
+                if (result >= 2 * T.min_normal)
+                    return result;
+            }
+            // Rounding the quotient first can create a false midpoint.
+            return weightedRestoreProduct!T(moment, momentScale, momentScale, denominator);
         }
         else
         {
@@ -3546,43 +3566,9 @@ struct WVarianceAccumulator(T,
             // would round the last factor to a subnormal before multiplication.
             // The scaled quotient is at most epsilon, so the first product fits.
             enum T factor = T.min_normal / T.epsilon;
-            const moment = cast(T) moment2.sum;
-            const denominator = varianceDenominator(isPopulation);
             const scaled = (moment / factor) / denominator;
-            const result = (scaled * momentScale) * (momentScale * factor);
-            static if (is(T == double))
-            {
-                enum unit = double.min_normal * double.epsilon;
-                if (result <= unit && moment > 0)
-                    return roundSmallestVariance(moment / unit, momentScale, denominator);
-            }
-            return result;
+            return (scaled * momentScale) * (momentScale * factor);
         }
-    }
-
-    // Compare the variance in subnormal units with 1/2 before rounding.
-    // The rounded first product alone can put the result on the wrong
-    // side of the midpoint. An exact tie rounds to zero.
-    private static double roundSmallestVariance(double units, double scale, double denominator)
-    {
-        // Dekker's split keeps the product errors without requiring a
-        // hardware fused multiply-add. Here units is at most the observation
-        // count divided by epsilon, and units * scale^^2 is at most about
-        // 1.5 * denominator, so the splits cannot overflow.
-        static double productError(double a, double b, double product)
-        {
-            enum splitter = 0x1p27 + 1.0;
-            const ca = splitter * a, cb = splitter * b;
-            const ah = ca - (ca - a), al = a - ah;
-            const bh = cb - (cb - b), bl = b - bh;
-            return ((ah * bh - product) + ah * bl + al * bh) + al * bl;
-        }
-        const first = units * scale;
-        const second = first * scale;
-        const error = productError(units, scale, first) * scale
-            + productError(first, scale, second);
-        return (second - denominator * 0.5) + error > 0
-            ? double.min_normal * double.epsilon : 0;
     }
 
     /// Standard deviation calculated without first forming the unscaled variance.
@@ -3923,6 +3909,72 @@ unittest
     assert(a.mean.approxEqual(7.5));
     assert(a.effectiveSampleSize.approxEqual(1.6));
     assert(a.standardDeviation(false).approxEqual(weightedStandardDeviation!(WeightInterpretation.relative)(x[], w[], false)));
+}
+
+// For two equal weights the population variance is (x / 2)^^2.
+// Rounding the square to x87 precision first creates a tie at 2^^30 + 1/2
+// subnormal units, losing the final 2^^-34 units.
+version(mir_stat_test)
+@safe pure nothrow @nogc
+unittest
+{
+    enum unit = double.min_normal * double.epsilon;
+    enum expected = 1073741825.0 * unit;
+    double[2] x = [0, 0x1.00000001p-521], w = [1, 1];
+    assert(weightedVariance(x[], w[], true) == expected);
+    WVarianceAccumulator!double a, b;
+    a.put(0, 1);
+    b.put(x[1], 1);
+    a.put(b);
+    assert(a.variance(true) == expected);
+}
+
+// With two opposite observations and four zeros the population variance
+// is x^^2 / 3. Rounding 1/3 first can change the last subnormal unit.
+version(mir_stat_test)
+@safe pure nothrow @nogc
+unittest
+{
+    static T population(T)(T x)
+    {
+        T[6] values = [0, x, -x, 0, 0, 0], weights = 1;
+        return weightedVariance(values[], weights[], true);
+    }
+    enum f = 0x1.6fa6eap-73f;
+    enum d = 0x1.5e8add236a58fp-536;
+    assert(population(f) == 5 * (float.min_normal * float.epsilon));
+    assert(population(d) == 3 * (double.min_normal * double.epsilon));
+    static assert(population(d) == 3 * (double.min_normal * double.epsilon));
+    // A small residual scale can still give a normal result.
+    assert(population(0x1.8p-300) == 0x1.8p-601);
+
+    // A subnormal normalized moment can also give a normal variance.
+    real[2] values = [0, 2], weights = [1, real.min_normal / 2];
+    assert(weightedVariance(values[], weights[], true) == 2 * real.min_normal);
+}
+
+// Intermediate rounding can put a variance that rounds to min_normal
+// one unit above it. The population and sample cases approach from
+// opposite sides of the boundary.
+version(mir_stat_test)
+@safe pure nothrow @nogc
+unittest
+{
+    // For [a, -a, 0] the exact population variance is 2 * a^^2 / total.
+    static T population(T)(T a, T total)
+    {
+        T[3] x = [a, -a, 0], w = [1, 1, total - 2];
+        return weightedVariance(x[], w[], true);
+    }
+    assert(population(0x1.2d3096p-63f, 0x1.625b4ap1f) == float.min_normal);
+    assert(population(0x1.2672243585d2ap-511, 0x1.52aa5e0f342a1p1) == double.min_normal);
+
+    enum b = 0x1.1e3779b97f4a8p-510;
+    double[11] y = 0, counts = 1;
+    y[0] = b;
+    y[1] = -b;
+    assert(weightedVariance(y[], counts[]) == double.min_normal);
+    assert(weightedVariance!(WeightInterpretation.frequency)(y[], counts[]) == double.min_normal);
 }
 
 // Equal weights, expanded frequencies, split/merge and batch/stream agreement.
