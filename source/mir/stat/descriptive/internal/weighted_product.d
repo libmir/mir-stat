@@ -1,10 +1,28 @@
 /++
-Internal scale restoration for weighted variance and covariance.
+Internal weight scaling and scale restoration for variance and covariance.
 
 License: $(HTTP www.apache.org/licenses/LICENSE-2.0, Apache-2.0)
 Copyright: 2026 Mir Stat Authors.
 +/
 module mir.stat.descriptive.internal.weighted_product;
+
+package(mir.stat.descriptive) template WeightScaling(T)
+{
+    import std.traits: CommonType;
+
+    // Aim for a power of four as the largest normalized weight. This
+    // leaves room for fractional products at the smallest representable
+    // weight ratio, and square roots only shift the scaling exponent.
+    enum T unit = (T.mant_dig % 2 ? 4 : 2) / T.epsilon;
+    enum T minimum = T.min_normal * T.epsilon;
+    // Bound the total by count * 2 * unit to allow for rounding a
+    // subnormal divisor down by up to half a unit.
+    enum T tinyMass = T.min_normal * size_t.max * (2 * unit);
+
+    // Pair totals grow quadratically in count. With the extra scaling
+    // they can exceed float range well before count reaches size_t.max.
+    alias Pair = CommonType!(T, double);
+}
 
 // Normalize and restore units together, without losing a representable result
 // to overflow or underflow in an intermediate quotient or product.

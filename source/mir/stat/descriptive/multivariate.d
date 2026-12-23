@@ -6930,24 +6930,19 @@ private struct WeightedPairAccumulator(T, WeightInterpretation interpretation,
 {
     private alias Sum = Summator!(T, summation);
     private alias Moments = WeightedCrossMoments!(T, summation, withSquares);
-    // Aim for a power of four as the largest normalized weight. This
-    // leaves room for fractional products at the smallest representable
-    // weight ratio, and square roots only shift the scaling exponent.
-    private enum T weightUnit = (T.mant_dig % 2 ? 4 : 2) / T.epsilon;
+    import mir.stat.descriptive.internal.weighted_product: WeightScaling;
+    private alias Scaling = WeightScaling!T;
     private Sum mass, weightSquares;
     private enum needPairs = !withSquares && interpretation == WeightInterpretation.relative;
     static if (needPairs)
     {
-        // Pair totals grow quadratically in count. With the extra scaling
-        // they can exceed float range well before count reaches size_t.max.
-        import std.traits: CommonType;
-        private alias Pair = CommonType!(T, double);
+        private alias Pair = Scaling.Pair;
         private Summator!(Pair, summation) weightPairs;
     }
     private Moments moments;
     // A positive divisor no larger than any input weight keeps the
     // largest normalized weight at least one even for subnormal inputs.
-    private T weightScale = T.min_normal * T.epsilon;
+    private T weightScale = Scaling.minimum;
     private T originLeft = 0, originRight = 0, offsetLeft = 0, offsetRight = 0;
     private real frequency = 0;
     private size_t positiveCount;
@@ -6984,10 +6979,10 @@ private struct WeightedPairAccumulator(T, WeightInterpretation interpretation,
         if (ratio < T.min_normal)
         {
             // Split the change of units so the ratio keeps its low bits.
-            // The smaller scale times weightUnit fits here since the
+            // The smaller scale times Scaling.unit fits here since the
             // two scales are at least a factor of 1 / min_normal apart.
-            scaleSums!trackMoments(1 / weightUnit);
-            scaleSums!trackMoments((weightScale * weightUnit) / scale);
+            scaleSums!trackMoments(1 / Scaling.unit);
+            scaleSums!trackMoments((weightScale * Scaling.unit) / scale);
             if (mass.sum == 0)
             {
                 // Keep the observation count, but a partition with no
@@ -7030,7 +7025,7 @@ private struct WeightedPairAccumulator(T, WeightInterpretation interpretation,
         }
         // Scale the divisor before division to avoid first rounding a
         // tiny quotient. Only a new maximum can increase the divisor.
-        const scale = weight * (1 / weightUnit);
+        const scale = weight * (1 / Scaling.unit);
         if (scale > weightScale) rescale!trackMoments(scale);
         const a = cast(T) mass.sum, b = weight / weightScale;
         mass.put(b); weightSquares.put(b * b);
@@ -7051,9 +7046,8 @@ private struct WeightedPairAccumulator(T, WeightInterpretation interpretation,
                 originLeft = vx; originRight = vy;
                 offsetLeft = offsetRight = 0;
             }
-            // Allow for rounding a subnormal divisor down by up to half
-            // a unit. Multiply first when b / total could lose precision.
-            if (b < T.min_normal * size_t.max * (2 * weightUnit))
+            // Multiply first when b / total could lose precision.
+            if (b < Scaling.tinyMass)
             {
                 shiftMean(originLeft, offsetLeft, (dx * b) / total);
                 shiftMean(originRight, offsetRight, (dy * b) / total);
