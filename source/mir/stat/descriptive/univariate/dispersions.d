@@ -3160,8 +3160,9 @@ Relative weights are the default. The variance, standardDeviation, and
 coefficientOfVariation getters take isPopulation=false by default. Pass true
 for population results; the same accumulated state supports both choices.
 
-Weights are scaled internally by their maximum, avoiding overflow in squared
-weights and preserving common-scale invariance over a wide dynamic range.
+Weights are normalized using a divisor derived from the largest weight.
+Scaling the divisor before division preserves fractional contributions from
+tiny relative weights. The divisor is at least the smallest positive value of T.
 Positive weights must remain positive and finite when converted to T. Ratios,
 centered differences, and moment arithmetic are still subject to T's floating
 point range and rounding. Very small relative weights can underflow. Subtract a
@@ -3191,35 +3192,58 @@ struct WVarianceAccumulator(T,
         (varianceAlgo == VarianceAlgo.online || varianceAlgo == VarianceAlgo.twoPass ||
          varianceAlgo == VarianceAlgo.hybrid))
 {
+    import mir.stat.descriptive.internal.weighted_product: WeightScaling;
+    private alias Scaling = WeightScaling!T;
     private alias Sum = Summator!(T, summation);
-    private Sum mass, squares, pairs, moment2;
-    private T scale = 0;
+    private Sum mass, squares, moment2;
+    static if (interpretation == WeightInterpretation.relative)
+    {
+        private alias Pair = Scaling.Pair;
+        private Summator!(Pair, summation) pairs;
+    }
+    private T scale = Scaling.minimum;
     private T origin = 0;
     private T offset = 0;
     private T momentScale = 0;
     private real frequency = 0;
     private size_t positiveCount;
 
-    private static void multiply(ref Sum s, T factor)
+    private static void multiply(F)(ref Summator!(F, summation) s, F factor)
     {
-        T value = cast(T) s.sum * factor;
+        F value = cast(F) s.sum * factor;
         // Scalar assignment resets the summator without copying its storage.
         s = value;
     }
 
-    private void rescale(bool trackMoments = true)(T newScale)
+    private void scaleSums(bool trackMoments)(T ratio)
     {
-        if (scale == 0) { scale = newScale; return; }
-        if (newScale <= scale) return;
-        T ratio = scale / newScale;
         multiply(mass, ratio);
         static if (trackMoments)
             multiply(moment2, ratio);
         // Two multiplications avoid underflow in ratio*ratio before scaling.
         multiply(squares, ratio);
         multiply(squares, ratio);
-        multiply(pairs, ratio);
-        multiply(pairs, ratio);
+        static if (interpretation == WeightInterpretation.relative)
+        {
+            multiply(pairs, Pair(ratio));
+            multiply(pairs, Pair(ratio));
+        }
+    }
+
+    private void rescale(bool trackMoments = true)(T newScale)
+    {
+        if (!positiveCount) { scale = newScale; return; }
+        if (newScale <= scale) return;
+        const ratio = scale / newScale;
+        if (ratio < T.min_normal)
+        {
+            // Split the change of units before the ratio loses precision.
+            scaleSums!trackMoments(1 / Scaling.unit);
+            scaleSums!trackMoments((scale * Scaling.unit) / newScale);
+            if (mass.sum == 0)
+                origin = offset = momentScale = 0;
+        }
+        else scaleSums!trackMoments(ratio);
         scale = newScale;
     }
 
@@ -3309,12 +3333,14 @@ struct WVarianceAccumulator(T,
                 "weighted variance: frequencies must be whole numbers with an exactly representable total");
             frequency += raw;
         }
-        rescale!trackMoments(weight);
+        const newScale = weight * (1 / Scaling.unit);
+        if (newScale > scale) rescale!trackMoments(newScale);
         T a = cast(T) mass.sum;
         T b = weight / scale;
         mass.put(b);
         squares.put(b * b);
-        pairs.put(a * b);
+        static if (interpretation == WeightInterpretation.relative)
+            pairs.put(Pair(a) * b);
         if (positiveCount == 0)
             origin = value;
         else
@@ -3322,22 +3348,24 @@ struct WVarianceAccumulator(T,
             T factor;
             T delta = difference(value, origin, -offset, factor);
             T total = cast(T) mass.sum;
-            static if (trackMoments)
-                addMoment(delta, (a / total) * b, factor);
             // Shift from the heavier side. If b / total rounds to one,
             // adding the full delta to a distant origin can erase value.
+            T smaller = b, larger = a;
             if (b > a)
             {
+                smaller = a;
+                larger = b;
                 origin = value;
                 offset = 0;
+                delta = -delta;
             }
-            // Each scaled weight is at most one, so size_t.max bounds the
-            // total. Only a very small incoming weight risks underflow in
-            // b / total. Such a weight cannot be the heavier side.
-            if (b < T.min_normal * size_t.max)
-                shiftMean((delta * (factor * b)) / total);
+            // Divide the larger mass first so the smaller one survives.
+            static if (trackMoments)
+                addMoment(delta, (larger / total) * smaller, factor);
+            if (smaller < Scaling.tinyMass)
+                shiftMean((delta * (factor * smaller)) / total);
             else
-                shiftMean(delta * (factor * ((b > a ? -a : b) / total)));
+                shiftMean(delta * (factor * (smaller / total)));
         }
         ++positiveCount;
     }
@@ -3347,6 +3375,18 @@ struct WVarianceAccumulator(T,
         T origin, offset, scale;
         T momentScale = 0;
         Sum residuals, centered;
+
+        // A light outlier can make a heavy observation's normalized
+        // residual subnormal. Apply the weight before dividing in that
+        // case, including when rescaling an existing residual sum.
+        private static T weightedResidual(T weight, T delta, T divisor, T ratio)
+        {
+            import std.math: abs;
+            if (abs(ratio) < T.min_normal && abs(weight) > 1)
+                return (weight * delta) / divisor;
+            return weight * ratio;
+        }
+
         void put(A, B)(A a, B b)
         {
             import std.math: abs;
@@ -3361,46 +3401,54 @@ struct WVarianceAccumulator(T,
             if (magnitude > momentScale)
             {
                 T ratio = momentScale / magnitude;
-                multiply(residuals, ratio);
+                residuals = weightedResidual(cast(T) residuals.sum, momentScale, magnitude, ratio);
                 multiply(centered, ratio);
                 multiply(centered, ratio);
                 momentScale = magnitude;
             }
-            T normalized = (delta / momentScale) * factor;
-            residuals.put(weight * normalized);
-            centered.put((weight * normalized) * normalized);
+            T ratio = delta / momentScale;
+            T weighted = weightedResidual(weight * factor, delta, momentScale, ratio);
+            residuals.put(weighted);
+            centered.put(weighted * (ratio * factor));
         }
     }
     /// Insert arrays, slices, or equally shaped nested/input ranges.
     void put(X, W)(scope X x, scope W w) if (isIterable!X && isIterable!W)
     {
         WVarianceAccumulator batch;
+        batch.initializeBatch(x, w);
+        put(batch);
+    }
+
+    // One-shot reductions can fill their empty accumulator directly.
+    private void initializeBatch(X, W)(scope ref X x, scope ref W w)
+    {
+        assert(positiveCount == 0);
         enum replayable = weightedVarianceReplayable!X && weightedVarianceReplayable!W;
         static if (varianceAlgo == VarianceAlgo.twoPass)
             static assert(replayable, "weighted variance: twoPass requires replayable inputs");
         // The centered pass replaces the online moments. Retain only the
         // weight statistics and corrected means needed to start that pass.
         enum replay = varianceAlgo != VarianceAlgo.online && replayable;
-        weightedVarianceEach!replay(batch, x, w);
+        weightedVarianceEach!replay(this, x, w);
         static if (replay)
         {
-            if (batch.positiveCount)
+            if (positiveCount)
             {
                 CenteredPass second;
-                second.origin = batch.origin;
-                second.offset = batch.offset;
-                second.scale = batch.scale;
+                second.origin = origin;
+                second.offset = offset;
+                second.scale = scale;
                 weightedVarianceEach(second, x, w);
                 T residual = cast(T) second.residuals.sum;
-                T total = cast(T) batch.mass.sum;
+                T total = cast(T) mass.sum;
                 T corrected = cast(T) second.centered.sum - (residual / total) * residual;
                 // A tiny negative result can arise from the correction's rounding.
-                batch.moment2 = corrected < 0 ? T(0) : corrected;
-                batch.momentScale = second.momentScale;
-                batch.shiftMean((residual / total) * second.momentScale);
+                moment2 = corrected < 0 ? T(0) : corrected;
+                momentScale = second.momentScale;
+                shiftMean((residual / total) * second.momentScale);
             }
         }
-        put(batch);
     }
 
     /// Merge a partition with the same type, interpretation, algorithm and summation.
@@ -3417,7 +3465,8 @@ struct WVarianceAccumulator(T,
         const otherMomentScale = other.momentScale;
         T otherMass = cast(T) other.mass.sum;
         T otherSquares = cast(T) other.squares.sum;
-        T otherPairs = cast(T) other.pairs.sum;
+        static if (interpretation == WeightInterpretation.relative)
+            Pair otherPairs = cast(Pair) other.pairs.sum;
         T otherMoment = cast(T) other.moment2.sum;
         if (positiveCount == 0)
         {
@@ -3428,7 +3477,8 @@ struct WVarianceAccumulator(T,
             scale = otherScale;
             mass.put(otherMass);
             squares.put(otherSquares);
-            pairs.put(otherPairs);
+            static if (interpretation == WeightInterpretation.relative)
+                pairs.put(otherPairs);
             moment2.put(otherMoment);
             momentScale = otherMomentScale;
             return;
@@ -3440,17 +3490,37 @@ struct WVarianceAccumulator(T,
                 "weighted variance: merged frequency total is too large");
             frequency += otherFrequency;
         }
-        T factor;
-        T delta = difference(otherOrigin, origin, otherOffset - offset, factor);
         rescale(otherScale);
         T ratio = otherScale / scale;
+        static if (interpretation == WeightInterpretation.relative)
+        {
+            if (ratio < T.min_normal)
+            {
+                // Apply the same split as rescale to the incoming partition.
+                otherMass /= Scaling.unit;
+                otherMoment /= Scaling.unit;
+                otherSquares /= Scaling.unit * Scaling.unit;
+                otherPairs /= Scaling.unit * Scaling.unit;
+                ratio = (otherScale * Scaling.unit) / scale;
+            }
+        }
         T a = cast(T) mass.sum;
         T b = otherMass * ratio;
+        if (b == 0)
+        {
+            positiveCount += otherCount;
+            return;
+        }
+        T factor;
+        T delta = difference(otherOrigin, origin, otherOffset - offset, factor);
         mass.put(b);
         T total = cast(T) mass.sum;
         squares.put((otherSquares * ratio) * ratio);
-        pairs.put((otherPairs * ratio) * ratio);
-        pairs.put(a * b);
+        static if (interpretation == WeightInterpretation.relative)
+        {
+            pairs.put((otherPairs * ratio) * ratio);
+            pairs.put(Pair(a) * b);
+        }
         mergeMoment(otherMoment * ratio, otherMomentScale);
         const signedMass = b > a ? -a : b;
         const fraction = signedMass / total;
@@ -3458,10 +3528,10 @@ struct WVarianceAccumulator(T,
         if (abs(fraction) < T.min_normal)
         {
             // Dividing the smaller mass first can round it to zero.
-            // Divide the larger mass for M2 and the mean difference for
-            // the shift, so the smaller mass survives both products.
+            // Divide the larger mass for M2 and multiply before dividing
+            // for the shift, so the smaller mass survives both products.
             addMoment(delta, a < b ? (b / total) * a : (a / total) * b, factor);
-            adjustment = (delta / total) * (factor * signedMass);
+            adjustment = (delta * (factor * signedMass)) / total;
         }
         else
         {
@@ -3512,7 +3582,7 @@ struct WVarianceAccumulator(T,
         {
             static assert(interpretation == WeightInterpretation.relative);
             // W-Q/W = 2*sum(i<j, wi*wj)/W. Avoid cancellation near nEff=1.
-            T denominator = 2 * (cast(T) pairs.sum / total);
+            T denominator = cast(T) (2 * (cast(Pair) pairs.sum / total));
         }
         assert(denominator > 0, "weighted variance: insufficient effective weight");
         return denominator;
@@ -3676,7 +3746,7 @@ template weightedVariance(F,
         alias T = stdevType!F;
         WVarianceAccumulator!(T, interpretation, varianceAlgo,
             ResolveSummationType!(summation, T[], T)) accumulator;
-        accumulator.put(values, weights);
+        accumulator.initializeBatch(values, weights);
         return accumulator.variance(isPopulation);
     }
 }
@@ -3739,7 +3809,7 @@ template weightedStandardDeviation(F,
         alias T = stdevType!F;
         WVarianceAccumulator!(T, interpretation, varianceAlgo,
             ResolveSummationType!(summation, T[], T)) accumulator;
-        accumulator.put(values, weights);
+        accumulator.initializeBatch(values, weights);
         return accumulator.standardDeviation(isPopulation);
     }
 }
@@ -3835,7 +3905,7 @@ template weightedCoefficientOfVariation(F,
         else alias x = values;
         static if (isStaticArray!W && is(typeof(weights[0]) : real)) scope auto w = weights[];
         else alias w = weights;
-        accumulator.put(x, w);
+        accumulator.initializeBatch(x, w);
         return accumulator.coefficientOfVariation(isPopulation);
     }
 }
@@ -3909,6 +3979,120 @@ unittest
     assert(a.mean.approxEqual(7.5));
     assert(a.effectiveSampleSize.approxEqual(1.6));
     assert(a.standardDeviation(false).approxEqual(weightedStandardDeviation!(WeightInterpretation.relative)(x[], w[], false)));
+}
+
+// Dividing the smallest weight by 3/4 first rounds it back to one unit.
+// For [0, a] the population variance rounds to a^^2 * u / (3/4).
+// Recover the small mean as well, since the CV divides the SD by it.
+version(mir_stat_test)
+@safe pure nothrow @nogc
+unittest
+{
+    import mir.math.common: approxEqual;
+    import std.math: sqrt;
+    import std.meta: AliasSeq;
+    static foreach (T; AliasSeq!(float, double))
+    {{
+        enum u = T.min_normal * T.epsilon;
+        enum T a = is(T == float) ? 0x1p74 : 0x1p537;
+        enum T mean = (a * u) / T(0.75);
+        enum T pop = ((a * u) * a) / T(0.75);
+        enum T sd = sqrt(pop);
+        enum T cv = sd / mean;
+        enum tol = 8 * T.epsilon;
+        foreach (reverse; [false, true])
+        {
+            T[2] x = reverse ? [a, T(0)] : [T(0), a];
+            T[2] w = reverse ? [u, T(0.75)] : [T(0.75), u];
+            static foreach (algo; [VarianceAlgo.online, VarianceAlgo.twoPass, VarianceAlgo.hybrid])
+            {{
+                assert(weightedVariance!algo(x[], w[], true).approxEqual(pop, tol, T(0)));
+                assert(weightedStandardDeviation!algo(x[], w[], true).approxEqual(sd, tol, T(0)));
+                assert(weightedCoefficientOfVariation!algo(x[], w[], true).approxEqual(cv, tol, T(0)));
+            }}
+            WVarianceAccumulator!T left, right, stream;
+            left.put(x[0], w[0]);
+            right.put(x[1], w[1]);
+            left.put(right);
+            stream.put(x[0], w[0]);
+            stream.put(x[1], w[1]);
+            foreach (state; [left, stream])
+            {
+                assert(state.mean.approxEqual(mean, tol, T(0)));
+                assert(state.variance(true).approxEqual(pop, tol, T(0)));
+                assert(state.standardDeviation(true).approxEqual(sd, tol, T(0)));
+                assert(state.coefficientOfVariation(true).approxEqual(cv, tol, T(0)));
+            }
+        }
+    }}
+}
+
+// Both merge orders must preserve the light partition's centered moment
+// when the ratio of the weight divisors would round to a subnormal.
+version(mir_stat_test)
+@safe pure nothrow @nogc
+unittest
+{
+    import mir.math.common: approxEqual;
+    enum a = 0x1p537;
+    double[3] x = [a, -a, 0], w = [0x1p-968, 0x1p-968, 0x1.8p105];
+    WVarianceAccumulator!double light, heavy, forward, reverse;
+    light.put(x[0 .. 2], w[0 .. 2]);
+    heavy.put(0, w[2]);
+    forward.put(light);
+    forward.put(heavy);
+    reverse.put(heavy);
+    reverse.put(light);
+    // The two light observations contribute 2 * a^^2 * w[0] / w[2].
+    foreach (result; [forward.variance(true), reverse.variance(true),
+        weightedVariance(x[], w[], true)])
+        assert(result.approxEqual(8.0 / 3, 8 * double.epsilon, 0.0));
+    // The sample variance overflows but its square root is representable.
+    import std.math: sqrt;
+    foreach (result; [forward.standardDeviation(false), reverse.standardDeviation(false)])
+        assert(result.approxEqual(a / sqrt(2.0), 8 * double.epsilon, 0.0));
+}
+
+// A partition whose scaled mass vanishes must not set the residual
+// scale for subsequent observations. Still count all positive weights.
+version(mir_stat_test)
+@safe pure nothrow @nogc
+unittest
+{
+    enum u = double.min_normal * double.epsilon;
+    double[4] x = [1, -1, 0x1p600, -0x1p600], w = [0x1p1000, 0x1p1000, u, u];
+    WVarianceAccumulator!double light, heavy, forward, reverse, stream;
+    heavy.put(x[0 .. 2], w[0 .. 2]);
+    light.put(x[2 .. $], w[2 .. $]);
+    forward.put(heavy);
+    forward.put(light);
+    reverse.put(light);
+    reverse.put(heavy);
+    foreach_reverse (i; 0 .. x.length) stream.put(x[i], w[i]);
+    foreach (state; [forward, reverse, stream])
+    {
+        assert(state.count == 4);
+        assert(state.weight == 0x1p1001);
+        assert(state.variance(true) == 1);
+        assert(state.variance(false) == 2);
+        assert(state.effectiveSampleSize == 2);
+    }
+}
+
+// Pair totals grow quadratically, so scaled float weights need a wider sum.
+version(mir_stat_test)
+@safe pure nothrow @nogc
+unittest
+{
+    static if (size_t.sizeof == 8)
+    {
+        WVarianceAccumulator!float state;
+        state.put(-1);
+        state.put(1);
+        foreach (i; 0 .. 41) state.put(state);
+        assert(state.count == 1UL << 42);
+        assert(state.variance(false) == 1);
+    }
 }
 
 // For two equal weights the population variance is (x / 2)^^2.
