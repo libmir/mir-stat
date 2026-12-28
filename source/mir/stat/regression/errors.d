@@ -22,7 +22,7 @@ else
     {
         uninitialized, success, invalidDimensions, insufficientObservations,
         invalidTolerance, nonfiniteInput, rankDeficient, numericalFailure,
-        invalidStorage, insufficientWorkspace
+        invalidStorage, insufficientWorkspace, insufficientStorage
     }
 
     private Code code;
@@ -48,10 +48,12 @@ else
     enum rankDeficient = RegressionStatus(Code.rankDeficient);
     /// Factorization, solution or conversion to original units failed.
     enum numericalFailure = RegressionStatus(Code.numericalFailure);
-    /// The output has the wrong length or writable storage overlaps another buffer.
+    /// Incorrect length, misalignment or overlapping writable storage.
     enum invalidStorage = RegressionStatus(Code.invalidStorage);
     /// At least one scratch buffer is too short.
     enum insufficientWorkspace = RegressionStatus(Code.insufficientWorkspace);
+    /// The allocator returned too little storage for the result.
+    enum insufficientStorage = RegressionStatus(Code.insufficientStorage);
 
     /// Throw a RegressionException on failure, otherwise return normally.
     void orThrow()() const @safe pure
@@ -134,5 +136,7 @@ package void checkRegressionStatus()(RegressionStatus status) @safe pure
             throw new RegressionException(status, "Invalid or overlapping regression storage");
         case RegressionStatus.Code.insufficientWorkspace:
             throw new RegressionException(status, "Insufficient regression workspace");
+        case RegressionStatus.Code.insufficientStorage:
+            throw new RegressionException(status, "Insufficient regression result storage");
     }
 }

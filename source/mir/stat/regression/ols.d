@@ -10,6 +10,7 @@ version(mir_stat_test) version = mir_stat_test_regression;
 version(mir_stat_test_blas) version = mir_stat_test_regression;
 
 import mir.stat.internal.linearAlgebra.types: Element;
+import mir.stat.internal.linearAlgebra.allocation: Allocation;
 import mir.stat.regression.errors: RegressionStatus, RegressionResult;
 import mir.stat.regression.internal.ols: compatibleOls, OlsDimensions, validate, solve;
 
@@ -72,11 +73,114 @@ auto tryOrdinaryLeastSquaresCoefficients(Intercept intercept = Intercept.include
     scope auto ref X x, scope auto ref Y y, real tolerance = -1)
     if (compatibleOls!(X, Y))
 {
-    import mir.stat.internal.linearAlgebra.allocation: Allocation, allocate, AllocatedSlice;
+    int unused;
+    return estimate!(Allocation.gc, intercept)(unused, x, y, tolerance);
+}
+
+/// Short name for tryOrdinaryLeastSquaresCoefficients.
+alias tryOlsCoefficients = tryOrdinaryLeastSquaresCoefficients;
+
+/++
+Estimate coefficients using reference-counted result and scratch storage.
+Inputs and rank handling match `ordinaryLeastSquaresCoefficients`. Copies
+of the returned slice share the coefficients. Keep an owning copy alive
+while using any borrowed views.
++/
+auto rcOrdinaryLeastSquaresCoefficients(Intercept intercept = Intercept.include, X, Y)(
+    scope auto ref X x, scope auto ref Y y, real tolerance = -1)
+    if (compatibleOls!(X, Y))
+{
+    return tryRcOrdinaryLeastSquaresCoefficients!intercept(x, y, tolerance).orThrow();
+}
+
+/// Short name for rcOrdinaryLeastSquaresCoefficients.
+alias rcOlsCoefficients = rcOrdinaryLeastSquaresCoefficients;
+
+/// Checked reference-counted estimation. On failure the result slice is empty.
+auto tryRcOrdinaryLeastSquaresCoefficients(Intercept intercept = Intercept.include, X, Y)(
+    scope auto ref X x, scope auto ref Y y, real tolerance = -1)
+    if (compatibleOls!(X, Y))
+{
+    int unused;
+    return estimate!(Allocation.rc, intercept)(unused, x, y, tolerance);
+}
+
+/// Short name for tryRcOrdinaryLeastSquaresCoefficients.
+alias tryRcOlsCoefficients = tryRcOrdinaryLeastSquaresCoefficients;
+
+/++
+Estimate coefficients using the supplied allocator for the result and scratch.
+Inputs and rank handling match `ordinaryLeastSquaresCoefficients`.
+Release the returned slice's entire `field` once with the same allocator
+after the last use of all copies. Keep the allocator and its backing storage
+alive until then.
++/
+auto makeOrdinaryLeastSquaresCoefficients(Intercept intercept = Intercept.include, A, X, Y)(
+    auto ref A allocator, scope auto ref X x, scope auto ref Y y, real tolerance = -1)
+    if (compatibleOls!(X, Y))
+{
+    return tryMakeOrdinaryLeastSquaresCoefficients!intercept(allocator, x, y, tolerance).orThrow();
+}
+
+/// Short name for makeOrdinaryLeastSquaresCoefficients.
+alias makeOlsCoefficients = makeOrdinaryLeastSquaresCoefficients;
+
+/++
+Checked custom allocation. A successful result transfers ownership of
+`value.field` to the caller. Failure returns an empty slice. Allocator and
+input exceptions propagate. Scratch is released in reverse allocation
+order on every return and on exception. The allocator must support
+nonthrowing disposal and supply disjoint blocks of exactly the requested
+size. Short result and scratch allocations report `insufficientStorage`
+and `insufficientWorkspace` respectively. Oversized or misaligned blocks
+report `invalidStorage`. The conversion of raw storage to a typed slice
+requires system code.
++/
+auto tryMakeOrdinaryLeastSquaresCoefficients(Intercept intercept = Intercept.include, A, X, Y)(
+    auto ref A allocator, scope auto ref X x, scope auto ref Y y, real tolerance = -1)
+    if (compatibleOls!(X, Y))
+{
+    return estimate!(Allocation.custom, intercept)(allocator, x, y, tolerance);
+}
+
+/// Short name for tryMakeOrdinaryLeastSquaresCoefficients.
+alias tryMakeOlsCoefficients = tryMakeOrdinaryLeastSquaresCoefficients;
+
+// dimensions has already checked all byte counts. As in qrBuffer, validate
+// the entire raw block before converting it, leaving safety inference intact.
+private auto coefficientBuffer(Allocation policy, T, A)(ref A allocator,
+    size_t count, RegressionStatus tooShort, ref RegressionStatus status)
+{
+    static if (policy != Allocation.custom)
+    {
+        import mir.stat.internal.linearAlgebra.allocation: allocate;
+        return allocate!(policy, T)(allocator, [count]);
+    }
+    else
+    {
+        import mir.ndslice.slice: sliced;
+        const bytes = count * T.sizeof;
+        auto block = allocator.allocate(bytes);
+        if (block.length != bytes || block.ptr is null || cast(size_t) block.ptr % T.alignof)
+        {
+            if (block.length && block.ptr !is null) allocator.deallocate(block);
+            status = block.length < bytes ? tooShort : RegressionStatus.invalidStorage;
+            return T[].init.sliced;
+        }
+        return (cast(T[]) block).sliced;
+    }
+}
+
+private auto estimate(Allocation policy, Intercept intercept, A, X, Y)(
+    ref A allocator, scope ref X x, scope ref Y y, real tolerance)
+{
+    import mir.stat.internal.linearAlgebra.allocation: AllocatedSlice;
     import mir.ndslice.slice: toSlice;
+    static if (policy == Allocation.custom)
+        import std.experimental.allocator: dispose;
 
     alias T = Element!Y;
-    alias Result = RegressionResult!(AllocatedSlice!(Allocation.gc, T, 1));
+    alias Result = RegressionResult!(AllocatedSlice!(policy, T, 1));
     enum constant = intercept == Intercept.include;
     OlsDimensions dims;
     T threshold;
@@ -86,17 +190,223 @@ auto tryOrdinaryLeastSquaresCoefficients(Intercept intercept = Intercept.include
     auto response = y.toSlice;
     auto status = validate!constant(predictors, response, tolerance, dims, threshold);
     if (status != RegressionStatus.success) return Result(status);
-    int unused;
-    auto beta = allocate!(Allocation.gc, T)(unused, [dims.coefficients]);
-    auto work = allocate!(Allocation.gc, T)(unused, [dims.workspace]);
-    auto order = allocate!(Allocation.gc, size_t)(unused, [dims.coefficients]);
-    status = solve!constant(predictors, response, dims, threshold, beta.field, work.field, order.field);
+
+    // Keep the result below both temporary allocations on a stack allocator.
+    auto beta = coefficientBuffer!(policy, T)(allocator, dims.coefficients,
+        RegressionStatus.insufficientStorage, status);
     if (status != RegressionStatus.success) return Result(status);
+    static if (policy == Allocation.custom) bool transferred;
+    scope(exit) static if (policy == Allocation.custom)
+        if (!transferred) allocator.dispose(beta.field);
+    auto work = coefficientBuffer!(policy, T)(allocator, dims.workspace,
+        RegressionStatus.insufficientWorkspace, status);
+    if (status != RegressionStatus.success) return Result(status);
+    scope(exit) static if (policy == Allocation.custom) allocator.dispose(work.field);
+    auto order = coefficientBuffer!(policy, size_t)(allocator, dims.coefficients,
+        RegressionStatus.insufficientWorkspace, status);
+    if (status != RegressionStatus.success) return Result(status);
+    scope(exit) static if (policy == Allocation.custom) allocator.dispose(order.field);
+    static if (policy == Allocation.custom)
+    {
+        import mir.stat.regression.internal.ols: validateStorage;
+        status = validateStorage(predictors, response, dims, beta.field, work.field, order.field);
+        if (status != RegressionStatus.success) return Result(status);
+    }
+    status = solve!constant(predictors, response, dims, threshold,
+        beta.lightScope.field, work.lightScope.field, order.lightScope.field);
+    if (status != RegressionStatus.success) return Result(status);
+    static if (policy == Allocation.custom) transferred = true;
     return Result(status, beta);
 }
 
-/// Short name for tryOrdinaryLeastSquaresCoefficients.
-alias tryOlsCoefficients = tryOrdinaryLeastSquaresCoefficients;
+/// Release a custom allocation after reading the coefficients.
+version(mir_stat_test_regression)
+@system nothrow @nogc unittest
+{
+    import mir.stat.regression;
+    import std.experimental.allocator: dispose;
+    import std.experimental.allocator.mallocator: Mallocator;
+    import std.math: fabs;
+    const double[3] x = [1, 2, 3], y = [2, 4, 6];
+    auto result = tryMakeOlsCoefficients!(Intercept.exclude)(Mallocator.instance, x[], y[]);
+    assert(result.status == RegressionStatus.success);
+    scope(exit) Mallocator.instance.dispose(result.value.field);
+    assert(fabs(result.value[0] - 2) < 1e-14);
+}
+
+/// The owning slice keeps the coefficients alive after the result goes out of scope.
+version(mir_stat_test_regression)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.regression;
+    import std.math: fabs;
+    auto estimateLine()
+    {
+        double[3] x = [0, 1, 2], y = [1, 3, 5];
+        auto result = tryRcOlsCoefficients(x[], y[]);
+        assert(result.status == RegressionStatus.success);
+        return result.value;
+    }
+    auto beta = estimateLine();
+    assert(fabs(beta[0] - 1) < 1e-14 && fabs(beta[1] - 2) < 1e-14);
+}
+
+// Copying the entire checked result must retain its coefficient storage.
+version(mir_stat_test_regression)
+@safe pure nothrow @nogc unittest
+{
+    import std.math: fabs;
+    double[3] x = [0, 1, 2], y = [1, 3, 5];
+    auto original = tryRcOlsCoefficients(x[], y[]);
+    assert(original.status == RegressionStatus.success);
+    auto copy = original;
+    original = typeof(original).init;
+    assert(copy.status == RegressionStatus.success && copy.value.length == 2);
+    assert(fabs(copy.value[0] - 1) < 1e-14 && fabs(copy.value[1] - 2) < 1e-14);
+}
+
+version(mir_stat_test_regression)
+@system unittest
+{
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: map;
+    import mir.stat.regression.errors: RegressionException;
+    import std.experimental.allocator: dispose;
+    import std.experimental.allocator.mallocator: Mallocator;
+    import std.math: fabs;
+    alias S = RegressionStatus;
+
+    // Require exactly the same block, length and release order as a stack.
+    static struct Stack
+    {
+        void[][3] blocks;
+        size_t live, calls;
+        size_t failAt = size_t.max;
+        Exception error;
+        void[] allocate(size_t bytes)
+        {
+            if (calls++ == failAt) throw error;
+            auto block = Mallocator.instance.allocate(bytes);
+            blocks[live++] = block;
+            return block;
+        }
+        bool deallocate(void[] block) nothrow
+        {
+            assert(live && blocks[live - 1] is block);
+            --live;
+            return Mallocator.instance.deallocate(block);
+        }
+    }
+
+    double[3] x = [0, 1, 2], y = [1, 3, 5];
+    Stack stack;
+    auto invalid = tryMakeOlsCoefficients(stack, x[], y[0 .. 2]);
+    assert(invalid.status == S.invalidDimensions && !stack.calls);
+    auto beta = makeOlsCoefficients(stack, x[], y[]);
+    assert(stack.calls == 3 && stack.live == 1);
+    assert(fabs(beta[0] - 1) < 1e-14 && fabs(beta[1] - 2) < 1e-14);
+    stack.dispose(beta.field);
+    assert(!stack.live);
+
+    auto error = new Exception("test allocator or input");
+    stack.error = error;
+    foreach (i; 0 .. 3)
+    {
+        stack.failAt = stack.calls + i;
+        try
+        {
+            cast(void) tryMakeOlsCoefficients(stack, x[], y[]);
+            assert(0);
+        }
+        catch (Exception e) assert(e is error && !stack.live);
+    }
+    stack.failAt = size_t.max;
+    double fail(double) { throw error; }
+    try
+    {
+        cast(void) makeOlsCoefficients(stack, x[], y[].sliced.map!fail);
+        assert(0);
+    }
+    catch (Exception e) assert(e is error && !stack.live);
+
+    auto rc = rcOlsCoefficients(x[], y[]);
+    x[] = 1;
+    y[] = 0;
+    assert(fabs(rc[0] - 1) < 1e-14 && fabs(rc[1] - 2) < 1e-14);
+    auto failed = tryRcOlsCoefficients(x[], y[]);
+    assert(failed.status == S.rankDeficient && !failed.value.length);
+    auto result = tryMakeOlsCoefficients(stack, x[], y[]);
+    assert(result.status == S.rankDeficient && !result.value.length && !stack.live);
+    try
+    {
+        cast(void) makeOlsCoefficients(stack, x[], y[]);
+        assert(0);
+    }
+    catch (RegressionException e) assert(e.status == S.rankDeficient && !stack.live);
+}
+
+version(mir_stat_test_regression)
+@system unittest
+{
+    import mir.stat.regression.errors: RegressionException;
+    alias S = RegressionStatus;
+    enum Failure { empty, shortBlock, oversized, misaligned }
+    static struct Arena
+    {
+        double[32][3] slots;
+        size_t live, failAt;
+        Failure failure;
+        void[] allocate(size_t bytes) scope return @safe nothrow @nogc
+        {
+            void[] block = slots[live][];
+            if (live == failAt)
+            {
+                final switch (failure)
+                {
+                    case Failure.empty: return null;
+                    case Failure.shortBlock: --bytes; break;
+                    case Failure.oversized: ++bytes; break;
+                    case Failure.misaligned: block = block[1 .. $]; break;
+                }
+            }
+            ++live;
+            return block[0 .. bytes];
+        }
+        bool deallocate(scope void[] block) scope @safe nothrow @nogc
+        {
+            assert(live);
+            --live;
+            void[] expected = slots[live][];
+            if (live == failAt && failure == Failure.misaligned) expected = expected[1 .. $];
+            assert(block.ptr == expected.ptr);
+            return true;
+        }
+    }
+    static assert(!__traits(compiles, () @safe {
+        Arena local;
+        double[3] x, y;
+        return tryMakeOlsCoefficients(local, x[], y[]);
+    }));
+
+    double[3] x = [0, 1, 2], y = [1, 3, 5];
+    foreach (i; 0 .. 3)
+    foreach (failure; [Failure.empty, Failure.shortBlock, Failure.oversized, Failure.misaligned])
+    {
+        Arena arena;
+        arena.failAt = i;
+        arena.failure = failure;
+        const expected = failure == Failure.empty || failure == Failure.shortBlock
+            ? (i ? S.insufficientWorkspace : S.insufficientStorage) : S.invalidStorage;
+        auto result = tryMakeOlsCoefficients(arena, x[], y[]);
+        assert(result.status == expected && !result.value.length && !arena.live);
+        try
+        {
+            cast(void) makeOlsCoefficients(arena, x[], y[]);
+            assert(0);
+        }
+        catch (RegressionException e) assert(e.status == expected && !arena.live);
+    }
+}
 
 /++
 Number of floating-point elements required by `olsCoefficientsWithWorkspace`.
