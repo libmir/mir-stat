@@ -513,3 +513,108 @@ version(mir_stat_test_qr)
         assert(qrRank(f, 1e-12, work[]) == 2);
     }
 }
+
+/++
+Solve for one or more right-hand sides using a previously validated
+full-column-rank factor (m >= n). Determine numerical rank separately
+with qrRank. Supply a writable m-row RHS and a separate n-row output
+with the same number of columns. Vectors represent one RHS. Both must
+be disjoint from the factor. No additional scratch is needed.
+
+On success the first n RHS rows hold the solution in factor order and
+the remaining rows hold the orthogonal residual coordinates. Output is
+in original column order. A zero diagonal or nonfinite result returns
+false without writing output. RHS may be partially overwritten.
++/
+package(mir.stat) bool tryQrSolveInto(A, W, P, B, X)(
+    scope ref const QrFactor!(A, W, P) factor, scope auto ref B rhs, scope auto ref X output)
+    if (isSlice!B && isSlice!X && B.N == X.N &&
+        is(Element!B == Element!A) && is(Element!X == Element!A) &&
+        ((B.N == 1 && __traits(compiles, rhs[0] = output[0] = Element!A(0))) ||
+         (B.N == 2 && __traits(compiles, rhs[0, 0] = output[0, 0] = Element!A(0)))))
+{
+    import mir.stat.internal.linearAlgebra.types: TrianglePolicy;
+    import mir.stat.internal.linearAlgebra.triangular: triangularVectorInPlace, triangularMatrixInPlace;
+    auto data = factor.data.lightScope;
+    const n = data.length!1;
+    assert(data.length!0 >= n && rhs.length == data.length!0 && output.length == n);
+    static if (B.N == 2) assert(rhs.length!1 == output.length!1);
+    foreach (i; 0 .. n) if (!data[i, i]) return false;
+    foreach (i; 0 .. rhs.length)
+    {
+        static if (B.N == 1)
+        {
+            if (!isFinite(rhs[i])) return false;
+        }
+        else foreach (j; 0 .. rhs.length!1) if (!isFinite(rhs[i, j])) return false;
+    }
+    if (!tryQrApplyInPlace!true(factor, rhs)) return false;
+    if (!n) return true;
+    auto r = data[0 .. n, 0 .. n];
+    auto x = rhs.lightScope[0 .. n];
+    static if (B.N == 1)
+        triangularVectorInPlace!(true, TrianglePolicy.upper)(r, x);
+    else
+        triangularMatrixInPlace!(true, TrianglePolicy.upper)(r, x);
+
+    foreach (i; 0 .. n)
+        static if (B.N == 1)
+        {
+            if (!isFinite(x[i])) return false;
+        }
+        else foreach (j; 0 .. x.length!1) if (!isFinite(x[i, j])) return false;
+    foreach (i; 0 .. n)
+    {
+        static if (is(P == typeof(null))) const dest = i;
+        else const dest = factor.order[i];
+        static if (B.N == 1) output[dest] = x[i];
+        else foreach (j; 0 .. x.length!1) output[dest, j] = x[i, j];
+    }
+    return true;
+}
+
+/// Throw on a zero diagonal or a nonfinite solution.
+package(mir.stat) void qrSolveInto(A, W, P, B, X)(
+    scope ref const QrFactor!(A, W, P) factor, scope auto ref B rhs, scope auto ref X output)
+    if (__traits(compiles, tryQrSolveInto(factor, rhs, output)))
+{
+    import mir.exception: enforce;
+    enforce!"QR solve failed"(tryQrSolveInto(factor, rhs, output));
+}
+
+/// Reuse a factor for one and two right-hand sides, restoring column order.
+version(mir_stat_test_qr)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+    import std.meta: AliasSeq;
+    import std.math: fabs;
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        T[6] data = [1, -2, 1, 0, 1, 2];
+        T[2] tau;
+        size_t[2] order;
+        auto f = qrStorage(data[].sliced(3, 2), tau[].sliced, order[].sliced);
+        assert(tryQrDecomposeInPlace(f) == 0 && order[0] == 1);
+        T[3] rhs = [0, 0, 6];
+        T[2] x;
+        assert(tryQrSolveInto(f, rhs[].sliced, x[].sliced));
+        assert(fabs(x[0] - 2) < 32 * T.epsilon && fabs(x[1] - T(1.5)) < 32 * T.epsilon);
+        assert(fabs(rhs[2] * rhs[2] - 6) < 64 * T.epsilon);
+        T[6] b = [0, 5, 0, 3, 6, 1];
+        T[4] result;
+        assert(tryQrSolveInto(f, b[].sliced(3, 2), result[].sliced(2, 2)));
+        assert(fabs(result[0] - 2) < 32 * T.epsilon && fabs(result[1] - 3) < 32 * T.epsilon);
+        assert(fabs(result[2] - T(1.5)) < 32 * T.epsilon && fabs(result[3] + 1) < 32 * T.epsilon);
+        data[] = 0;
+        assert(tryQrDecomposeInPlace(f) == 0);
+        x[] = 42;
+        assert(!tryQrSolveInto(f, rhs[].sliced, x[].sliced));
+        assert(x[0] == 42 && x[1] == 42);
+        data[0] = data[3] = 1;
+        assert(tryQrDecomposeInPlace(f) == 0);
+        rhs[2] = T.nan;
+        assert(!tryQrSolveInto(f, rhs[].sliced, x[].sliced));
+        assert(x[0] == 42 && x[1] == 42);
+    }}
+}
