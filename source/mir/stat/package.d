@@ -12,6 +12,7 @@ $(BOOKTABLE ,
     $(TR $(TDNW $(MREF mir,stat,distance)) $(TD Mahalanobis distance and squared distance ))
     $(TR $(TDNW $(MREF mir,stat,distribution)) $(TD Statistical Distributions ))
     $(TR $(TDNW $(MREF mir,stat,inference)) $(TD Algorithms for statistical inference ))
+    $(TR $(TDNW $(MREF mir,stat,regression)) $(TD Regression models and coefficient estimation ))
     $(TR $(TDNW $(MREF mir,stat,summation)) $(TD Accumulators for transformed values and paired products ))
     $(TR $(TDNW $(MREF mir,stat,transform)) $(TD Data transformations ))
 )
@@ -68,6 +69,8 @@ public import mir.stat.distribution;
 public import mir.stat.distance;
 ///
 public import mir.stat.inference;
+///
+public import mir.stat.regression;
 ///
 public import mir.stat.summation;
 ///
@@ -129,6 +132,20 @@ unittest
                           "categoricalCCDF", "categoricalInvCDF"])
         static assert(__traits(isSame, __traits(getMember, aggregate, name),
                                       __traits(getMember, categorical, name)));
+}
+
+/// Coefficient estimation is available through the main statistics import.
+version(mir_stat_test)
+@safe pure nothrow unittest
+{
+    import mir.stat;
+    import std.math: fabs;
+    const double[5] x = [-2, -1, 0, 1, 2];
+    const double[5] y = [1, 3, 2, 4, 7];
+    auto result = tryOlsCoefficients(x, y);
+    assert(result.status == RegressionStatus.success);
+    assert(fabs(result.value[0] - 3.4) < 1e-14);
+    assert(fabs(result.value[1] - 1.3) < 1e-14);
 }
 
 /// Public distances are available from the main statistics import.

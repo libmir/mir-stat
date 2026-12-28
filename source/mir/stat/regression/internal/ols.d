@@ -1,0 +1,217 @@
+/++
+Design preparation and pivoted QR shared by ordinary least squares callers.
+
+License: $(HTTP www.apache.org/licenses/LICENSE-2.0, Apache-2.0)
+Copyright: 2026 Mir Stat Authors.
++/
+module mir.stat.regression.internal.ols;
+
+import mir.stat.regression.errors: RegressionStatus;
+import mir.stat.internal.linearAlgebra.types: Element, matrix, vector, asView;
+import mir.ndslice.slice: isSlice, sliced;
+import std.math: fabs, frexp, isFinite, ldexp;
+
+package(mir.stat.regression):
+
+enum compatibleOls(X, Y) = (vector!X || (isSlice!X && matrix!X)) &&
+    vector!Y && is(Element!X == Element!Y);
+
+// The input dimensions are always predictors by observations. A single
+// predictor may also be supplied as a vector.
+struct OlsDimensions
+{
+    size_t observations;
+    size_t coefficients;
+    size_t workspace;
+}
+
+RegressionStatus dimensions(bool intercept, T)(size_t p, size_t n,
+    size_t responses, out OlsDimensions dims) @safe pure nothrow @nogc
+{
+    if (n != responses || p > size_t.max - intercept)
+        return RegressionStatus.invalidDimensions;
+    const k = p + intercept;
+    if (!k) return RegressionStatus.invalidDimensions;
+    if (n < k) return RegressionStatus.insufficientObservations;
+
+    // k columns of n values, the response, k reflector weights, two
+    // k-element transformations and 2k rank scratch reused for the solve.
+    enum limit = size_t.max / T.sizeof;
+    if (n > limit || k > size_t.max / size_t.sizeof ||
+        k > (limit - n) / (n + 5))
+        return RegressionStatus.invalidDimensions;
+    dims = OlsDimensions(n, k, n + k * (n + 5));
+    return RegressionStatus.success;
+}
+
+RegressionStatus validate(bool intercept, X, Y, T)(scope auto ref X predictors,
+    scope auto ref Y response, real tolerance, out OlsDimensions dims, out T threshold)
+{
+    static if (vector!X)
+        auto status = dimensions!(intercept, T)(1, predictors.length, response.length, dims);
+    else
+        auto status = dimensions!(intercept, T)(predictors.length!0, predictors.length!1,
+            response.length, dims);
+    if (status != RegressionStatus.success) return status;
+    if (tolerance == -1) tolerance = dims.coefficients * T.epsilon;
+    if (!(tolerance >= 0 && tolerance < 1)) return RegressionStatus.invalidTolerance;
+    threshold = cast(T) tolerance;
+    if (threshold == 1 || (tolerance && !threshold)) return RegressionStatus.invalidTolerance;
+    return RegressionStatus.success;
+}
+
+// Pack each input exactly once. When values share a large common offset,
+// shift them by the endpoint nearest zero. Within a factor of two this
+// subtraction is exact. Shifting is valid only for models with an intercept.
+// A power-of-two divisor puts columns in comparable units for rank testing.
+private RegressionStatus prepare(bool intercept, bool response, V, T)(scope V input, scope T[] dest,
+    out T origin, out T unit)
+{
+    import std.algorithm.comparison: min, max;
+    T lo = T.infinity, hi = -T.infinity;
+    static if (response) T smallest = T.infinity;
+    foreach (i; 0 .. dest.length)
+    {
+        const value = input[i];
+        if (!isFinite(value)) return RegressionStatus.nonfiniteInput;
+        dest[i] = value;
+        lo = min(lo, value);
+        hi = max(hi, value);
+        static if (response) if (value) smallest = min(smallest, fabs(value));
+    }
+    origin = 0;
+    static if (intercept)
+    {
+        if (lo > 0 && hi / 2 <= lo) origin = lo;
+        else if (hi < 0 && lo / 2 >= hi) origin = hi;
+    }
+    const magnitude = max(fabs(lo - origin), fabs(hi - origin));
+    int exponent = magnitude ? exponentOf(magnitude) : 0;
+    static if (response)
+    {
+        // A response can span thousands of binary exponents. Scaling the
+        // maximum to unity must not discard a smaller observation. After
+        // shifting, all nonzero differences are within a significand's range.
+        if (exponent > 0 && !origin)
+            exponent = min(exponent, max(0, exponentOf(smallest) - (T.min_exp - 1)));
+    }
+    unit = ldexp(T(1), exponent);
+    // A tiny predictor entry can determine a different coefficient even
+    // when it is negligible in its own column. Detect lost bits on entry
+    // to the subnormal range before solving a different problem.
+    if (unit > 1 && !origin)
+    {
+        foreach (ref value; dest)
+        {
+            const T scaled = value / unit;
+            if (fabs(scaled) < T.min_normal && scaled * unit != value)
+                return RegressionStatus.numericalFailure;
+            value = scaled;
+        }
+    }
+    else if (unit != 1 || origin != 0)
+        foreach (ref value; dest) value = (value - origin) / unit;
+    return RegressionStatus.success;
+}
+
+private int exponentOf(T)(T unit)
+{
+    int e;
+    frexp(unit, e);
+    return e - 1;
+}
+
+// The first column, when present, is fixed during pivoting. The QR solve
+// restores predictor order before we undo the changes of units.
+RegressionStatus solve(bool intercept, X, Y, T)(scope auto ref X predictors,
+    scope auto ref Y response, OlsDimensions dims, T tolerance,
+    scope T[] output, scope T[] work, scope size_t[] permutation)
+{
+    import mir.math.sum: Summator, Summation;
+    import mir.ndslice.dynamic: transposed;
+    import mir.ndslice.topology: universal;
+    import mir.stat.internal.linearAlgebra.qr: qrStorage, tryQrDecomposeInPlace,
+        qrRank, tryQrSolveInto;
+
+    const n = dims.observations;
+    const k = dims.coefficients;
+    auto columns = work[0 .. n*k].sliced(k, n);
+    auto rhs = work[n*k .. n*k + n];
+    auto tail = work[n*k + n .. dims.workspace];
+    auto tau = tail[0 .. k];
+    auto origins = tail[k .. 2*k];
+    auto units = tail[2*k .. 3*k];
+    auto scratch = tail[3*k .. 5*k];
+    auto x = predictors.asView;
+    static if (intercept) columns[0][] = 1;
+    foreach (j; size_t(intercept) .. k)
+    {
+        static if (vector!X) auto row = x;
+        else auto row = x[j - intercept];
+        auto status = prepare!(intercept, false)(row, columns[j].field, origins[j], units[j]);
+        if (status != RegressionStatus.success) return status;
+    }
+    T yOrigin, yUnit;
+    auto responseStatus = prepare!(intercept, true)(response.asView, rhs, yOrigin, yUnit);
+    if (responseStatus != RegressionStatus.success) return responseStatus;
+
+    auto factor = qrStorage(columns.universal.transposed, tau.sliced, permutation[0 .. k].sliced);
+    if (tryQrDecomposeInPlace(factor, intercept)) return RegressionStatus.numericalFailure;
+    if (qrRank(factor, tolerance, scratch) != k) return RegressionStatus.rankDeficient;
+    auto beta = scratch[0 .. k];
+    if (!tryQrSolveInto(factor, rhs.sliced, beta.sliced))
+        return RegressionStatus.numericalFailure;
+
+    const yExponent = exponentOf(yUnit);
+    static if (intercept)
+    {
+        static if (is(T == float)) alias F = double;
+        else alias F = T;
+        Summator!(F, Summation.kbn) constant;
+        // Reconstruct the intercept in response units. An individual
+        // origin times its restored slope can overflow before cancellation.
+        constant.put(F(yOrigin) / yUnit);
+        constant.put(beta[0]);
+    }
+    foreach (j; size_t(intercept) .. k)
+    {
+        static if (intercept) constant.put(-(F(origins[j]) / units[j]) * beta[j]);
+        const slope = ldexp(beta[j], yExponent - exponentOf(units[j]));
+        if (!isFinite(slope) || (beta[j] && !slope)) return RegressionStatus.numericalFailure;
+        beta[j] = slope;
+    }
+    static if (intercept)
+    {
+        beta[0] = cast(T) ldexp(constant.sum, yExponent);
+        if (!isFinite(beta[0])) return RegressionStatus.numericalFailure;
+    }
+    output[] = beta[];
+    return RegressionStatus.success;
+}
+
+version(mir_stat_test) version = mir_stat_test_regression;
+version(mir_stat_test_blas) version = mir_stat_test_regression;
+
+version(mir_stat_test_regression)
+@safe pure nothrow @nogc unittest
+{
+    import std.math: fabs;
+    alias S = RegressionStatus;
+    OlsDimensions dims;
+    assert(dimensions!(true, double)(size_t.max, 2, 2, dims) == S.invalidDimensions);
+    assert(dimensions!(false, double)(2, size_t.max / 8, size_t.max / 8, dims) ==
+        S.invalidDimensions);
+    double[3] x = [-1, 0, 1], y = [2, 1, 6];
+    double tolerance;
+    assert(validate!true(x, y, -1, dims, tolerance) == S.success);
+    assert(dims.observations == 3 && dims.coefficients == 2 && dims.workspace == 19);
+    double[19] scratch;
+    size_t[2] order;
+    double[2] beta;
+    assert(solve!true(x, y, dims, tolerance, beta[], scratch[], order[]) == S.success);
+    assert(fabs(beta[0] - 3) < 1e-14 && fabs(beta[1] - 2) < 1e-14);
+    x[] = 1;
+    beta[] = 42;
+    assert(solve!true(x, y, dims, tolerance, beta[], scratch[], order[]) == S.rankDeficient);
+    assert(beta[0] == 42 && beta[1] == 42);
+}
