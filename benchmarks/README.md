@@ -168,9 +168,10 @@ dub run mir-stat:benchmarks --config=native-d --build=release --compiler=ldc2 --
 `--transform=none` except for the individual covariance and correlation matrix
 benchmarks. Choose `--layout=rowMajor` or `--layout=transposed`;
 the latter stores the same logical matrices through transposed descriptors,
-including output and factor workspaces except for QR, which varies only the
-input layout. CSV function names include the layout.
-`--size` is the square matrix order (1 through 4096), not the element count.
+including output and factor workspaces except for QR and OLS, which vary
+only the input layout. CSV function names include the layout.
+`--size` is the square matrix order or the predictor count for QR and OLS
+(1 through 4096).
 Buffers and precomputed factors are allocated only for the selected algorithms.
 Large matrix cases require substantial memory and untimed reference work;
 start with the small defaults. `--seed`, rotation, warm-up, algorithm selection,
@@ -179,6 +180,7 @@ and per-round CSV output follow the existing scheduler.
 | Function | Algorithms |
 | --- | --- |
 | `qr` | `copy`, `unpivoted`, `pivoted`, `into`, `gc` |
+| `ols` | `copy`, `workspace`, `gc`, `rc`, `custom` |
 | `triangularLeft` | `dense`, `triangular`, `packed` |
 | `triangularRight` | `dense`, `triangular`, `packed` |
 | `quadratic` | `composed`, `general`, `symmetric`, `singleTriangle`, `generalFast`, `symmetricFast`, `packedSymmetric`, `packedFast` |
@@ -414,6 +416,33 @@ generation, allocation, and reference checks are excluded from timings.
 ## Harrell–Davis quantiles
 
 [Compare direct and corrected midpoint integration](harrell-davis/README.md) for ordinary, frequency and relative quantiles, with and without trimming, on presorted and shuffled observations.
+
+## Ordinary least squares coefficients
+
+```sh
+dub run --quiet mir-stat:benchmarks --config=native-d --build=release --compiler=ldc2 -- --function=ols --size=8 --columns=1024 --iterations=20 --rounds=5 --warmup=3 --format=csv
+```
+
+`--size=p` counts predictors before adding the intercept. `--columns=n`
+counts observations and must be at least `p + 1`. It defaults to the larger
+of 32 and `p + 1`. The default input has one contiguous row per predictor.
+Repeat with `--layout=transposed` to read observations stored in rows
+through a transposed view. Use `--config=openblas` to exercise the optional
+BLAS kernels with the same QR algorithm.
+
+The `copy` baseline copies the predictor matrix and response into reusable
+contiguous storage. The other cases include scaling, packing, pivoted QR,
+rank estimation, solving and conversion to original units. `workspace`
+reuses caller storage. `gc`, `rc` and `custom` include result and scratch
+allocation, using the GC, reference counting and Phobos Mallocator,
+respectively. Scratch cleanup happens inside the call. Result verification
+and disposal are outside the timer.
+
+Each iteration generates a seeded normal design with intercept 0.5 and
+slope `1 / j` for predictor `j` starting at 1. The benchmark verifies every
+coefficient and reports the mean estimated intercept. The copy baseline
+reports the mean first predictor entry. Use `--function=qr` for separate
+factorization measurements.
 
 ## Rectangular QR
 
