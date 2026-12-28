@@ -138,6 +138,7 @@ sources_list = [
     'mir/stat/inference',
     'mir/stat/regression/errors',
     'mir/stat/regression/internal/ols',
+    'mir/stat/regression/internal/ols_reference',
     'mir/stat/regression/ols',
     'mir/stat/regression/package',
     'mir/stat/summation',
