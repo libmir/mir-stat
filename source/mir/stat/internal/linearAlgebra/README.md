@@ -539,13 +539,17 @@ For `makeQrDecompose` call `disposeQr(allocator, factor)` exactly once after
 the last use of every copy and view. Dispose a nonempty `makeQrSolve`
 result through `allocator.dispose(result.field)`.
 
-Decomposition returns zero on success, including a deficient factor.
+`tryQrDecomposeInPlace` and `tryQrDecomposeInto` return zero on success,
+including a deficient factor.
 A numerical failure reports the one-based step. An input failing the
 finite check reports its original one-based column capped at k. Discard
 partial factors. The native algorithm recomputes trailing norms in scaled
 units, preferring the first remaining column on ties. Use finite inputs
 and scale extreme data before factorization when necessary. QR does
-not shift, equilibrate or otherwise change the model.
+not shift, equilibrate or otherwise change the model. For uniformly
+subnormal problems, scale the matrix and RHS together before QR. Rounding
+the stored diagonal or transformed RHS can otherwise lose information
+that even a scaled triangular solve cannot recover.
 
 For a pivoted factor, `qrRank` estimates the largest leading block with
 reciprocal condition strictly greater than the supplied relative tolerance

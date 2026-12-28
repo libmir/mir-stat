@@ -521,6 +521,60 @@ version(mir_stat_test_qr)
     }
 }
 
+private int binaryExponent(T)(T value)
+{
+    import std.math: frexp;
+    int e;
+    frexp(value, e);
+    return e;
+}
+
+// Estimate the range of products along substitution paths. Testing only
+// individual entries misses growth over successive triangular rows.
+// These are bounds on individual terms before addition or cancellation.
+private bool needsScaledSolve(R, X)(scope R r, scope X x)
+{
+    import std.algorithm.comparison: min, max;
+    import std.math: fabs;
+    alias T = Element!R;
+    int low = int.max, high = int.min;
+    foreach_reverse (i; 0 .. r.length)
+    {
+        T smallest = T.infinity, largest = 0;
+        void include(T value)
+        {
+            if (value)
+            {
+                smallest = min(smallest, fabs(value));
+                largest = max(largest, fabs(value));
+            }
+        }
+        static if (X.N == 1) include(x[i]);
+        else foreach (j; 0 .. x.length!1) include(x[i, j]);
+        int rowLow = largest ? binaryExponent(smallest) - 1 : int.max;
+        int rowHigh = largest ? binaryExponent(largest) : int.min;
+        if (high != int.min)
+        {
+            smallest = T.infinity;
+            largest = 0;
+            foreach (j; i + 1 .. r.length) include(r[i, j]);
+            if (largest)
+            {
+                rowLow = min(rowLow, low + binaryExponent(smallest) - 1);
+                rowHigh = max(rowHigh, high + binaryExponent(largest));
+            }
+        }
+        if (rowHigh == int.min) continue;
+        const e = binaryExponent(r[i, i]);
+        low = min(low, rowLow - e);
+        high = max(high, rowHigh - e + 1);
+        if (min(low, rowLow) < T.min_exp || max(high, rowHigh) >= T.max_exp - 1 ||
+            rowHigh - rowLow >= T.max_exp)
+            return true;
+    }
+    return false;
+}
+
 // With extreme entries even a well-conditioned system can lose a term
 // to underflow or overflow before division. Normalize each substitution
 // equation, including products with the already solved entries, by a
@@ -533,27 +587,53 @@ private void scaledBackSubstitution(R, X)(scope R r, scope X x)
     alias T = Element!R;
     foreach_reverse (i; 0 .. x.length)
     {
-        int exponent(T value)
-        {
-            int e;
-            frexp(value, e);
-            return e;
-        }
-        int scale = x[i] ? exponent(x[i]) : int.min;
+        int scale = x[i] ? binaryExponent(x[i]) : int.min;
         foreach (j; i + 1 .. x.length)
-            if (r[i, j] && x[j]) scale = max(scale, exponent(r[i, j]) + exponent(x[j]));
+            if (r[i, j] && x[j])
+                scale = max(scale, binaryExponent(r[i, j]) + binaryExponent(x[j]));
         if (scale == int.min) continue;
-        Summator!(T, Summation.kbn) sum;
-        sum.put(ldexp(x[i], -scale));
-        foreach (j; i + 1 .. x.length)
+        int ceiling = int.max;
+        T value = 0;
+        for (;;)
         {
-            int a, b;
-            const product = frexp(r[i, j], a) * frexp(x[j], b);
-            sum.put(-ldexp(product, a + b - scale));
+            // Keep small terms for a second pass if larger ones cancel.
+            // Each pass has enough exponent room for normalized products.
+            const floor = scale + T.min_exp + 2;
+            int next = int.min;
+            Summator!(T, Summation.kbn) sum;
+            sum.put(value);
+            void add(T mantissa, int exponent)
+            {
+                if (!mantissa || exponent >= ceiling) return;
+                if (exponent < floor) next = max(next, exponent);
+                else sum.put(ldexp(mantissa, exponent - scale));
+            }
+            int b;
+            const right = frexp(x[i], b);
+            add(right, b);
+            foreach (j; i + 1 .. x.length)
+            {
+                int a, c;
+                const product = frexp(r[i, j], a) * frexp(x[j], c);
+                add(-product, a + c);
+            }
+            value = sum.sum;
+            if (next == int.min) break;
+            ceiling = floor;
+            if (value)
+            {
+                // Rescale the uncancelled part as well. A term just below
+                // the cutoff can still affect a small nonzero remainder.
+                const remaining = scale + binaryExponent(value);
+                if (remaining - next > T.mant_dig + cast(int) size_t.sizeof * 8 + 1) break;
+                next = max(next, remaining);
+                value = ldexp(value, scale - next);
+            }
+            scale = next;
         }
         int diagonal;
         const mantissa = frexp(r[i, i], diagonal);
-        x[i] = ldexp(sum.sum / mantissa, scale - diagonal);
+        x[i] = ldexp(value / mantissa, scale - diagonal);
         if (!isFinite(x[i])) return;
     }
 }
@@ -596,24 +676,7 @@ package(mir.stat) bool tryQrSolveInto(A, W, P, B, X)(
     if (!n) return true;
     auto r = data[0 .. n, 0 .. n];
     auto x = rhs.lightScope[0 .. n];
-    import std.math: fabs, sqrt;
-    alias T = Element!A;
-    bool extreme(T value)
-    {
-        // Reserve exponent headroom for division, multiplication by an
-        // off-diagonal entry and the next division in back substitution.
-        enum lower = sqrt(sqrt(T.min_normal));
-        enum upper = sqrt(sqrt(T.max));
-        return value != 0 && (fabs(value) < lower || fabs(value) > upper);
-    }
-    bool scaled;
-    foreach (i; 0 .. n)
-    {
-        foreach (j; i .. n) scaled |= extreme(r[i, j]);
-        static if (B.N == 1) scaled |= extreme(x[i]);
-        else foreach (j; 0 .. x.length!1) scaled |= extreme(x[i, j]);
-    }
-    if (scaled)
+    if (needsScaledSolve(r, x))
     {
         static if (B.N == 1) scaledBackSubstitution(r, x);
         else foreach (j; 0 .. x.length!1) scaledBackSubstitution(r, x.universal.transposed[j]);
@@ -811,7 +874,7 @@ package(mir.stat) auto rcQrSolve(A, W, P, B)(scope ref const QrFactor!(A, W, P) 
     return allocateSolution!(Allocation.rc)(unused, factor, b);
 }
 
-/// Solve into custom storage. The caller disposes result.field.
+/// Solve into custom storage. Dispose result.field for nonempty results.
 package(mir.stat) auto makeQrSolve(Allocator, A, W, P, B)(auto ref Allocator allocator,
     scope ref const QrFactor!(A, W, P) factor, scope auto ref B b)
     if (isSlice!B && (B.N == 1 || B.N == 2) && is(Element!A == Element!B))
@@ -1022,4 +1085,48 @@ version(mir_stat_test_qr)
     foreach (i; 0 .. matrix.length)
         if (i % 2 || (i / 4) % 2) assert(matrix[i] == 99);
     assert(weights[1] == 99 && order[1] == 99 && answer[1] == 99 && values[1] == 99);
+}
+
+version(mir_stat_test_qr)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+    import std.math: ldexp;
+    foreach (e; [-230, 230])
+    {
+        const a = ldexp(1.0, e);
+        double[9] data = [a, a, 0, 0, 1/a, a, 0, 0, 1/a];
+        double[3] tau, x;
+        double[3] b = [0, 0, a];
+        auto f = qrStorage(data[].sliced(3, 3), tau[].sliced);
+        assert(tryQrDecomposeInPlace(f) == 0);
+        assert(tryQrSolveInto(f, b[].sliced, x[].sliced));
+        assert(x[0] == ldexp(1.0, 4*e) && x[1] == -x[0] && x[2] == a*a);
+    }
+
+    double[9] data = [1, 1, -1, 0, 1, 0, 0, 0, 1];
+    double[3] tau, x;
+    double[3] b = [ldexp(1.0, -900), ldexp(1.0, 900), ldexp(1.0, 900)];
+    auto original = b;
+    auto f = qrStorage(data[].sliced(3, 3), tau[].sliced);
+    assert(tryQrDecomposeInPlace(f) == 0);
+    assert(tryQrSolveInto(f, b[].sliced, x[].sliced));
+    assert(x == original);
+}
+
+// Two terms on opposite sides of the scaling cutoff contribute after
+// the leading products cancel. Carry the nonzero remainder into the retry.
+version(mir_stat_test_qr)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+    import std.math: ldexp;
+    double[16] data = [1, 1, -1, 1, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    double[4] tau, x;
+    double[4] b = [ldexp(1.0, -118), ldexp(1.0, 900), ldexp(1.0, 900), ldexp(1.0, -121)];
+    const expected = b[0] - b[3];
+    auto f = qrStorage(data[].sliced(4, 4), tau[].sliced);
+    assert(tryQrDecomposeInPlace(f) == 0);
+    assert(tryQrSolveInto(f, b[].sliced, x[].sliced));
+    assert(x[0] == expected);
 }
