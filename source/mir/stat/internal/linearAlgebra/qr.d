@@ -600,7 +600,11 @@ package(mir.stat) bool tryQrSolveInto(A, W, P, B, X)(
     alias T = Element!A;
     bool extreme(T value)
     {
-        return value != 0 && (fabs(value) < sqrt(T.min_normal) || fabs(value) > sqrt(T.max));
+        // Reserve exponent headroom for division, multiplication by an
+        // off-diagonal entry and the next division in back substitution.
+        enum lower = sqrt(sqrt(T.min_normal));
+        enum upper = sqrt(sqrt(T.max));
+        return value != 0 && (fabs(value) < lower || fabs(value) > upper);
     }
     bool scaled;
     foreach (i; 0 .. n)
@@ -969,4 +973,53 @@ version(mir_stat_test_qr)
         assertThrown!Exception(makeQrDecompose(allocator, a[].sliced(1, 1)));
     }
     assert(allocator.releases == 2);
+}
+
+version(mir_stat_test_qr)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+    import std.math: ldexp;
+    foreach (e; [-450, 450])
+    {
+        double a = ldexp(1.0, e);
+        double[4] data = [a, a, 0, 1/a];
+        double[2] tau, output;
+        double[2] b = [0, a];
+        auto f = qrStorage(data[].sliced(2, 2), tau[].sliced);
+        assert(tryQrDecomposeInPlace(f) == 0);
+        assert(tryQrSolveInto(f, b[].sliced, output[].sliced));
+        assert(output[0] == -(a*a) && output[1] == a*a);
+    }
+}
+
+/// General and reversed strides preserve logical column order. Reuse the
+/// factor with strided weights, permutation, RHS and solution buffers.
+version(mir_stat_test_qr)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.dynamic: strided, reversed;
+    import std.math: fabs;
+    const double[9] a = [1, -2, 99, 1, 0, 99, 1, 2, 99];
+    auto input = a[].sliced(3, 3)[0 .. 3, 0 .. 2];
+    double[24] matrix;
+    double[4] weights, answer;
+    double[6] values = [6, 99, 0, 99, 0, 99];
+    size_t[4] order;
+    matrix[] = 99;
+    weights[] = 99;
+    answer[] = 99;
+    order[] = 99;
+    auto data = matrix[].sliced(6, 4).strided!(0, 1)(2, 2).reversed!(0, 1);
+    auto factor = qrStorage(data, weights[].sliced.universal.strided(2),
+        order[].sliced.universal.strided(2));
+    assert(tryQrDecomposeInto(input, factor) == 0 && order[0] == 1 && order[2] == 0);
+    auto rhs = values[].sliced.universal.strided(2).reversed;
+    auto x = answer[].sliced.universal.strided(2);
+    assert(tryQrSolveInto(factor, rhs, x));
+    assert(fabs(x[0] - 2) < 1e-14 && fabs(x[1] - 1.5) < 1e-14);
+    foreach (i; 0 .. matrix.length)
+        if (i % 2 || (i / 4) % 2) assert(matrix[i] == 99);
+    assert(weights[1] == 99 && order[1] == 99 && answer[1] == 99 && values[1] == 99);
 }
