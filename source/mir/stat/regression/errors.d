@@ -21,7 +21,8 @@ else
     private enum Code : ubyte
     {
         uninitialized, success, invalidDimensions, insufficientObservations,
-        invalidTolerance, nonfiniteInput, rankDeficient, numericalFailure
+        invalidTolerance, nonfiniteInput, rankDeficient, numericalFailure,
+        invalidStorage, insufficientWorkspace
     }
 
     private Code code;
@@ -47,6 +48,16 @@ else
     enum rankDeficient = RegressionStatus(Code.rankDeficient);
     /// Factorization, solution or conversion to original units failed.
     enum numericalFailure = RegressionStatus(Code.numericalFailure);
+    /// The output has the wrong length or writable storage overlaps another buffer.
+    enum invalidStorage = RegressionStatus(Code.invalidStorage);
+    /// At least one scratch buffer is too short.
+    enum insufficientWorkspace = RegressionStatus(Code.insufficientWorkspace);
+
+    /// Throw a RegressionException on failure, otherwise return normally.
+    void orThrow()() const @safe pure
+    {
+        checkRegressionStatus(this);
+    }
 }
 
 /// Checked result. Inspect `status` before using `value`, or call `orThrow`.
@@ -60,7 +71,7 @@ else
     /// Return the value or throw a RegressionException carrying the same status.
     R orThrow()
     {
-        checkRegressionStatus(status);
+        status.orThrow();
         return value;
     }
 }
@@ -119,5 +130,9 @@ package void checkRegressionStatus()(RegressionStatus status) @safe pure
             throw new RegressionException(status, "Rank-deficient regression design");
         case RegressionStatus.Code.numericalFailure:
             throw new RegressionException(status, "Numerical failure in regression");
+        case RegressionStatus.Code.invalidStorage:
+            throw new RegressionException(status, "Invalid or overlapping regression storage");
+        case RegressionStatus.Code.insufficientWorkspace:
+            throw new RegressionException(status, "Insufficient regression workspace");
     }
 }

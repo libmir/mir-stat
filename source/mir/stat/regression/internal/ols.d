@@ -60,6 +60,82 @@ RegressionStatus validate(bool intercept, X, Y, T)(scope auto ref X predictors,
     return RegressionStatus.success;
 }
 
+// Compare byte addresses only. All ranges are nonempty, validated slices.
+// Use inclusive endpoints so an end address never has to point past storage.
+private struct ByteRange
+{
+    size_t first;
+    size_t last;
+
+    bool overlaps()(ByteRange other) const @safe pure nothrow @nogc
+    {
+        return first <= other.last && other.first <= last;
+    }
+}
+
+private ByteRange bytes(T)(scope T[] buffer) @safe pure nothrow @nogc
+{
+    return ByteRange(cast(size_t) &buffer[0], cast(size_t) &buffer[$ - 1] + T.sizeof - 1);
+}
+
+// A negative stride puts the lowest address at the last logical index.
+// For disjoint spans the check takes constant time. Resolve any ambiguous
+// overlap element by element so padding between rows is usable as storage.
+private bool overlapsInput(A)(scope ref A input, ByteRange[3] buffers)
+{
+    import std.traits: isPointer;
+    auto view = input.lightScope;
+    alias T = Element!A;
+    static if (isPointer!(typeof(view._iterator)))
+    {
+        const start = cast(size_t) view._iterator;
+        size_t lo = start, hi = start;
+        static foreach (d; 0 .. A.N)
+        {
+            if (!view.length!d) return false;
+            if (view._stride!d < 0)
+                lo += view._stride!d * (view.length!d - 1) * T.sizeof;
+            else
+                hi += view._stride!d * (view.length!d - 1) * T.sizeof;
+        }
+        const span = ByteRange(lo, hi + T.sizeof - 1);
+        foreach (buffer; buffers)
+        {
+            if (!span.overlaps(buffer)) continue;
+            foreach (i; 0 .. view.length!0)
+            {
+                const row = start + i * view._stride!0 * T.sizeof;
+                static if (A.N == 1)
+                {
+                    if (ByteRange(row, row + T.sizeof - 1).overlaps(buffer)) return true;
+                }
+                else foreach (j; 0 .. view.length!1)
+                {
+                    const p = row + j * view._stride!1 * T.sizeof;
+                    if (ByteRange(p, p + T.sizeof - 1).overlaps(buffer)) return true;
+                }
+            }
+        }
+    }
+    // Computed iterators can hide their inputs. Evaluating them here would
+    // violate single evaluation and still wouldn't prove disjointness.
+    return false;
+}
+
+RegressionStatus validateStorage(X, Y, T)(scope ref X x, scope ref Y y,
+    OlsDimensions dims, scope T[] output, scope T[] work, scope size_t[] order)
+{
+    if (output.length != dims.coefficients) return RegressionStatus.invalidStorage;
+    if (work.length < dims.workspace || order.length < dims.coefficients)
+        return RegressionStatus.insufficientWorkspace;
+    ByteRange[3] buffers = [bytes(output), bytes(work[0 .. dims.workspace]),
+        bytes(order[0 .. dims.coefficients])];
+    if (buffers[0].overlaps(buffers[1]) || buffers[0].overlaps(buffers[2]) ||
+        buffers[1].overlaps(buffers[2]) || overlapsInput(x, buffers) || overlapsInput(y, buffers))
+        return RegressionStatus.invalidStorage;
+    return RegressionStatus.success;
+}
+
 // Pack each input exactly once. When values share a large common offset,
 // shift them by the endpoint nearest zero. Within a factor of two this
 // subtraction is exact. Shifting is valid only for models with an intercept.

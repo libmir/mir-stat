@@ -98,6 +98,273 @@ auto tryOrdinaryLeastSquaresCoefficients(Intercept intercept = Intercept.include
 /// Short name for tryOrdinaryLeastSquaresCoefficients.
 alias tryOlsCoefficients = tryOrdinaryLeastSquaresCoefficients;
 
+/++
+Number of floating-point elements required by `olsCoefficientsWithWorkspace`.
+Pass the predictor count before adding any intercept, then the observation
+count. The separate permutation buffer needs one `size_t` per coefficient.
+Throws: `RegressionException` for invalid or unrepresentable dimensions.
++/
+size_t ordinaryLeastSquaresCoefficientsWorkspaceSize(T, Intercept intercept = Intercept.include)(
+    size_t predictors, size_t observations)
+    if (is(T == float) || is(T == double) || is(T == real))
+{
+    return tryOrdinaryLeastSquaresCoefficientsWorkspaceSize!(T, intercept)(
+        predictors, observations).orThrow();
+}
+
+/// Short name for ordinaryLeastSquaresCoefficientsWorkspaceSize.
+alias olsCoefficientsWorkspaceSize = ordinaryLeastSquaresCoefficientsWorkspaceSize;
+
+/// Checked sizing query. The returned size is zero on failure.
+RegressionResult!size_t tryOrdinaryLeastSquaresCoefficientsWorkspaceSize(T,
+    Intercept intercept = Intercept.include)(size_t predictors, size_t observations)
+    @safe pure nothrow @nogc
+    if (is(T == float) || is(T == double) || is(T == real))
+{
+    import mir.stat.regression.internal.ols: dimensions;
+    OlsDimensions dims;
+    auto status = dimensions!(intercept == Intercept.include, T)(
+        predictors, observations, observations, dims);
+    return RegressionResult!size_t(status, dims.workspace);
+}
+
+/// Short name for tryOrdinaryLeastSquaresCoefficientsWorkspaceSize.
+alias tryOlsCoefficientsWorkspaceSize = tryOrdinaryLeastSquaresCoefficientsWorkspaceSize;
+
+/++
+Estimate coefficients in caller storage. The input layout, rank tolerance,
+and coefficient order match `ordinaryLeastSquaresCoefficients`.
+
+Params:
+    intercept = Whether to include a constant term.
+    x = Predictor matrix or single predictor vector.
+    y = Response vector.
+    output = Writable array with exactly one element per coefficient.
+    work = Writable array with at least `olsCoefficientsWorkspaceSize` elements.
+    order = Writable permutation scratch with at least one entry per coefficient.
+    tolerance = Relative rank tolerance.
+
+Only the required prefixes of the scratch arrays are used. These prefixes
+and the output must be disjoint from each other and both inputs. Overlap is
+checked for pointer-backed inputs, including strided views. Callers must
+ensure disjointness for storage hidden by computed iterators.
+
+Output is written only on success. After validation the scratch contents
+are unspecified, including on failure. No storage is retained.
+Throws: `RegressionException` for regression errors. Input exceptions propagate.
++/
+void ordinaryLeastSquaresCoefficientsWithWorkspace(Intercept intercept = Intercept.include, X, Y, T)(
+    scope auto ref X x, scope auto ref Y y, scope T[] output,
+    scope T[] work, scope size_t[] order, real tolerance = -1)
+    if (compatibleOls!(X, Y) && is(T == Element!Y))
+{
+    tryOrdinaryLeastSquaresCoefficientsWithWorkspace!intercept(
+        x, y, output, work, order, tolerance).orThrow();
+}
+
+/// Short name for ordinaryLeastSquaresCoefficientsWithWorkspace.
+alias olsCoefficientsWithWorkspace = ordinaryLeastSquaresCoefficientsWithWorkspace;
+
+/++
+Checked caller-storage operation. Returns a `RegressionStatus` directly.
+The native D implementation allocates no memory for ordinary array inputs.
+External BLAS libraries may allocate internally. User-defined input
+conversions and iterators may allocate or throw.
++/
+RegressionStatus tryOrdinaryLeastSquaresCoefficientsWithWorkspace(
+    Intercept intercept = Intercept.include, X, Y, T)(
+    scope auto ref X x, scope auto ref Y y, scope T[] output,
+    scope T[] work, scope size_t[] order, real tolerance = -1)
+    if (compatibleOls!(X, Y) && is(T == Element!Y))
+{
+    import mir.ndslice.slice: toSlice;
+    import mir.stat.regression.internal.ols: validateStorage;
+    enum constant = intercept == Intercept.include;
+    auto predictors = x.toSlice;
+    auto response = y.toSlice;
+    OlsDimensions dims;
+    T threshold;
+    auto status = validate!constant(predictors, response, tolerance, dims, threshold);
+    if (status != RegressionStatus.success) return status;
+    status = validateStorage(predictors, response, dims, output, work, order);
+    if (status != RegressionStatus.success) return status;
+    return solve!constant(predictors, response, dims, threshold, output, work, order);
+}
+
+/// Short name for tryOrdinaryLeastSquaresCoefficientsWithWorkspace.
+alias tryOlsCoefficientsWithWorkspace = tryOrdinaryLeastSquaresCoefficientsWithWorkspace;
+
+/// Reuse stack storage across responses to the same predictor.
+version(mir_stat_test_regression)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.regression;
+    import std.math: fabs;
+    const double[3] x = [-1, 0, 1];
+    double[3] y = [2, 1, 6];
+    double[2] beta;
+    double[olsCoefficientsWorkspaceSize!double(1, 3)] work;
+    size_t[2] order;
+    auto status = tryOlsCoefficientsWithWorkspace(x[], y[], beta[], work[], order[]);
+    assert(status == RegressionStatus.success);
+    assert(fabs(beta[0] - 3) < 1e-14 && fabs(beta[1] - 2) < 1e-14);
+    y[] = 4;
+    status = tryOlsCoefficientsWithWorkspace(x[], y[], beta[], work[], order[]);
+    assert(status == RegressionStatus.success);
+    assert(beta[0] == 4 && beta[1] == 0);
+}
+
+version(mir_stat_test_regression)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.dynamic: reversed, transposed;
+    import mir.ndslice.topology: universal, map;
+    import std.math: fabs;
+    import std.meta: AliasSeq;
+    alias S = RegressionStatus;
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        enum omit = Intercept.exclude;
+        enum need = olsCoefficientsWorkspaceSize!(T, omit)(2, 3);
+        T[6] data = [1, 0, 0, 1, 1, 1];
+        const T[3] y = [2, 3, 5];
+        T[2] beta;
+        T[need + 1] work;
+        size_t[3] order;
+        work[need] = 123;
+        order[2] = 42;
+        auto x = data[].sliced(3, 2).universal.transposed.reversed!1;
+        auto response = y[].sliced.universal.reversed;
+        auto status = tryOlsCoefficientsWithWorkspace!omit(x, response, beta[], work[], order[]);
+        assert(status == S.success && work[need] == 123 && order[2] == 42);
+        assert(fabs(beta[0] - 2) < 32 * T.epsilon && fabs(beta[1] - 3) < 32 * T.epsilon);
+        status = tryOlsCoefficientsWithWorkspace!omit(x.map!"a * 2", response,
+            beta[], work[], order[]);
+        assert(status == S.success);
+        assert(fabs(beta[0] - 1) < 32 * T.epsilon && fabs(beta[1] - 1.5) < 32 * T.epsilon);
+        static assert(!__traits(compiles, tryOlsCoefficientsWithWorkspace!omit(
+            x, response, y[0 .. 2], work[], order[])));
+    }}
+}
+
+version(mir_stat_test_regression)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.dynamic: reversed;
+    import mir.ndslice.topology: universal;
+    import std.math: fabs;
+    alias S = RegressionStatus;
+    alias run = tryOlsCoefficientsWithWorkspace;
+    enum need = olsCoefficientsWorkspaceSize!double(1, 3);
+    assert(tryOlsCoefficientsWorkspaceSize!double(2, 2).status == S.insufficientObservations);
+    auto overflow = tryOlsCoefficientsWorkspaceSize!double(size_t.max, 3);
+    assert(overflow.status == S.invalidDimensions && overflow.value == 0);
+
+    double[3] x = [0, 1, 2], y = [1, 3, 5];
+    double[need + 2] storage;
+    storage[] = 42;
+    size_t[2] order = [8, 9];
+    auto work = storage[0 .. need];
+    auto beta = storage[need .. $];
+    assert(run(x[], y[], beta[0 .. 1], work, order[]) == S.invalidStorage);
+    assert(run(x[], y[], storage[], work, order[]) == S.invalidStorage);
+    assert(run(x[], y[], beta, work[1 .. $], order[]) == S.insufficientWorkspace);
+    assert(run(x[], y[], beta, work, order[0 .. 1]) == S.insufficientWorkspace);
+    assert(run(x[], y[], beta, work, order[], 1) == S.invalidTolerance);
+    assert(run(x[], y[], storage[need - 1 .. need + 1], work, order[]) == S.invalidStorage);
+    assert(run(x[], y[], y[1 .. $], work, order[]) == S.invalidStorage);
+    assert(run(x[].sliced.universal.reversed, y[], x[0 .. 2], work, order[]) == S.invalidStorage);
+    assert(run(storage[need - 1 .. $], y[], beta, work, order[]) == S.invalidStorage);
+    assert(run(x[], storage[0 .. 3], beta, work, order[]) == S.invalidStorage);
+    // The permutation uses a different element type. Check overlap in bytes.
+    union Shared
+    {
+        double[need] values;
+        size_t[2] indices;
+    }
+    Shared sharedBuffer;
+    assert(run(x[], y[], beta, sharedBuffer.values[], sharedBuffer.indices[]) == S.invalidStorage);
+    assert(run(x[], y[], sharedBuffer.values[0 .. 2], work, sharedBuffer.indices[]) ==
+        S.invalidStorage);
+    assert(run(x[], sharedBuffer.values[0 .. 3], beta, work, sharedBuffer.indices[]) ==
+        S.invalidStorage);
+    foreach (v; storage) assert(v == 42);
+    assert(order[0] == 8 && order[1] == 9);
+    assert(x[0] == 0 && x[1] == 1 && x[2] == 2 && y[0] == 1 && y[1] == 3 && y[2] == 5);
+
+    x[] = 1;
+    assert(run(x[], y[], beta, work, order[]) == S.rankDeficient);
+    x[1] = double.infinity;
+    assert(run(x[], y[], beta, work, order[]) == S.nonfiniteInput);
+    assert(beta[0] == 42 && beta[1] == 42);
+
+    // Both the transformed response and the slope exceed double.max.
+    double[3] half = [0.5, 0.5, 0], huge = [double.max, double.max, double.min_normal];
+    assert(run!(Intercept.exclude)(half[], huge[], beta[0 .. 1], work, order[]) ==
+        S.numericalFailure);
+    assert(beta[0] == 42);
+
+    const empty = x[0 .. 0].sliced(0, 3);
+    assert(run(empty, y[], beta[0 .. 1], work, order[]) == S.success);
+    assert(fabs(beta[0] - 3) < 1e-14 && beta[1] == 42);
+
+    // Padding is inside the matrix address span, but outside its elements.
+    double[8] padded = [1, 0, 99, 99, 0, 1, 99, 99];
+    auto design = padded[].sliced(2, 4)[0 .. 2, 0 .. 2].universal.reversed!0;
+    double[olsCoefficientsWorkspaceSize!(double, Intercept.exclude)(2, 2)] scratch;
+    assert(run!(Intercept.exclude)(design, y[0 .. 2], padded[3 .. 5], scratch[], order[]) ==
+        S.invalidStorage);
+    assert(run!(Intercept.exclude)(design, y[0 .. 2], padded[2 .. 4], scratch[], order[]) ==
+        S.success);
+    assert(fabs(padded[2] - 3) < 1e-14 && fabs(padded[3] - 1) < 1e-14);
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression.errors: RegressionException;
+    import std.math: fabs;
+    alias S = RegressionStatus;
+    double[3] x = [-1, 0, 1], y = [1, 2, 3];
+    double[2] beta;
+    double[olsCoefficientsWorkspaceSize!double(1, 3)] work;
+    size_t[2] order;
+    try
+    {
+        cast(void) olsCoefficientsWorkspaceSize!double(3, y.length);
+        assert(0);
+    }
+    catch (RegressionException e) assert(e.status == S.insufficientObservations);
+    olsCoefficientsWithWorkspace(x[], y[], beta[], work[], order[]);
+    assert(fabs(beta[0] - 2) < 1e-14 && fabs(beta[1] - 1) < 1e-14);
+    foreach (overlap; [false, true])
+    {
+        try
+        {
+            olsCoefficientsWithWorkspace(x[], y[], overlap ? x[0 .. 2] : beta[],
+                work[], order[0 .. overlap + 1]);
+            assert(0);
+        }
+        catch (RegressionException e)
+            assert(e.status == (overlap ? S.invalidStorage : S.insufficientWorkspace));
+    }
+
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: map;
+    auto failure = new Exception("response evaluation");
+    double fail(double) { throw failure; }
+    beta[] = 42;
+    try
+    {
+        cast(void) tryOlsCoefficientsWithWorkspace(x[], y[].sliced.map!fail, beta[], work[], order[]);
+        assert(0);
+    }
+    catch (Exception e) assert(e is failure);
+    assert(beta[0] == 42 && beta[1] == 42);
+}
+
 /// Fit a plane with a constant. Each predictor occupies one row.
 version(mir_stat_test_regression)
 @safe pure unittest
