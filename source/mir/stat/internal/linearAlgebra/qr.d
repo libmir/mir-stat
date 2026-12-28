@@ -2,6 +2,8 @@
 Compact real QR factorization. For an m by n matrix use an m by n
 writable matrix and min(m,n) scalar weights. R occupies the upper
 trapezoid. The strict lower triangle and the weights describe Q.
+Provide a zero-based permutation buffer to enable column pivoting.
+Then A_original[:, permutation] = Q R. Without the buffer, A_original = Q R.
 A transposed n by m row-major backing makes each logical column contiguous.
 
 Caller buffers must be mutually disjoint, with nonoverlapping writable
@@ -29,10 +31,17 @@ import std.math: isFinite;
 
 /// Storage for a compact factor. Only valid for use after successful
 /// decomposition. Read-only accessors retain an RC owner when present.
-package(mir.stat) struct QrFactor(A, W)
+package(mir.stat) struct QrFactor(A, W, P)
 {
     private A data;
     private W weights;
+    private P order;
+
+    static if (!is(P == typeof(null)))
+    {
+        /// Original column index at each factor position.
+        @property auto permutation() const { return order.lightConst; }
+    }
 
     /// Logical m by n matrix containing both R and the reflector tails.
     @property auto storage() const { return data.lightConst; }
@@ -48,37 +57,93 @@ package(mir.stat) struct QrFactor(A, W)
 }
 
 /// Group the writable buffers without copying their elements.
-package(mir.stat) auto qrStorage(A, W)(return scope A a, return scope W tau)
+package(mir.stat) auto qrStorage(A, W, P = typeof(null))(return scope A a, return scope W tau,
+    return scope P permutation = P.init)
     if (matrix!A && isSlice!A && vector!W && isSlice!W &&
         is(Element!A == Element!W) &&
+        (is(P == typeof(null)) || (isSlice!P && P.N == 1 &&
+            is(Element!P == size_t) && __traits(compiles, permutation[0] = size_t(0)))) &&
         __traits(compiles, a[0, 0] = Element!A(0)) &&
         __traits(compiles, tau[0] = Element!W(0)))
 {
     assert(tau.length == min(a.length!0, a.length!1));
-    return QrFactor!(A, W)(a, tau);
+    static if (!is(P == typeof(null))) assert(permutation.length == a.length!1);
+    return QrFactor!(A, W, P)(a, tau, permutation);
 }
 
 /++
 Factor writable storage without allocating. Return zero on success
 (including deficient rank), or the one-based step that encountered
-nonfinite input or an unrepresentable result.
+nonfinite input or an unrepresentable result. With a permutation buffer,
+keep the first fixedLeading columns in place and pivot the remainder.
 +/
-package(mir.stat) size_t tryQrDecomposeInPlace(A, W)(scope QrFactor!(A, W) factor)
+package(mir.stat) size_t tryQrDecomposeInPlace(A, W, P)(
+    scope QrFactor!(A, W, P) factor, size_t fixedLeading = 0)
 {
     auto columns = factor.data.lightScope.universal.transposed;
     auto tau = factor.weights.lightScope;
-    if (!tau.length) return 0;
+    if (!tau.length)
+    {
+        initializeOrder(factor.order, factor.data.length!1, fixedLeading);
+        return 0;
+    }
     // Identity reflectors can leave upper entries entirely untouched.
     foreach (j; 0 .. columns.length)
         foreach (value; columns[j])
             if (!isFinite(value)) return min(j + 1, tau.length);
-    return factorColumns(columns, tau);
+    return factorColumns(columns, tau, factor.order, fixedLeading);
 }
 
-private size_t factorColumns(C, W)(scope C columns, scope W tau)
+private void initializeOrder(P)(scope P order, size_t n, size_t fixedLeading)
 {
+    assert(fixedLeading <= n);
+    static if (!is(P == typeof(null)))
+        foreach (j; 0 .. n) order[j] = j;
+}
+
+// Recompute trailing norms rather than downdating nearly equal squares.
+// Ties keep the first remaining column in the current order.
+private size_t pivotColumn(C)(scope C columns, size_t j)
+{
+    import mir.stat.internal.linearAlgebra.norms: ScaledSquares;
+    alias T = Element!C;
+    static if (is(T == float)) alias F = double;
+    else alias F = T;
+    F largest = -1;
+    size_t selected = j;
+    foreach (k; j .. columns.length)
+    {
+        ScaledSquares!F squares;
+        foreach (value; columns[k][j .. $]) squares.put(value);
+        const norm = squares.norm;
+        if (norm > largest)
+        {
+            largest = norm;
+            selected = k;
+        }
+    }
+    return selected;
+}
+
+private size_t factorColumns(C, W, P)(scope C columns, scope W tau, scope P order,
+    size_t fixedLeading)
+{
+    initializeOrder(order, columns.length, fixedLeading);
     foreach (j; 0 .. tau.length)
     {
+        static if (!is(P == typeof(null)))
+        if (j >= fixedLeading)
+        {
+            import std.algorithm.mutation: swap;
+            const selected = pivotColumn(columns, j);
+            if (selected != j)
+            {
+                // Include already reduced rows so R follows the permutation.
+                foreach (i; 0 .. columns.length!1)
+                    swap(columns[j, i], columns[selected, i]);
+                swap(order[j], order[selected]);
+            }
+        }
         auto v = columns[j][j .. $];
         tau[j] = householderInPlace(v);
         if (!isFinite(tau[j])) return j + 1;
@@ -90,13 +155,17 @@ private size_t factorColumns(C, W)(scope C columns, scope W tau)
 
 /// Preserve the input and prepare the supplied factor. Each input entry
 /// is read once, including for computed and general-stride ndslices.
-package(mir.stat) size_t tryQrDecomposeInto(X, A, W)(scope auto ref X x,
-    scope QrFactor!(A, W) factor)
+package(mir.stat) size_t tryQrDecomposeInto(X, A, W, P)(scope auto ref X x,
+    scope QrFactor!(A, W, P) factor, size_t fixedLeading = 0)
     if (matrix!X && isSlice!X && is(Element!X == Element!A))
 {
     assert(x.shape == factor.data.shape);
     auto tau = factor.weights.lightScope;
-    if (!tau.length) return 0;
+    if (!tau.length)
+    {
+        initializeOrder(factor.order, factor.data.length!1, fixedLeading);
+        return 0;
+    }
     auto columns = factor.data.lightScope.universal.transposed;
     foreach (j; 0 .. x.length!1)
         foreach (i; 0 .. x.length!0)
@@ -105,23 +174,24 @@ package(mir.stat) size_t tryQrDecomposeInto(X, A, W)(scope auto ref X x,
             if (!isFinite(value)) return min(j + 1, tau.length);
             columns[j, i] = value;
         }
-    return factorColumns(columns, tau);
+    return factorColumns(columns, tau, factor.order, fixedLeading);
 }
 
 /// Factor the supplied matrix in place, throwing on numerical failure.
-package(mir.stat) void qrDecomposeInPlace(A, W)(scope QrFactor!(A, W) factor)
+package(mir.stat) void qrDecomposeInPlace(A, W, P)(
+    scope QrFactor!(A, W, P) factor, size_t fixedLeading = 0)
 {
     import mir.exception: enforce;
-    enforce!"QR decomposition failed"(tryQrDecomposeInPlace(factor) == 0);
+    enforce!"QR decomposition failed"(tryQrDecomposeInPlace(factor, fixedLeading) == 0);
 }
 
 /// Copy into separate storage and throw on numerical failure.
-package(mir.stat) void qrDecomposeInto(X, A, W)(scope auto ref X x,
-    scope QrFactor!(A, W) factor)
+package(mir.stat) void qrDecomposeInto(X, A, W, P)(scope auto ref X x,
+    scope QrFactor!(A, W, P) factor, size_t fixedLeading = 0)
     if (__traits(compiles, tryQrDecomposeInto(x, factor)))
 {
     import mir.exception: enforce;
-    enforce!"QR decomposition failed"(tryQrDecomposeInto(x, factor) == 0);
+    enforce!"QR decomposition failed"(tryQrDecomposeInto(x, factor, fixedLeading) == 0);
 }
 
 /// A tall matrix stored by columns, with the first reflector [1, 0, 1/2].
@@ -186,8 +256,8 @@ or Q transpose times it when transpose is true. RHS storage must have m
 rows and be disjoint from the factor. No scratch or explicit Q is needed.
 Return false on an unrepresentable update, leaving partial output.
 +/
-package(mir.stat) bool tryQrApplyInPlace(bool transpose, A, W, B)(
-    scope ref const QrFactor!(A, W) factor, scope auto ref B rhs)
+package(mir.stat) bool tryQrApplyInPlace(bool transpose, A, W, P, B)(
+    scope ref const QrFactor!(A, W, P) factor, scope auto ref B rhs)
     if (is(Element!A == Element!B) &&
         ((vector!B && __traits(compiles, rhs[0] = Element!B(0))) ||
          (matrix!B && __traits(compiles, rhs[0, 0] = Element!B(0)))))
@@ -214,8 +284,8 @@ package(mir.stat) bool tryQrApplyInPlace(bool transpose, A, W, B)(
 }
 
 /// Throw on an unrepresentable orthogonal update.
-package(mir.stat) void qrApplyInPlace(bool transpose, A, W, B)(
-    scope ref const QrFactor!(A, W) factor, scope auto ref B rhs)
+package(mir.stat) void qrApplyInPlace(bool transpose, A, W, P, B)(
+    scope ref const QrFactor!(A, W, P) factor, scope auto ref B rhs)
     if (__traits(compiles, tryQrApplyInPlace!transpose(factor, rhs)))
 {
     import mir.exception: enforce;
@@ -254,5 +324,47 @@ version(mir_stat_test_qr)
         assert(data == saved);
         const readOnly = rhs;
         static assert(!__traits(compiles, tryQrApplyInPlace!true(factor, readOnly)));
+    }}
+}
+
+/// Preserve the first column and recover the original order from a pivoted factor.
+version(mir_stat_test_qr)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+    import std.math: fabs;
+    import std.meta: AliasSeq;
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        const T[12] a = [1, 1, 1, 1, 0, 1, 0, 1, 2, 6, -4, 8];
+        auto input = a[].sliced(3, 4).universal.transposed;
+        T[12] storage;
+        T[3] tau;
+        size_t[3] order;
+        auto factor = qrStorage(storage[].sliced(4, 3), tau[].sliced, order[].sliced);
+        assert(tryQrDecomposeInto(input, factor) == 0);
+        assert(order[0] == 2);
+        assert(tryQrDecomposeInto(input, factor, 1) == 0);
+        assert(order[0] == 0 && order[1] == 2 && order[2] == 1);
+        T[12] reconstructed;
+        auto b = reconstructed[].sliced(4, 3);
+        foreach (j; 0 .. 3)
+            foreach (i; 0 .. 4)
+                b[i, j] = i <= j ? factor.storage[i, j] : T(0);
+        assert(tryQrApplyInPlace!false(factor, b));
+        foreach (j; 0 .. 3)
+            foreach (i; 0 .. 4)
+                assert(fabs(b[i, j] - input[i, factor.permutation[j]]) < 64 * T.epsilon);
+        assert(tryQrDecomposeInto(input, factor, 3) == 0);
+        assert(order[0] == 0 && order[1] == 1 && order[2] == 2);
+
+        storage[] = 0;
+        storage[0] = T.min_normal;
+        storage[1] = storage[2] = T.min_normal * 2;
+        assert(tryQrDecomposeInPlace(factor) == 0);
+        assert(order[0] == 1 && order[1] == 0 && order[2] == 2);
+        auto empty = qrStorage(storage[0 .. 0].sliced(0, 3), tau[0 .. 0].sliced, order[].sliced);
+        assert(tryQrDecomposeInPlace(empty) == 0);
+        assert(order[0] == 0 && order[1] == 1 && order[2] == 2);
     }}
 }
