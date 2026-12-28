@@ -12,6 +12,7 @@ version(mir_stat_test_blas) version = mir_stat_test_qr;
 import mir.stat.internal.linearAlgebra.types: Element, vector;
 import mir.stat.internal.linearAlgebra.norms: ScaledSquares;
 import std.math: fabs, isFinite;
+import std.traits: isStaticArray;
 import mir.math.sum: Summation, Summator;
 
 // A long vector of float observations can exhaust a float accumulator.
@@ -28,7 +29,7 @@ An empty or already triangular column gives the identity. A nonfinite
 input or unrepresentable diagonal returns NaN.
 +/
 package Element!X householderInPlace(X)(scope X x)
-    if (vector!X && __traits(compiles, x[0] = Element!X(0)))
+    if (!isStaticArray!X && vector!X && __traits(compiles, x[0] = Element!X(0)))
 {
     alias T = Element!X;
     alias F = Accumulator!T;
@@ -67,7 +68,7 @@ diagonal v[0] is never read. Return false if the transformed vector
 is not representable. On failure x may be partially overwritten.
 +/
 package bool applyHouseholder(V, T, X)(scope V v, const T tau, scope X x)
-    if (vector!V && vector!X && is(Element!X == Element!V) && is(T == Element!V) &&
+    if (!isStaticArray!X && vector!V && vector!X && is(Element!X == Element!V) && is(T == Element!V) &&
         __traits(compiles, x[0] = Element!X(0)))
 {
     alias F = Accumulator!T;
@@ -157,6 +158,8 @@ version(mir_stat_test_qr)
             assert(fabs(x[2] / scale - 4) <= 64 * T.epsilon);
         }
         T[2] x = [-1, 0];
+        static assert(!__traits(compiles, householderInPlace(x)));
+        static assert(!__traits(compiles, applyHouseholder(x[], T(0), x)));
         assert(householderInPlace(x[]) == 0 && x[0] == -1);
         assert(householderInPlace(x[0 .. 0]) == 0);
         x[] = T.max;

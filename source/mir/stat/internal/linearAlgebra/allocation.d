@@ -22,6 +22,30 @@ package(mir.stat) template AllocatedSlice(Allocation policy, T, size_t rank)
         alias AllocatedSlice = Slice!(T*, rank);
 }
 
+// mir_rc_create prefixes the payload with a reference-counted context.
+private size_t maxElements(Allocation policy, T)() @safe pure nothrow @nogc
+{
+    static if (policy == Allocation.rc)
+    {
+        import mir.rc.context: mir_rc_context;
+        return (size_t.max - mir_rc_context.sizeof) / T.sizeof;
+    }
+    else return size_t.max / T.sizeof;
+}
+
+version(mir_stat_test) version = mir_stat_test_linearAlgebra;
+version(mir_stat_test_blas) version = mir_stat_test_linearAlgebra;
+
+version(mir_stat_test_linearAlgebra)
+@safe pure nothrow @nogc unittest
+{
+    import mir.rc.context: mir_rc_context;
+    enum count = maxElements!(Allocation.rc, double)();
+    static assert(size_t.max - count * double.sizeof >= mir_rc_context.sizeof);
+    static assert(size_t.max - count * double.sizeof < mir_rc_context.sizeof + double.sizeof);
+    static assert(maxElements!(Allocation.gc, double)() == size_t.max / double.sizeof);
+}
+
 // Allocate result storage after checking element and byte counts. Callers must
 // initialize every element before reading it. Custom storage belongs to the
 // caller and is released by disposing the returned slice's field.
@@ -40,7 +64,7 @@ allocate(Allocation policy, T, size_t N, Allocator)(
             onOutOfMemoryError();
         count *= length;
     }
-    if (count > size_t.max / T.sizeof)
+    if (count > maxElements!(policy, T)())
         onOutOfMemoryError();
     static if (policy == Allocation.gc)
         return uninitSlice!T(shape);

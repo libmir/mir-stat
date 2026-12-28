@@ -943,3 +943,30 @@ version(mir_stat_test_qr)
         assert(x[0] == 42 && x[1] == 42);
     }}
 }
+
+version(mir_stat_test_qr)
+@system unittest
+{
+    import std.exception: assertThrown;
+    import mir.ndslice.slice: sliced;
+    struct InvalidAllocator
+    {
+        double[4] space;
+        bool misalign;
+        size_t releases;
+        void[] allocate(size_t n) return scope
+        {
+            auto storage = cast(ubyte[]) space[];
+            return misalign ? storage[1 .. n + 1] : storage[0 .. n - 1];
+        }
+        bool deallocate(void[] block) { ++releases; return true; }
+    }
+    InvalidAllocator allocator;
+    double[1] a = [1];
+    foreach (misalign; [false, true])
+    {
+        allocator.misalign = misalign;
+        assertThrown!Exception(makeQrDecompose(allocator, a[].sliced(1, 1)));
+    }
+    assert(allocator.releases == 2);
+}
