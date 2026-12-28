@@ -9,7 +9,8 @@ is not otherwise a public application API.
 `views` describes matrix structure without depending on arithmetic operations.
 `backend` centralizes optional BLAS/LAPACK availability and storage checks,
 while `allocation` handles result storage. Operation modules build on these
-helpers: `products`, `crossproducts`, `triangular`, `quadratic`, and `cholesky`.
+helpers: `products`, `crossproducts`, `triangular`, `quadratic`, `cholesky`, and `qr`.
+`norms` provides range-safe reductions and `householder` supplies the reflectors used by QR.
 
 Import this package to use the matrix and vector multiplication APIs from
 `mir.stat.internal.linearAlgebra.products` and triangular products from
@@ -140,6 +141,13 @@ of the determinant of the original matrix. A factor with diagonal [2, 3] gives l
 The `choleskySolve` family reuses a factor to solve vector or matrix right-hand
 sides without inversion. It follows the same ownership conventions and offers
 caller-output and in-place forms, with optional BLAS triangular solves.
+
+For a rectangular real matrix, `qrDecompose` returns a compact factor with
+column pivoting. Use `qrStorage` with `tryQrDecomposeInPlace` or
+`tryQrDecomposeInto` for caller-owned storage. Supply the permutation buffer
+to enable pivoting. Use `qrRank` to estimate the leading numerical rank,
+`qrApplyInPlace` to transform right-hand sides and `qrSolve` to solve
+full-column-rank problems. None of these operations constructs a dense Q.
 
 License: $(HTTP www.apache.org/licenses/LICENSE-2.0, Apache-2.0)
 Authors: John Michael Hall
@@ -370,4 +378,22 @@ version(mir_stat_test_linearAlgebra)
     import std.math: fabs;
     assert(fabs(mahalanobisSquared(values[],center[],gram)-1)<1e-14);
     assert(mtimes(gram,gram)==[[29,18],[18,20]]);
+}
+
+/// A reusable QR factor with pivoting, explicit rank tolerance and two solves.
+version(mir_stat_test_linearAlgebra)
+@safe pure unittest
+{
+    import mir.ndslice.slice: sliced;
+    import std.math: fabs;
+    double[6] data = [1, -2, 1, 0, 1, 2];
+    double[3] b = [0, 0, 6];
+    double[4] work;
+    auto factor = qrDecompose(data[].sliced(3, 2));
+    assert(qrRank(factor, 1e-12, work[]) == 2);
+    auto x = qrSolve(factor, b[].sliced);
+    assert(fabs(x[0] - 2) < 1e-14 && fabs(x[1] - 1.5) < 1e-14);
+    b[] = 1;
+    auto another = qrSolve(factor, b[].sliced);
+    assert(fabs(another[0] - 1) < 1e-14 && fabs(another[1]) < 1e-14);
 }

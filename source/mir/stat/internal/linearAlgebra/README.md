@@ -28,6 +28,10 @@ contracts and executable examples.
 | `choleskyDecompose` | Real symmetric positive-definite matrix | Upper or lower Cholesky factor |
 | `logDeterminantFromCholesky` | Existing upper or lower Cholesky factor of `A` | Natural logarithm of the determinant of `A` |
 | `choleskySolve` | Existing Cholesky factor and vector or matrix right-hand side | Solution of `A X = B` |
+| `qrDecompose` | Rectangular real matrix | Compact QR factor, pivoted by default |
+| `qrApplyInPlace` | QR factor and writable vector or matrix | Overwritten by Q or its transpose times the input |
+| `qrRank` | QR factor, tolerance and caller scratch | Estimated rank of the leading block |
+| `qrSolve` | Full-column-rank factor and vector or matrix right-hand side | Least-squares solution in original column order |
 
 Multiplication accepts matching floating-point or complex element types.
 Complex products do **not** conjugate either operand. Quadratic forms,
@@ -488,6 +492,83 @@ repeat the decomposition's positive-definiteness checks.
 `logDeterminantFromCholesky!(Summation.fast)(factor)`. For a dense factor you
 can also specify both policies, as in
 `logDeterminantFromCholesky!(TrianglePolicy.lower, Summation.fast)(factor)`.
+
+## Compact QR
+
+Use `qrDecompose(a)` for a logical m by n matrix A. It returns a factor
+satisfying `A[:, permutation] = Q R`. The permutation maps factor positions
+to zero-based original column indices. Pass `qrDecompose(a, 1)` to keep
+the first column fixed, or `qrDecompose!false(a)` to disable pivoting.
+The latter factor has no permutation property.
+
+```d
+import mir.ndslice.slice: sliced;
+import std.math: fabs;
+
+double[6] data = [1, -2, 1, 0, 1, 2];
+double[3] b = [0, 0, 6];
+double[4] work;
+auto factor = qrDecompose(data[].sliced(3, 2));
+assert(qrRank(factor, 1e-12, work[]) == 2);
+auto x = qrSolve(factor, b[].sliced);
+assert(fabs(x[0] - 2) < 1e-14 && fabs(x[1] - 1.5) < 1e-14);
+```
+
+The allocating calls copy the input into column-contiguous storage.
+A row-major n by m backing matrix can supply the same layout through
+`backing.universal.transposed`. The strict lower part of `factor.storage`
+holds Householder tails. Its upper trapezoid holds R. Use `factor.upper`
+for the leading square triangular view. The scalar weights are in
+`factor.tau`. No operation needs an m by m Q.
+
+| Task | Caller storage | Additional scratch |
+| --- | --- | --- |
+| `tryQrDecomposeInPlace` | Writable m by n input, k weights, optional n indices | None |
+| `tryQrDecomposeInto` | Separate m by n output, k weights, optional n indices | None |
+| `qrRank` | Existing factor | `qrRankWorkspaceLength(m, n)` real elements |
+| `tryQrApplyInPlace!false` or `!true` | Writable m-row vector or matrix | None |
+| `tryQrSolveInto` | Writable m-row RHS and separate n-row output | Overwrites the RHS |
+
+Here k is min(m,n). Use `qrStorage(matrix, tau, permutation)` to group
+three writable ndslices. Omit the `size_t` permutation vector for unpivoted
+QR. All buffers must be disjoint with nonoverlapping writable elements.
+The read-only factor views borrow caller buffers and become invalid on
+reuse. The allocating `rcQrDecompose` and `rcQrSolve` results own their
+storage independently. RC factor views retain the corresponding owner.
+For `makeQrDecompose` call `disposeQr(allocator, factor)` exactly once after
+the last use of every copy and view. Dispose a nonempty `makeQrSolve`
+result through `allocator.dispose(result.field)`.
+
+Decomposition returns zero on success, including a deficient factor.
+A numerical failure reports the one-based step. An input failing the
+finite check reports its original one-based column capped at k. Discard
+partial factors. The native algorithm recomputes trailing norms in scaled
+units, preferring the first remaining column on ties. Use finite inputs
+and scale extreme data before factorization when necessary. QR does
+not shift, equilibrate or otherwise change the model.
+
+For a pivoted factor, `qrRank` estimates the largest leading block with
+reciprocal condition strictly greater than the supplied relative tolerance
+in [0, 1). It updates approximate singular directions incrementally.
+Zero tolerance checks for exact zeros in the computed diagonal. Results
+can differ from SVD rank near the cutoff. Fixed or unpivoted columns
+can hide later independent columns behind a deficient leading block.
+
+`qrApplyInPlace!false` applies Q and `qrApplyInPlace!true` applies its
+transpose. `qrSolve` requires m >= n and full column rank. Check rank
+separately before solving. The `Into` solve leaves the solution in factor
+order at the top of the RHS and orthogonal residual coordinates below it.
+The separate output is in original column order. Checked application and
+solve return false for an unrepresentable update or solution. A zero
+diagonal also fails a solve. RHS storage may change on failure, but the
+solve publishes output only after checking the solution. Ordinary forms
+throw on these failures. Exceptions from iterators or allocators propagate.
+
+Factorization and orthogonal updates use native D for float, double and
+real. Ordinary solves use the existing native or BLAS triangular kernels.
+Extreme operands select a scaled native substitution to reduce intermediate
+overflow and underflow. See the [QR benchmark guide](../../../../../benchmarks/README.md#rectangular-qr)
+for layout, copying and allocation comparisons.
 
 ## Native D and BLAS-accelerated implementations
 

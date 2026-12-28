@@ -426,7 +426,7 @@ Estimate the largest leading triangular block whose estimated reciprocal
 condition number exceeds tolerance. Intended for pivoted factors. An
 unpivoted or fixed deficient prefix can hide later independent columns.
 This is an incremental estimate, not a singular value decomposition.
-Pass a relative tolerance in [0, 1) and disjoint scratch of at least
+Pass a nonnegative relative tolerance below one and disjoint scratch of at least
 qrRankWorkspaceLength(m,n) elements. Zero tests only the stored diagonal.
 +/
 package(mir.stat) size_t qrRank(A, W, P, T)(scope ref const QrFactor!(A, W, P) factor,
