@@ -253,8 +253,10 @@ version(mir_stat_test_qr)
 /++
 Overwrite a vector or each column of a matrix with Q times that vector,
 or Q transpose times it when transpose is true. RHS storage must have m
-rows and be disjoint from the factor. No scratch or explicit Q is needed.
-Return false on an unrepresentable update, leaving partial output.
+rows and be disjoint from the factor. Supply finite entries. Identity
+reflectors skip their inputs, so success does not certify finiteness.
+No scratch or explicit Q is needed. Return false on an unrepresentable
+update, leaving partial output.
 +/
 package(mir.stat) bool tryQrApplyInPlace(bool transpose, A, W, P, B)(
     scope ref const QrFactor!(A, W, P) factor, scope auto ref B rhs)
@@ -529,17 +531,21 @@ private int binaryExponent(T)(T value)
     return e;
 }
 
-// Estimate the range of products along substitution paths. Testing only
-// individual entries misses growth over successive triangular rows.
-// These are bounds on individual terms before addition or cancellation.
+// Track small products along substitution paths and bound the sum of
+// absolute solution entries across the rows already solved. For multiple
+// RHS columns use the largest magnitude in each row.
 private bool needsScaledSolve(R, X)(scope R r, scope X x)
 {
     import std.algorithm.comparison: min, max;
     import std.math: fabs;
     alias T = Element!R;
-    int low = int.max, high = int.min;
+    int low = int.max;
+    T total = 0;
     foreach_reverse (i; 0 .. r.length)
     {
+        // BLAS may form 1 / diagonal even when the entire RHS row is zero.
+        const diagonal = fabs(r[i, i]);
+        if (diagonal < T.min_normal) return true;
         T smallest = T.infinity, largest = 0;
         void include(T value)
         {
@@ -551,26 +557,33 @@ private bool needsScaledSolve(R, X)(scope R r, scope X x)
         }
         static if (X.N == 1) include(x[i]);
         else foreach (j; 0 .. x.length!1) include(x[i, j]);
-        int rowLow = largest ? binaryExponent(smallest) - 1 : int.max;
-        int rowHigh = largest ? binaryExponent(largest) : int.min;
-        if (high != int.min)
+        const right = largest;
+        int rowLow = right ? binaryExponent(smallest) - 1 : int.max;
+        int rowHigh = right ? binaryExponent(right) : int.min;
+        largest = 0;
+        if (total)
         {
             smallest = T.infinity;
-            largest = 0;
             foreach (j; i + 1 .. r.length) include(r[i, j]);
             if (largest)
             {
                 rowLow = min(rowLow, low + binaryExponent(smallest) - 1);
-                rowHigh = max(rowHigh, high + binaryExponent(largest));
+                // Every partial dot product is bounded by largest * total.
+                // Reserve another bit when adding a nonzero RHS.
+                const dotHigh = binaryExponent(total) + binaryExponent(largest);
+                rowHigh = right ? max(rowHigh, dotHigh) + 1 : dotHigh;
             }
         }
         if (rowHigh == int.min) continue;
-        const e = binaryExponent(r[i, i]);
+        const e = binaryExponent(diagonal);
         low = min(low, rowLow - e);
-        high = max(high, rowHigh - e + 1);
-        if (min(low, rowLow) < T.min_exp || max(high, rowHigh) >= T.max_exp - 1 ||
+        if (min(low, rowLow) < T.min_exp || max(rowHigh - e + 1, rowHigh) >= T.max_exp - 1 ||
             rowHigh - rowLow >= T.max_exp)
             return true;
+        // Check exponents before evaluating the bound itself. Leave room
+        // to add the next quotient without overflowing the running total.
+        total += (right + largest * total) / diagonal;
+        if (total > T.max / 2) return true;
     }
     return false;
 }
@@ -1129,4 +1142,79 @@ version(mir_stat_test_qr)
     assert(tryQrDecomposeInPlace(f) == 0);
     assert(tryQrSolveInto(f, b[].sliced, x[].sliced));
     assert(x[0] == expected);
+}
+
+// The first numerator is -2^max_exp, but division by 16 gives -b.
+// Every individual product fits. Check both triangular dispatch paths.
+version(mir_stat_test_qr)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+    import std.math: ldexp;
+    import std.meta: AliasSeq;
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        enum n = 17;
+        const T b = ldexp(T(1), T.max_exp - 4);
+        T[n*n] data = 0;
+        data[0 .. n] = 1;
+        data[0] = 16;
+        foreach (i; 1 .. n) data[i*n + i] = 1;
+        T[n] tau, rhs, x;
+        size_t[n] order;
+        auto f = qrStorage(data[].sliced(n, n), tau[].sliced, order[].sliced);
+        assert(tryQrDecomposeInPlace(f) == 0);
+        rhs[] = b;
+        rhs[0] = 0;
+        assert(tryQrSolveInto(f, rhs[].sliced, x[].sliced));
+        T[2*n] batch, result;
+        foreach (i; 0 .. n)
+        {
+            assert(x[i] == (i ? b : -b));
+            batch[2*i] = i ? b : 0;
+            batch[2*i + 1] = i ? -b : 0;
+        }
+        assert(tryQrSolveInto(f, batch[].sliced(n, 2), result[].sliced(n, 2)));
+        foreach (i; 0 .. n)
+            assert(result[2*i] == x[i] && result[2*i + 1] == -x[i]);
+
+        // The second row sums 15 terms and divides by 1/64. Its solution
+        // fits, but multiplying that solution by 96 in the first row overflows.
+        data[] = 0;
+        data[0] = data[1] = 96;
+        data[n + 1] = T(1) / 64;
+        data[n + 2 .. 2*n] = 1;
+        foreach (i; 2 .. n) data[i*n + i] = 1;
+        assert(tryQrDecomposeInPlace(f, n) == 0);
+        const T term = ldexp(T(1.5), T.max_exp - 17);
+        rhs[0 .. 2] = 0;
+        rhs[2 .. $] = term;
+        assert(tryQrSolveInto(f, rhs[].sliced, x[].sliced));
+        assert(x[0] == 960 * term && x[1] == -x[0]);
+    }}
+}
+
+// A triangular kernel may multiply by a precomputed reciprocal, even
+// for a row of zeros. The quotients fit but the reciprocal does not.
+version(mir_stat_test_qr)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+    import std.meta: AliasSeq;
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        const T small = T.min_normal / 256;
+        const T b = T.min_normal * 256;
+        T[4] data = [1, 0, 0, small];
+        T[2] tau;
+        auto f = qrStorage(data[].sliced(2, 2), tau[].sliced);
+        assert(tryQrDecomposeInPlace(f) == 0);
+        foreach (last; [T(0), b])
+        {
+            T[4] rhs = [1, 2, last, 0];
+            T[4] x;
+            assert(tryQrSolveInto(f, rhs[].sliced(2, 2), x[].sliced(2, 2)));
+            assert(x[0] == 1 && x[1] == 2 && x[2] == (last ? 65536 : 0) && x[3] == 0);
+        }
+    }}
 }

@@ -559,6 +559,8 @@ can differ from SVD rank near the cutoff. Fixed or unpivoted columns
 can hide later independent columns behind a deficient leading block.
 
 `qrApplyInPlace!false` applies Q and `qrApplyInPlace!true` applies its
+transpose. Supply a finite RHS for application. Identity reflectors skip
+their inputs. Solves check the entire RHS for finiteness before applying Q
 transpose. `qrSolve` requires m >= n and full column rank. Check rank
 separately before solving. The `Into` solve leaves the solution in factor
 order at the top of the RHS and orthogonal residual coordinates below it.
@@ -570,8 +572,9 @@ throw on these failures. Exceptions from iterators or allocators propagate.
 
 Factorization and orthogonal updates use native D for float, double and
 real. Ordinary solves use the existing native or BLAS triangular kernels.
-Extreme operands select a scaled native substitution to reduce intermediate
-overflow and underflow. See the [QR benchmark guide](../../../../../benchmarks/README.md#rectangular-qr)
+Subnormal diagonals and extreme intermediate products or partial sums
+select scaled native substitution to reduce overflow and underflow.
+See the [QR benchmark guide](../../../../../benchmarks/README.md#rectangular-qr)
 for layout, copying and allocation comparisons.
 
 ## Native D and BLAS-accelerated implementations
