@@ -179,3 +179,80 @@ version(mir_stat_test_qr)
         assert(tryQrDecomposeInPlace(qrStorage(empty.universal.transposed, tau[0 .. 0].sliced)) == 0);
     }}
 }
+
+/++
+Overwrite a vector or each column of a matrix with Q times that vector,
+or Q transpose times it when transpose is true. RHS storage must have m
+rows and be disjoint from the factor. No scratch or explicit Q is needed.
+Return false on an unrepresentable update, leaving partial output.
++/
+package(mir.stat) bool tryQrApplyInPlace(bool transpose, A, W, B)(
+    scope ref const QrFactor!(A, W) factor, scope auto ref B rhs)
+    if (is(Element!A == Element!B) &&
+        ((vector!B && __traits(compiles, rhs[0] = Element!B(0))) ||
+         (matrix!B && __traits(compiles, rhs[0, 0] = Element!B(0)))))
+{
+    import mir.stat.internal.linearAlgebra.types: asView;
+    assert(rhs.length == factor.data.length!0);
+    auto columns = factor.data.lightScope.universal.transposed;
+    auto tau = factor.weights.lightScope;
+    static if (matrix!B) auto targets = rhs.asView.universal.transposed;
+    else auto x = rhs.asView;
+    // Q = H0 H1 ... Hk-1. Applying Q transpose starts with H0.
+    foreach (step; 0 .. tau.length)
+    {
+        const j = transpose ? step : tau.length - 1 - step;
+        auto v = columns[j][j .. $];
+        static if (matrix!B)
+        {
+            foreach (k; 0 .. targets.length)
+                if (!applyHouseholder(v, tau[j], targets[k][j .. $])) return false;
+        }
+        else if (!applyHouseholder(v, tau[j], x[j .. $])) return false;
+    }
+    return true;
+}
+
+/// Throw on an unrepresentable orthogonal update.
+package(mir.stat) void qrApplyInPlace(bool transpose, A, W, B)(
+    scope ref const QrFactor!(A, W) factor, scope auto ref B rhs)
+    if (__traits(compiles, tryQrApplyInPlace!transpose(factor, rhs)))
+{
+    import mir.exception: enforce;
+    enforce!"QR transformation failed"(tryQrApplyInPlace!transpose(factor, rhs));
+}
+
+/// Apply Q transpose to the original columns to recover [R; 0].
+version(mir_stat_test_qr)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+    import std.math: fabs;
+    import std.meta: AliasSeq;
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        T[12] original = [2, -3, 1, 4, 0, 6, 5, 7, 8, -1, 2, -3];
+        auto data = original;
+        T[3] tau;
+        auto factor = qrStorage(data[].sliced(4, 3), tau[].sliced);
+        assert(tryQrDecomposeInPlace(factor) == 0);
+        auto saved = data;
+        auto b = original;
+        auto rhs = b[].sliced(4, 3);
+        assert(tryQrApplyInPlace!true(factor, rhs));
+        foreach (i; 0 .. 4)
+            foreach (j; 0 .. 3)
+                assert(fabs(rhs[i, j] - (i <= j ? data[3*i + j] : T(0))) < 80 * T.epsilon);
+        assert(tryQrApplyInPlace!false(factor, rhs));
+        foreach (i; 0 .. b.length)
+            assert(fabs(b[i] - original[i]) < 160 * T.epsilon);
+        T[4] vector = [1, -2, 3, 4];
+        auto y = vector;
+        assert(tryQrApplyInPlace!false(factor, y[]));
+        assert(tryQrApplyInPlace!true(factor, y[]));
+        foreach (i; 0 .. y.length) assert(fabs(y[i] - vector[i]) < 80 * T.epsilon);
+        assert(data == saved);
+        const readOnly = rhs;
+        static assert(!__traits(compiles, tryQrApplyInPlace!true(factor, readOnly)));
+    }}
+}
