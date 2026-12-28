@@ -160,6 +160,7 @@ package(mir.stat) import mir.stat.internal.linearAlgebra.views;
 package(mir.stat) import mir.stat.internal.linearAlgebra.quadratic;
 package(mir.stat) import mir.stat.internal.linearAlgebra.triangular;
 package(mir.stat) import mir.stat.internal.linearAlgebra.cholesky;
+package(mir.stat) import mir.stat.internal.linearAlgebra.qr;
 
 /// Multiply borrowed matrix views and choose ownership only for the result.
 version(mir_stat_test_linearAlgebra)
