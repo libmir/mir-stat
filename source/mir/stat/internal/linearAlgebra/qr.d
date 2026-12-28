@@ -73,8 +73,9 @@ package(mir.stat) auto qrStorage(A, W, P = typeof(null))(return scope A a, retur
 
 /++
 Factor writable storage without allocating. Return zero on success
-(including deficient rank), or the one-based step that encountered
-nonfinite input or an unrepresentable result. With a permutation buffer,
+(including deficient rank), or the one-based failed step. A nonfinite
+input reports its one-based original column capped at min(m,n), before
+any pivoting. With a permutation buffer,
 keep the first fixedLeading columns in place and pivot the remainder.
 +/
 package(mir.stat) size_t tryQrDecomposeInPlace(A, W, P)(
@@ -486,6 +487,12 @@ version(mir_stat_test_qr)
             assert(qrRank(factor, T(0), work[]) == 1);
         }
         data[] = 0;
+        data[0] = 1;
+        data[3] = T(0.5);
+        assert(tryQrDecomposeInPlace(factor) == 0);
+        assert(qrRank(factor, T(0.5), work[]) == 1);
+        assert(qrRank(factor, T(0.5) - T.epsilon, work[]) == 2);
+        data[] = 0;
         assert(tryQrDecomposeInPlace(factor) == 0);
         assert(qrRank(factor, T(0), work[]) == 0);
     }}
@@ -511,6 +518,43 @@ version(mir_stat_test_qr)
         assert(tryQrDecomposeInPlace(f) == 0);
         assert(order[0] == 2);
         assert(qrRank(f, 1e-12, work[]) == 2);
+    }
+}
+
+// With extreme entries even a well-conditioned system can lose a term
+// to underflow or overflow before division. Normalize each substitution
+// equation, including products with the already solved entries, by a
+// common power of two. No change to the shared factor is required.
+private void scaledBackSubstitution(R, X)(scope R r, scope X x)
+{
+    import std.math: frexp, ldexp;
+    import std.algorithm.comparison: max;
+    import mir.math.sum: Summation, Summator;
+    alias T = Element!R;
+    foreach_reverse (i; 0 .. x.length)
+    {
+        int exponent(T value)
+        {
+            int e;
+            frexp(value, e);
+            return e;
+        }
+        int scale = x[i] ? exponent(x[i]) : int.min;
+        foreach (j; i + 1 .. x.length)
+            if (r[i, j] && x[j]) scale = max(scale, exponent(r[i, j]) + exponent(x[j]));
+        if (scale == int.min) continue;
+        Summator!(T, Summation.kbn) sum;
+        sum.put(ldexp(x[i], -scale));
+        foreach (j; i + 1 .. x.length)
+        {
+            int a, b;
+            const product = frexp(r[i, j], a) * frexp(x[j], b);
+            sum.put(-ldexp(product, a + b - scale));
+        }
+        int diagonal;
+        const mantissa = frexp(r[i, i], diagonal);
+        x[i] = ldexp(sum.sum / mantissa, scale - diagonal);
+        if (!isFinite(x[i])) return;
     }
 }
 
@@ -552,7 +596,25 @@ package(mir.stat) bool tryQrSolveInto(A, W, P, B, X)(
     if (!n) return true;
     auto r = data[0 .. n, 0 .. n];
     auto x = rhs.lightScope[0 .. n];
-    static if (B.N == 1)
+    import std.math: fabs, sqrt;
+    alias T = Element!A;
+    bool extreme(T value)
+    {
+        return value != 0 && (fabs(value) < sqrt(T.min_normal) || fabs(value) > sqrt(T.max));
+    }
+    bool scaled;
+    foreach (i; 0 .. n)
+    {
+        foreach (j; i .. n) scaled |= extreme(r[i, j]);
+        static if (B.N == 1) scaled |= extreme(x[i]);
+        else foreach (j; 0 .. x.length!1) scaled |= extreme(x[i, j]);
+    }
+    if (scaled)
+    {
+        static if (B.N == 1) scaledBackSubstitution(r, x);
+        else foreach (j; 0 .. x.length!1) scaledBackSubstitution(r, x.universal.transposed[j]);
+    }
+    else static if (B.N == 1)
         triangularVectorInPlace!(true, TrianglePolicy.upper)(r, x);
     else
         triangularMatrixInPlace!(true, TrianglePolicy.upper)(r, x);
@@ -848,4 +910,36 @@ version(mir_stat_test_qr)
         disposeQr(allocator, empty);
         assert(allocator.depth == 0);
     }
+}
+
+version(mir_stat_test_qr)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+    import std.math: fabs;
+    import std.meta: AliasSeq;
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        const T q = T.min_normal * T.epsilon;
+        T[4] data = [3*q, q, 0, 2*q];
+        T[2] tau, x;
+        T[2] rhs = [q, q];
+        auto f = qrStorage(data[].sliced(2, 2), tau[].sliced);
+        assert(tryQrDecomposeInPlace(f) == 0);
+        assert(tryQrSolveInto(f, rhs[].sliced, x[].sliced));
+        assert(fabs(x[0] - T(1)/6) < T.epsilon && x[1] == T(0.5));
+        data[0] = T.max;
+        data[1] = data[3] = T.max / 2;
+        T[4] b = [T.max, 0, -T.max, 0];
+        T[4] output;
+        assert(tryQrDecomposeInPlace(f) == 0);
+        assert(tryQrSolveInto(f, b[].sliced(2, 2), output[].sliced(2, 2)));
+        assert(output[0] == 2 && output[2] == -2 && output[1] == 0 && output[3] == 0);
+        data[3] = q;
+        rhs[] = T.max;
+        x[] = 42;
+        assert(tryQrDecomposeInPlace(f) == 0);
+        assert(!tryQrSolveInto(f, rhs[].sliced, x[].sliced));
+        assert(x[0] == 42 && x[1] == 42);
+    }}
 }
