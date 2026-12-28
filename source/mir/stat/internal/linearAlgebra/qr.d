@@ -62,9 +62,9 @@ package(mir.stat) auto qrStorage(A, W, P = typeof(null))(return scope A a, retur
     if (matrix!A && isSlice!A && vector!W && isSlice!W &&
         is(Element!A == Element!W) &&
         (is(P == typeof(null)) || (isSlice!P && P.N == 1 &&
-            is(Element!P == size_t) && __traits(compiles, permutation[0] = size_t(0)))) &&
-        __traits(compiles, a[0, 0] = Element!A(0)) &&
-        __traits(compiles, tau[0] = Element!W(0)))
+            is(Element!P == size_t) && __traits(compiles, (permutation[0] = size_t(0))))) &&
+        __traits(compiles, (a[0, 0] = Element!A(0))) &&
+        __traits(compiles, (tau[0] = Element!W(0))))
 {
     assert(tau.length == min(a.length!0, a.length!1));
     static if (!is(P == typeof(null))) assert(permutation.length == a.length!1);
@@ -199,6 +199,8 @@ version(mir_stat_test_qr)
 @safe pure nothrow @nogc unittest
 {
     import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: universal;
+    import mir.ndslice.dynamic: transposed;
     import std.math: fabs;
     const double[6] values = [3, 0, 0, 2, 4, 5];
     double[6] data;
@@ -214,7 +216,7 @@ version(mir_stat_test_qr)
     assert(a[0, 0] == 3 && a[2, 1] == 5);
     static assert(!__traits(compiles, qrStorage(a, tau[].sliced)));
     static assert(!__traits(compiles, qrStorage(data[].sliced(3, 2), factor.tau)));
-    static assert(!__traits(compiles, factor.storage[0, 0] = 1));
+    static assert(!__traits(compiles, (factor.storage[0, 0] = 1)));
     version(mir_stat_test_lifetime) static assert(!__traits(compiles, {
         auto escape() @safe
         {
@@ -261,8 +263,8 @@ update, leaving partial output.
 package(mir.stat) bool tryQrApplyInPlace(bool transpose, A, W, P, B)(
     scope ref const QrFactor!(A, W, P) factor, scope auto ref B rhs)
     if (is(Element!A == Element!B) &&
-        ((vector!B && __traits(compiles, rhs[0] = Element!B(0))) ||
-         (matrix!B && __traits(compiles, rhs[0, 0] = Element!B(0)))))
+        ((vector!B && __traits(compiles, (rhs[0] = Element!B(0)))) ||
+         (matrix!B && __traits(compiles, (rhs[0, 0] = Element!B(0))))))
 {
     import mir.stat.internal.linearAlgebra.types: asView;
     assert(rhs.length == factor.data.length!0);
@@ -334,6 +336,8 @@ version(mir_stat_test_qr)
 @safe pure nothrow @nogc unittest
 {
     import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: universal;
+    import mir.ndslice.dynamic: transposed;
     import std.math: fabs;
     import std.meta: AliasSeq;
     static foreach (T; AliasSeq!(float, double, real))
@@ -667,8 +671,8 @@ package(mir.stat) bool tryQrSolveInto(A, W, P, B, X)(
     scope ref const QrFactor!(A, W, P) factor, scope auto ref B rhs, scope auto ref X output)
     if (isSlice!B && isSlice!X && B.N == X.N &&
         is(Element!B == Element!A) && is(Element!X == Element!A) &&
-        ((B.N == 1 && __traits(compiles, rhs[0] = output[0] = Element!A(0))) ||
-         (B.N == 2 && __traits(compiles, rhs[0, 0] = output[0, 0] = Element!A(0)))))
+        ((B.N == 1 && __traits(compiles, (rhs[0] = output[0] = Element!A(0)))) ||
+         (B.N == 2 && __traits(compiles, (rhs[0, 0] = output[0, 0] = Element!A(0))))))
 {
     import mir.stat.internal.linearAlgebra.types: TrianglePolicy;
     import mir.stat.internal.linearAlgebra.triangular: triangularVectorInPlace, triangularMatrixInPlace;
@@ -1075,6 +1079,7 @@ version(mir_stat_test_qr)
 @safe pure nothrow @nogc unittest
 {
     import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: universal;
     import mir.ndslice.dynamic: strided, reversed;
     import std.math: fabs;
     const double[9] a = [1, -2, 99, 1, 0, 99, 1, 2, 99];
