@@ -109,16 +109,15 @@ private size_t pivotColumn(C)(scope C columns, size_t j)
     alias T = Element!C;
     static if (is(T == float)) alias F = double;
     else alias F = T;
-    F largest = -1;
+    ScaledSquares!(F, true) largest;
     size_t selected = j;
     foreach (k; j .. columns.length)
     {
-        ScaledSquares!F squares;
+        ScaledSquares!(F, true) squares;
         foreach (value; columns[k][j .. $]) squares.put(value);
-        const norm = squares.norm;
-        if (norm > largest)
+        if (squares.largerThan(largest))
         {
-            largest = norm;
+            largest = squares;
             selected = k;
         }
     }
@@ -363,6 +362,10 @@ version(mir_stat_test_qr)
         storage[1] = storage[2] = T.min_normal * 2;
         assert(tryQrDecomposeInPlace(factor) == 0);
         assert(order[0] == 1 && order[1] == 0 && order[2] == 2);
+        storage[] = 0;
+        storage[0] = storage[1] = storage[4] = T.min_normal * T.epsilon;
+        assert(tryQrDecomposeInPlace(factor) == 0);
+        assert(order[0] == 1);
         auto empty = qrStorage(storage[0 .. 0].sliced(0, 3), tau[0 .. 0].sliced, order[].sliced);
         assert(tryQrDecomposeInPlace(empty) == 0);
         assert(order[0] == 0 && order[1] == 1 && order[2] == 2);

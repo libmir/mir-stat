@@ -16,10 +16,28 @@ Accumulate squares in units of the largest absolute entry. Retain the two
 factors so the norm need not pass through a potentially unrepresentable
 sum of squares. NaN takes precedence over infinity in either order.
 +/
-package(mir.stat) struct ScaledSquares(T) if (isFloatingPoint!T)
+package(mir.stat) struct ScaledSquares(T, bool compensated = false) if (isFloatingPoint!T)
 {
     private T scale = 0;
     private T sum = 1;
+    static if (compensated)
+    {
+        private T correction = 0;
+
+        // For a new maximum the previous sum may be smaller than one.
+        private void add(T term) @safe pure nothrow @nogc
+        {
+            const next = sum + term;
+            correction += sum >= term ? (sum - next) + term : (term - next) + sum;
+            sum = next;
+        }
+    }
+
+    private T total() const @safe pure nothrow @nogc
+    {
+        static if (compensated) return sum + correction;
+        else return sum;
+    }
 
     void put(T value) @safe pure nothrow @nogc
     {
@@ -30,25 +48,47 @@ package(mir.stat) struct ScaledSquares(T) if (isFloatingPoint!T)
         else if (v > scale)
         {
             const ratio = scale / v;
-            sum = 1 + sum * ratio * ratio;
+            static if (compensated)
+            {
+                sum = sum * ratio * ratio;
+                correction = correction * ratio * ratio;
+                add(1);
+            }
+            else sum = 1 + sum * ratio * ratio;
             scale = v;
         }
         else if (v != 0 && v != T.infinity)
         {
             const ratio = v / scale;
-            sum += ratio * ratio;
+            static if (compensated) add(ratio * ratio);
+            else sum += ratio * ratio;
         }
+    }
+
+    /// Compare finite reductions in common units, even when both norms
+    /// would round to the same subnormal or overflow.
+    bool largerThan(ref const ScaledSquares other) const @safe pure nothrow @nogc
+    {
+        if (scale == other.scale)
+            return scale != 0 && total > other.total;
+        if (scale > other.scale)
+        {
+            const ratio = other.scale / scale;
+            return total > other.total * ratio * ratio;
+        }
+        const ratio = scale / other.scale;
+        return total * ratio * ratio > other.total;
     }
 
     T norm() const @safe pure nothrow @nogc
     {
         import std.math: sqrt;
-        return scale * sqrt(sum);
+        return scale * sqrt(total);
     }
 
     T squaredNorm() const @safe pure nothrow @nogc
     {
-        return scale * (scale * sum);
+        return scale * (scale * total);
     }
 }
 

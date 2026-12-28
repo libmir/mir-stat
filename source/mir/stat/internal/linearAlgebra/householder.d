@@ -35,7 +35,7 @@ package Element!X householderInPlace(X)(scope X x)
     if (!x.length) return 0;
     const F alpha = x[0];
     if (!isFinite(alpha)) return T.nan;
-    ScaledSquares!F squares;
+    ScaledSquares!(F, true) squares;
     foreach (i; 1 .. x.length) squares.put(x[i]);
     if (squares.norm == 0) return 0;
     squares.put(alpha);
@@ -108,7 +108,11 @@ package bool applyHouseholder(V, T, X)(scope V v, const T tau, scope X x)
     {
         // The update can exceed the type's maximum even for finite
         // reflected entries. Apply its two halves separately.
-        projection = (tau * dot(F(0.25))) * 2;
+        // Allow room for every intermediate partial sum, even when two
+        // large groups cancel. Scale by a power of two before multiplying.
+        F factor = F(0.25);
+        for (size_t n = x.length; n > 1; n >>= 1) factor *= F(0.5);
+        projection = (tau * dot(factor)) / (2 * factor);
         if (!isFinite(projection)) return false;
         foreach (i; 0 .. x.length)
         {
@@ -168,4 +172,33 @@ version(mir_stat_test_qr)
         x[1] = 0;
         assert(applyHouseholder(v[], T(2), x[]) && x[0] == -T.max);
     }}
+}
+
+version(mir_stat_test_qr)
+@safe pure nothrow @nogc unittest
+{
+    import std.math: ldexp;
+    // Each small square is below half an ulp of the leading square.
+    double[4098] v;
+    v[0] = 0;
+    v[1] = 1;
+    v[2 .. $] = ldexp(1.0, -27);
+    auto x = v;
+    const tau = householderInPlace(v[]);
+    assert(v[0] == -(1 + ldexp(1.0, -43)));
+    assert(applyHouseholder(v[], tau, x[]));
+    assert(fabs(x[1]) < 4 * double.epsilon);
+
+    // The complete dot is zero even though its positive part exceeds max.
+    double[257] reflector;
+    reflector[0] = 0;
+    reflector[1 .. $] = 1.0 / 16;
+    assert(householderInPlace(reflector[]) == 1);
+    double[257] target;
+    target[0] = 0;
+    target[1 .. 129] = double.max;
+    target[129 .. $] = -double.max;
+    auto original = target;
+    assert(applyHouseholder(reflector[], 1.0, target[]));
+    assert(target == original);
 }
