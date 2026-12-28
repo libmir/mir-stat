@@ -35,8 +35,8 @@ int main(string[] args)
             "transform", "none (default), center, or standardize (sample z-scores)", &transformName,
             "algorithms", "Comma-separated algorithm names, or all (default)", &algorithmList,
             "seed", "Random seed (default 5489)", &seed,
-            "function", "all (unweighted statistics), weighted, weightedSum, weightedMean, weightedVariance, weightedCovariance, weightedCorrelation, linearAlgebra, skewness, kurtosis, covariance, correlation, covarianceMatrix, correlationMatrix, triangularLeft, triangularRight, quadratic, mahalanobis, quadraticBatch, mahalanobisBatch, multivariateNormal, symmetricVector, symmetricLeft, symmetricRight, symmetricColumn, symmetricRow, crossprod, or tcrossprod", &selected,
-            "columns", "Observation count for covarianceMatrix, correlationMatrix or multivariateNormal (default 32)", &columnCount,
+            "function", "all (unweighted statistics), weighted, weightedSum, weightedMean, weightedVariance, weightedCovariance, weightedCorrelation, linearAlgebra, qr, skewness, kurtosis, covariance, correlation, covarianceMatrix, correlationMatrix, triangularLeft, triangularRight, quadratic, mahalanobis, quadraticBatch, mahalanobisBatch, multivariateNormal, symmetricVector, symmetricLeft, symmetricRight, symmetricColumn, symmetricRow, crossprod, or tcrossprod", &selected,
+            "columns", "Observation count for qr, covarianceMatrix, correlationMatrix or multivariateNormal (default 32)", &columnCount,
             "layout", "rowMajor (default) or transposed; linear algebra only", &layout,
             "iterations", "Iterations per algorithm per round (statistics: 10000; algebra: 20)", &iterations,
             "size", "Observations or matrix order (statistics: 1000; algebra: 32)", &size);
@@ -57,9 +57,9 @@ int main(string[] args)
         if (size == size_t.max) size = algebra ? 32 : 1_000;
         enforce(layout == "rowMajor" || layout == "transposed", "Unknown matrix layout");
         enforce(algebra || layout == "rowMajor", "Matrix layout applies only to linear algebra");
-        enforce(columnCount is null || selected == "multivariateNormal" ||
+        enforce(columnCount is null || selected == "qr" || selected == "multivariateNormal" ||
             selected == "covarianceMatrix" || selected == "correlationMatrix",
-            "--columns applies only to covarianceMatrix, correlationMatrix or multivariateNormal");
+            "--columns applies only to qr, covarianceMatrix, correlationMatrix or multivariateNormal");
         const columns = columnCount is null ? 32 : columnCount.to!size_t;
         auto names = selected == "all" ? functionNames[] : selected == "weighted" ? weightedNames[]
             : selected == "linearAlgebra" ? algebraNames[] : [selected];
