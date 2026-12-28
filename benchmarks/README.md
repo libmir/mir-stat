@@ -168,7 +168,8 @@ dub run mir-stat:benchmarks --config=native-d --build=release --compiler=ldc2 --
 `--transform=none` except for the individual covariance and correlation matrix
 benchmarks. Choose `--layout=rowMajor` or `--layout=transposed`;
 the latter stores the same logical matrices through transposed descriptors,
-including output and factor workspaces. CSV function names include the layout.
+including output and factor workspaces except for QR, which varies only the
+input layout. CSV function names include the layout.
 `--size` is the square matrix order (1 through 4096), not the element count.
 Buffers and precomputed factors are allocated only for the selected algorithms.
 Large matrix cases require substantial memory and untimed reference work;
@@ -177,6 +178,7 @@ and per-round CSV output follow the existing scheduler.
 
 | Function | Algorithms |
 | --- | --- |
+| `qr` | `copy`, `unpivoted`, `pivoted`, `into`, `gc` |
 | `triangularLeft` | `dense`, `triangular`, `packed` |
 | `triangularRight` | `dense`, `triangular`, `packed` |
 | `quadratic` | `composed`, `general`, `symmetric`, `singleTriangle`, `generalFast`, `symmetricFast`, `packedSymmetric`, `packedFast` |
@@ -412,3 +414,29 @@ generation, allocation, and reference checks are excluded from timings.
 ## Harrell–Davis quantiles
 
 [Compare direct and corrected midpoint integration](harrell-davis/README.md) for ordinary, frequency and relative quantiles, with and without trimming, on presorted and shuffled observations.
+
+## Rectangular QR
+
+```sh
+dub run --quiet mir-stat:benchmarks --config=native-d --build=release --compiler=ldc2 -- --function=qr --size=8 --columns=256 --iterations=20 --rounds=10 --warmup=3 --format=csv
+```
+
+`--size=p` counts variables and `--columns=n` counts observations. The
+default layout stores a p by n row-major input. Repeat with
+`--layout=transposed` for the same logical data backed by n by p row-major
+storage. The mathematical QR input is the transpose of this logical input.
+Both runs use contiguous columns in the mutable n by p factor.
+
+| Algorithm | Work inside the timer |
+| --- | --- |
+| `copy` | Copy into separate column-contiguous storage |
+| `unpivoted` | Validate and factor prepared storage without pivoting |
+| `pivoted` | Validate and factor prepared storage with column pivoting |
+| `into` | Copy, validate and pivot into reusable caller storage |
+| `gc` | Allocate the factor, copy, validate and pivot |
+
+The scheduler generates shared observations and restores the destructive
+workspace outside timing. It checks the copy, permutation and reconstruction
+of every column after each applicable call. These are native factorization
+benchmarks even when linked with BLAS. They do not include model fitting,
+response transformation, rank estimation or solves.

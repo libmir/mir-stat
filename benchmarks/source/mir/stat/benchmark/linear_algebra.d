@@ -17,13 +17,14 @@ import std.math: abs, isFinite;
 
 package(mir.stat):
 enum algebraNames = ["crossprod", "tcrossprod", "triangularLeft", "triangularRight", "quadratic", "mahalanobis", "quadraticBatch", "mahalanobisBatch", "multivariateNormal", "symmetricVector", "symmetricLeft", "symmetricRight", "symmetricColumn", "symmetricRow",
-    "covarianceMatrix", "correlationMatrix"];
+    "covarianceMatrix", "correlationMatrix", "qr"];
 
 /// List the algorithms available for a validated benchmark family.
 string[] algebraAlgorithms(string name)
 {
     switch (name)
     {
+    case "qr": return ["copy", "unpivoted", "pivoted", "into", "gc"];
     case "crossprod", "tcrossprod": return ["general", "specialized", "triangleOnly"];
     case "covarianceMatrix", "correlationMatrix":
         return ["defaultGC", "defaultInto", "fastGC", "fastInto", "workspace"];
@@ -89,6 +90,9 @@ Result[] runAlgebra(string name, size_t iterations, size_t size, ulong seed,
         return transpose
             ? measureMoments!true(name, iterations, size, columns, seed, selected, rounds, warmup, transform)
             : measureMoments!false(name, iterations, size, columns, seed, selected, rounds, warmup, transform);
+    case "qr":
+        import mir.stat.benchmark.qr: measureQr;
+        return measureQr(iterations, size, columns, seed, selected, rounds, warmup, transpose);
     case "crossprod": return measureCrossProduct!true(name,iterations,size,seed,selected,rounds,warmup,transpose);
     case "tcrossprod": return measureCrossProduct!false(name,iterations,size,seed,selected,rounds,warmup,transpose);
     case "symmetricColumn": return measureSymmetric!(false, false, true)(name,iterations,size,seed,selected,rounds,warmup,transpose);
