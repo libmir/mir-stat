@@ -8,6 +8,7 @@ There are no wrappers or new implementations. Input ownership is independent
 of result ownership. Scalar dot products are allocation-free; import `dotProduct` separately
 from `products`. Matrix multiplication requires at least one matrix operand.
 
+Use `makeQrDecompose` and `makeQrSolve` for compact QR. Release factors with `disposeQr`.
 Views and structural policies are imported separately from `views` and `types`.
 Matrix cross-products are included with matrix-only inputs and results.
 Batch quadratic forms and their selected-observation adapters are included
@@ -26,6 +27,7 @@ module mir.stat.internal.linearAlgebra.custom;
 package(mir.stat) import mir.stat.internal.linearAlgebra.products: makeMtimes;
 package(mir.stat) import mir.stat.internal.linearAlgebra.triangular: makeMtimesTriangular, makeMtimesTriangularRight;
 package(mir.stat) import mir.stat.internal.linearAlgebra.cholesky: makeCholeskyDecompose, makeCholeskySolve;
+package(mir.stat) import mir.stat.internal.linearAlgebra.qr: makeQrDecompose, makeQrSolve, disposeQr;
 
 // Include this module in both the full suite and the focused BLAS suite.
 version(mir_stat_test) version = mir_stat_test_linearAlgebra;

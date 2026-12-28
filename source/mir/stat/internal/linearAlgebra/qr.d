@@ -618,3 +618,234 @@ version(mir_stat_test_qr)
         assert(x[0] == 42 && x[1] == 42);
     }}
 }
+
+import mir.stat.internal.linearAlgebra.allocation: Allocation, allocate;
+
+// Allocate only uninitialized arithmetic elements. The custom path checks
+// the returned byte extent before creating a typed slice, even in release.
+private auto qrBuffer(Allocation policy, T, Allocator, size_t N)(
+    ref Allocator allocator, size_t[N] shape)
+{
+    static if (policy != Allocation.custom)
+        return allocate!(policy, T)(allocator, shape);
+    else
+    {
+        import mir.exception: enforce;
+        import mir.ndslice.slice: sliced;
+        size_t bytes = T.sizeof;
+        foreach (length; shape)
+        {
+            enforce!"QR allocation size overflow"(!length || bytes <= size_t.max / length);
+            bytes *= length;
+        }
+        if (!bytes) return T[].init.sliced(shape);
+        auto block = allocator.allocate(bytes);
+        scope(failure) if (block.length) allocator.deallocate(block);
+        enforce!"Invalid QR allocation"(block.length == bytes && block.ptr !is null &&
+            cast(size_t) block.ptr % T.alignof == 0);
+        return (cast(T[]) block).sliced(shape);
+    }
+}
+
+// Phobos dispose forwards empty arrays to deallocate. No allocation
+// was made in this case, so a LIFO allocator has nothing to pop.
+private void releaseQrBuffer(Allocator, T)(ref Allocator allocator, T[] buffer)
+{
+    import std.experimental.allocator: dispose;
+    if (buffer.length) allocator.dispose(buffer);
+}
+
+private auto allocateFactor(Allocation policy, bool pivot, Allocator, X)(
+    ref Allocator allocator, scope auto ref X x, size_t fixedLeading)
+{
+    alias T = Element!X;
+    const m = x.length!0;
+    const n = x.length!1;
+    auto columns = qrBuffer!(policy, T)(allocator, [n, m]);
+    scope(failure) static if (policy == Allocation.custom) releaseQrBuffer(allocator, columns.field);
+    auto tau = qrBuffer!(policy, T)(allocator, [min(m, n)]);
+    scope(failure) static if (policy == Allocation.custom) releaseQrBuffer(allocator, tau.field);
+    static if (pivot)
+    {
+        auto order = qrBuffer!(policy, size_t)(allocator, [n]);
+        scope(failure) static if (policy == Allocation.custom) releaseQrBuffer(allocator, order.field);
+        auto factor = qrStorage(columns.universal.transposed, tau, order);
+    }
+    else auto factor = qrStorage(columns.universal.transposed, tau);
+    qrDecomposeInto(x, factor, fixedLeading);
+    return factor;
+}
+
+/// Copy and factor a real matrix in GC storage. Pivot by default.
+package(mir.stat) auto qrDecompose(bool pivot = true, X)(scope auto ref X x, size_t fixedLeading = 0)
+    if (isSlice!X && matrix!X)
+{
+    int unused;
+    return allocateFactor!(Allocation.gc, pivot)(unused, x, fixedLeading);
+}
+
+/// Copy and factor in RC storage. Copies and returned views retain owners.
+package(mir.stat) auto rcQrDecompose(bool pivot = true, X)(scope auto ref X x, size_t fixedLeading = 0)
+    if (isSlice!X && matrix!X)
+{
+    int unused;
+    return allocateFactor!(Allocation.rc, pivot)(unused, x, fixedLeading);
+}
+
+/// Factor in custom storage. Dispose once after all copies and views expire.
+package(mir.stat) auto makeQrDecompose(bool pivot = true, Allocator, X)(
+    auto ref Allocator allocator, scope auto ref X x, size_t fixedLeading = 0)
+    if (isSlice!X && matrix!X)
+{
+    return allocateFactor!(Allocation.custom, pivot)(allocator, x, fixedLeading);
+}
+
+/// Release only a factor from makeQrDecompose, using the same allocator.
+package(mir.stat) void disposeQr(Allocator, A, W, P)(
+    auto ref Allocator allocator, ref QrFactor!(A, W, P) factor) @system
+    if (is(typeof(A.init._iterator) == Element!A*))
+{
+    import mir.ndslice.topology: assumeContiguous;
+    static if (!is(P == typeof(null))) releaseQrBuffer(allocator, factor.order.field);
+    releaseQrBuffer(allocator, factor.weights.field);
+    releaseQrBuffer(allocator, factor.data.transposed.assumeContiguous.field);
+    factor = typeof(factor).init;
+}
+
+private auto allocateSolution(Allocation policy, Allocator, A, W, P, B)(
+    ref Allocator allocator, scope ref const QrFactor!(A, W, P) factor, scope auto ref B b)
+{
+    alias T = Element!A;
+    auto shape = b.shape;
+    shape[0] = factor.data.length!1;
+    auto result = qrBuffer!(policy, T)(allocator, shape);
+    scope(failure) static if (policy == Allocation.custom) releaseQrBuffer(allocator, result.field);
+    auto work = qrBuffer!(policy, T)(allocator, b.shape);
+    scope(exit) static if (policy == Allocation.custom) releaseQrBuffer(allocator, work.field);
+    work[] = b;
+    qrSolveInto(factor, work, result);
+    return result;
+}
+
+/// Solve from a full-column-rank factor, preserving the RHS. Return GC storage.
+package(mir.stat) auto qrSolve(A, W, P, B)(scope ref const QrFactor!(A, W, P) factor,
+    scope auto ref B b)
+    if (isSlice!B && (B.N == 1 || B.N == 2) && is(Element!A == Element!B))
+{
+    int unused;
+    return allocateSolution!(Allocation.gc)(unused, factor, b);
+}
+
+/// Solve into independently owned RC storage.
+package(mir.stat) auto rcQrSolve(A, W, P, B)(scope ref const QrFactor!(A, W, P) factor,
+    scope auto ref B b)
+    if (isSlice!B && (B.N == 1 || B.N == 2) && is(Element!A == Element!B))
+{
+    int unused;
+    return allocateSolution!(Allocation.rc)(unused, factor, b);
+}
+
+/// Solve into custom storage. The caller disposes result.field.
+package(mir.stat) auto makeQrSolve(Allocator, A, W, P, B)(auto ref Allocator allocator,
+    scope ref const QrFactor!(A, W, P) factor, scope auto ref B b)
+    if (isSlice!B && (B.N == 1 || B.N == 2) && is(Element!A == Element!B))
+{
+    return allocateSolution!(Allocation.custom)(allocator, factor, b);
+}
+
+version(mir_stat_test_qr)
+@safe pure unittest
+{
+    import mir.ndslice.slice: sliced;
+    import std.math: fabs;
+    double[6] a = [1, -2, 1, 0, 1, 2];
+    const double[3] b = [0, 0, 6];
+    auto f = qrDecompose!false(a[].sliced(3, 2));
+    a[] = double.nan;
+    auto x = qrSolve(f, b[].sliced);
+    assert(fabs(x[0] - 2) < 1e-14 && fabs(x[1] - 1.5) < 1e-14);
+    assert(b[2] == 6);
+}
+
+version(mir_stat_test_qr)
+@system unittest
+{
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: map;
+    import std.experimental.allocator: dispose;
+    import std.experimental.allocator.mallocator: Mallocator;
+    import std.exception: assertThrown;
+    import std.math: fabs;
+    const double[6] data = [1, -2, 1, 0, 1, 2];
+    auto a = data[].sliced(3, 2);
+    auto retained()
+    {
+        auto f = rcQrDecompose(a);
+        auto copy = f;
+        return copy.permutation;
+    }
+    auto retainedTriangle()
+    {
+        auto f = rcQrDecompose(a);
+        return f.upper;
+    }
+    auto r = retainedTriangle();
+    assert(fabs(r[0, 0]) > 2 && r[1, 0] == 0);
+    auto order = retained();
+    assert(order[0] == 1 && order[1] == 0);
+    const f = rcQrDecompose(a);
+    auto x = rcQrSolve(f, a);
+    assert(fabs(x[0, 0] - 1) < 1e-14 && fabs(x[1, 1] - 1) < 1e-14);
+
+    struct Stack
+    {
+        size_t depth, limit = 5;
+        void*[5] live;
+        void[] allocate(size_t bytes)
+        {
+            if (depth == limit) return null;
+            auto memory = Mallocator.instance.allocate(bytes);
+            live[depth++] = memory.ptr;
+            return memory;
+        }
+        bool deallocate(void[] memory)
+        {
+            assert(depth && memory.ptr == live[depth - 1]);
+            --depth;
+            return Mallocator.instance.deallocate(memory);
+        }
+    }
+    Stack allocator;
+    foreach (limit; 0 .. 3)
+    {
+        allocator.limit = limit;
+        assertThrown!Exception(makeQrDecompose(allocator, a));
+        assert(allocator.depth == 0);
+    }
+    allocator.limit = 5;
+    double fail(double x) { throw new Exception("computed input"); }
+    assertThrown!Exception(makeQrDecompose(allocator, a.map!fail));
+    assert(allocator.depth == 0);
+    auto factor = makeQrDecompose(allocator, a);
+    allocator.limit = 4;
+    assertThrown!Exception(makeQrSolve(allocator, factor, a));
+    assert(allocator.depth == 3);
+    allocator.limit = 5;
+    assertThrown!Exception(makeQrSolve(allocator, factor, a.map!fail));
+    assert(allocator.depth == 3);
+    auto noRhs = data[0 .. 0].sliced(3, 0);
+    auto noResult = makeQrSolve(allocator, factor, noRhs);
+    assert(!noResult.length!1 && allocator.depth == 3);
+    auto result = makeQrSolve(allocator, factor, a);
+    assert(allocator.depth == 4 && fabs(result[0, 0] - 1) < 1e-14);
+    releaseQrBuffer(allocator, result.field);
+    disposeQr(allocator, factor);
+    assert(allocator.depth == 0);
+    foreach (rows; [true, false])
+    {
+        auto zero = data[0 .. 0].sliced(rows ? 3 : 0, rows ? 0 : 3);
+        auto empty = makeQrDecompose(allocator, zero);
+        disposeQr(allocator, empty);
+        assert(allocator.depth == 0);
+    }
+}
