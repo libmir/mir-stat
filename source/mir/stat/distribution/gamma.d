@@ -29,6 +29,23 @@ import mir.internal.utility: isFloatingPoint;
 import mir.bignum.fp: Fp;
 private import mir.stat.distribution.internal.fp_probability: fpProbabilityValid;
 
+private @safe pure nothrow @nogc
+T gammaPDFExp(T)(const T logDensity)
+{
+    import mir.math.common: exp;
+    import mir.math.constant: LN2;
+
+    // Older Windows UCRT exp implementations can skip the least subnormal.
+    // Below log(2 * tiny), let multiplication round the final density.
+    enum T cutoff = T((T.min_exp - T.mant_dig + 1) * LN2);
+    if (logDensity < cutoff)
+    {
+        const T root = exp(logDensity / 2);
+        return root * root;
+    }
+    return exp(logDensity);
+}
+
 /++
 Computes the gamma probability density function (PDF).
 
@@ -89,7 +106,7 @@ T gammaPDF(T)(const T x, const T shape, const T scale = 1)
 
     const T x_scale = x / scale;
     if (shape >= 32 && shape < T.infinity && fabs(x_scale - shape) < shape * T(0.5))
-        return exp(centeredGammaLPDF(shape, (x_scale - shape) / shape, log(scale)));
+        return gammaPDFExp(centeredGammaLPDF(shape, (x_scale - shape) / shape, log(scale)));
     const T decay = exp(-x_scale);
     const T density = decay * pow(x_scale, shape - 1) / cast(T) gamma(shape);
     // Keep the direct calculation when its intermediates retain precision.
@@ -102,7 +119,7 @@ T gammaPDF(T)(const T x, const T shape, const T scale = 1)
         return 0;
     // A subnormal x / scale may already have lost significant digits.
     const T logRatio = x_scale >= T.min_normal ? log(x_scale) : log(x) - log(scale);
-    return exp((shape - 1) * logRatio - x_scale - cast(T) logGamma(shape) - log(scale));
+    return gammaPDFExp((shape - 1) * logRatio - x_scale - cast(T) logGamma(shape) - log(scale));
 }
 
 /// ditto
@@ -131,7 +148,8 @@ T gammaPDF(T)(const T x, const size_t shape, const T scale = 1)
     {
         const real d = gammaIntegerDeviation(cast(real) x / scale, shape);
         if (fabs(d) < 0.5L)
-            return cast(T) exp(centeredGammaLPDF(cast(real) shape, d, log(cast(real) scale)));
+            return cast(T) gammaPDFExp(centeredGammaLPDF(
+                cast(real) shape, d, log(cast(real) scale)));
     }
     // Bound the O(shape) factorial calculation, including when the direct
     // result would be discarded. Large shapes use the logarithmic paths.
@@ -157,7 +175,7 @@ T gammaPDF(T)(const T x, const size_t shape, const T scale = 1)
     // the log-ratio when the division itself has lost significant digits.
     const real logRatio = x_scale >= T.min_normal
         ? log(cast(real) x_scale) : log(cast(real) x) - log(cast(real) scale);
-    return cast(T) exp((shape - 1) * logRatio - cast(real) x_scale
+    return cast(T) gammaPDFExp((shape - 1) * logRatio - cast(real) x_scale
         - logFactorial!real(shape - 1) - log(cast(real) scale));
 }
 
@@ -1336,6 +1354,35 @@ unittest
             exp(-z - log(smallScale)), 8 * T.epsilon * z, T(0)));
         assert(gammaPDF(T.infinity, T(2)) == 0);
     }}
+}
+
+// Round the final density across the first two subnormal steps.
+version(mir_stat_test)
+@safe pure nothrow @nogc
+unittest
+{
+    import std.meta: AliasSeq;
+    import mir.math.ieee: nextUp;
+
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        const T tiny = nextUp(T(0));
+        // For shape 2 and scale 2, the density is x/4 * exp(-x/2).
+        // Avoid inputs where x/4 is a rounding midpoint.
+        assert(gammaPDF(3 * tiny, T(2), T(2)) == tiny);
+        static foreach (shape; AliasSeq!(size_t(2), T(2)))
+        {
+            assert(gammaPDF(tiny, shape, T(2)) == 0);
+            assert(gammaPDF(4 * tiny, shape, T(2)) == tiny);
+            assert(gammaPDF(5 * tiny, shape, T(2)) == tiny);
+            assert(gammaPDF(7 * tiny, shape, T(2)) == 2 * tiny);
+        }
+    }}
+
+    // Both centered paths. At 384-bit precision, 4865^7783 * exp(-4865)
+    // divided by 7783! is 1.002967846324268 times the least double subnormal.
+    assert(gammaPDF(4865.0, size_t(7784)) == nextUp(0.0));
+    assert(gammaPDF(4865.0, 7784.0) == nextUp(0.0));
 }
 
 // Integer shapes must preserve representable densities when direct intermediates fail.
