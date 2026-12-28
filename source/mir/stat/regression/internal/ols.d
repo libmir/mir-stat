@@ -8,13 +8,15 @@ module mir.stat.regression.internal.ols;
 
 import mir.stat.regression.errors: RegressionStatus;
 import mir.stat.internal.linearAlgebra.types: Element, matrix, vector, asView;
+import mir.stat.internal.linearAlgebra.types: isObservationSelection, ObservationColumns;
 import mir.ndslice.slice: isSlice, sliced;
 import std.math: fabs, frexp, isFinite, ldexp;
 
 package(mir.stat.regression):
 
-enum compatibleOls(X, Y) = (vector!X || (isSlice!X && matrix!X)) &&
-    vector!Y && is(Element!X == Element!Y);
+enum compatibleOls(X, Y) = vector!Y &&
+    (((vector!X || (isSlice!X && matrix!X)) && is(Element!X == Element!Y)) ||
+     (isObservationSelection!X && is(Element!(ObservationColumns!X) == Element!Y)));
 
 // The input dimensions are always predictors by observations. A single
 // predictor may also be supplied as a vector.

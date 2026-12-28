@@ -9,7 +9,7 @@ module mir.stat.regression.ols;
 version(mir_stat_test) version = mir_stat_test_regression;
 version(mir_stat_test_blas) version = mir_stat_test_regression;
 
-import mir.stat.internal.linearAlgebra.types: Element;
+import mir.stat.internal.linearAlgebra.types: Element, isObservationSelection, observationColumns;
 import mir.stat.internal.linearAlgebra.allocation: Allocation;
 import mir.stat.regression.errors: RegressionStatus, RegressionResult;
 import mir.stat.regression.internal.ols: compatibleOls, OlsDimensions, validate, solve;
@@ -31,8 +31,11 @@ Params:
     intercept = Include a constant term by default. Use `Intercept.exclude`
         to omit it.
     x = Real matrix with predictors in rows and observations in columns.
-        A vector supplies a single predictor. Transpose an observations-by-predictors
-        matrix explicitly. A zero-row matrix fits a constant alone.
+        A vector supplies a single predictor. A zero-row matrix fits a
+        constant alone. A rectangular `byDim` or `alongDim` selection
+        supplies one observation per selected vector, in selection order.
+        For observations in rows, use `x.byDim!0` or `x.alongDim!1`.
+        Orientation is never inferred from the dimensions.
     y = Response vector with one entry per observation. Both inputs must
         have the same element type, `float`, `double` or `real`.
     tolerance = Relative rank tolerance, at least zero and below one.
@@ -186,7 +189,8 @@ private auto estimate(Allocation policy, Intercept intercept, A, X, Y)(
     T threshold;
     // Keep both descriptors (and any slice owners) stable across lazy
     // input evaluation. Validate the views that the solver actually reads.
-    auto predictors = x.toSlice;
+    static if (isObservationSelection!X) auto predictors = observationColumns(x);
+    else auto predictors = x.toSlice;
     auto response = y.toSlice;
     auto status = validate!constant(predictors, response, tolerance, dims, threshold);
     if (status != RegressionStatus.success) return Result(status);
@@ -490,7 +494,8 @@ RegressionStatus tryOrdinaryLeastSquaresCoefficientsWithWorkspace(
     import mir.ndslice.slice: toSlice;
     import mir.stat.regression.internal.ols: validateStorage;
     enum constant = intercept == Intercept.include;
-    auto predictors = x.toSlice;
+    static if (isObservationSelection!X) auto predictors = observationColumns(x);
+    else auto predictors = x.toSlice;
     auto response = y.toSlice;
     OlsDimensions dims;
     T threshold;
@@ -503,6 +508,52 @@ RegressionStatus tryOrdinaryLeastSquaresCoefficientsWithWorkspace(
 
 /// Short name for tryOrdinaryLeastSquaresCoefficientsWithWorkspace.
 alias tryOlsCoefficientsWithWorkspace = tryOrdinaryLeastSquaresCoefficientsWithWorkspace;
+
+/// Select observations in rows without copying or transposing the input.
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: byDim, alongDim;
+    import std.math: fabs;
+    const double[8] data = [0, 0, 1, 0, 0, 1, 1, 1];
+    const double[4] y = [2, 5, 1, 4];
+    auto rows = data[].sliced(4, 2);
+    auto beta = olsCoefficients(rows.byDim!0, y[]);
+    assert(beta == olsCoefficients(rows.alongDim!1, y[]));
+    assert(fabs(beta[0] - 2) < 1e-14 && fabs(beta[1] - 3) < 1e-14);
+    assert(fabs(beta[2] + 1) < 1e-14);
+}
+
+version(mir_stat_test_regression)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: byDim, alongDim, universal;
+    import mir.ndslice.dynamic: reversed;
+    alias S = RegressionStatus;
+    double[8] data = [0, 1, 0, 1, 0, 0, 1, 1];
+    const double[4] y = [2, 5, 1, 4];
+    auto x = data[].sliced(2, 4);
+    const observations = x.byDim!1;
+    auto expected = tryRcOlsCoefficients(observations, y[]);
+    assert(expected.status == S.success);
+    double[3] beta;
+    double[olsCoefficientsWorkspaceSize!double(2, 4)] work;
+    size_t[3] order;
+    auto status = tryOlsCoefficientsWithWorkspace(x.alongDim!0,
+        y[], beta[], work[], order[]);
+    assert(status == S.success && expected.value == beta[]);
+    status = tryOlsCoefficientsWithWorkspace(observations, y[], data[1 .. 4], work[], order[]);
+    assert(status == S.invalidStorage);
+    auto rev = tryRcOlsCoefficients(x.byDim!1.universal.reversed, y[].sliced.universal.reversed);
+    assert(rev.status == S.success);
+    import std.math: fabs;
+    foreach (i; 0 .. 3) assert(fabs(rev.value[i] - beta[i]) < 1e-14);
+    assert(tryRcOlsCoefficients(x.byDim!0, y[]).status == S.invalidDimensions);
+    static assert(!__traits(compiles, olsCoefficients(observations, [1f, 2f, 3f, 4f])));
+}
 
 /// Reuse stack storage across responses to the same predictor.
 version(mir_stat_test_regression)
