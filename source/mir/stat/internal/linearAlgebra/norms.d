@@ -1,0 +1,96 @@
+/++
+Scaled sums of squares for real vectors.
+License: $(HTTP www.apache.org/licenses/LICENSE-2.0, Apache-2.0)
+Copyright: 2026 Mir Stat Authors.
++/
+module mir.stat.internal.linearAlgebra.norms;
+
+version(mir_stat_test) version = mir_stat_test_linearAlgebra;
+version(mir_stat_test_blas) version = mir_stat_test_linearAlgebra;
+
+import mir.stat.internal.linearAlgebra.types: Element;
+import std.traits: isFloatingPoint;
+
+/++
+Accumulate squares in units of the largest absolute entry. Retain the two
+factors so the norm need not pass through a potentially unrepresentable
+sum of squares. NaN takes precedence over infinity in either order.
++/
+package(mir.stat) struct ScaledSquares(T) if (isFloatingPoint!T)
+{
+    private T scale = 0;
+    private T sum = 1;
+
+    void put(T value) @safe pure nothrow @nogc
+    {
+        import std.math: fabs;
+        const v = fabs(value);
+        if (v != v)
+            scale = T.nan;
+        else if (v > scale)
+        {
+            const ratio = scale / v;
+            sum = 1 + sum * ratio * ratio;
+            scale = v;
+        }
+        else if (v != 0 && v != T.infinity)
+        {
+            const ratio = v / scale;
+            sum += ratio * ratio;
+        }
+    }
+
+    T norm() const @safe pure nothrow @nogc
+    {
+        import std.math: sqrt;
+        return scale * sqrt(sum);
+    }
+
+    T squaredNorm() const @safe pure nothrow @nogc
+    {
+        return scale * (scale * sum);
+    }
+}
+
+/// Compute a norm or squared norm without first squaring the largest entry.
+package(mir.stat) Element!W scaledNorm(bool squared, W)(scope W work)
+{
+    ScaledSquares!(Element!W) squares;
+    foreach (i; 0 .. work.length)
+    {
+        squares.put(work[i]);
+        if (squares.scale != squares.scale) return Element!W.nan;
+    }
+    static if (squared) return squares.squaredNorm;
+    else return squares.norm;
+}
+
+version(mir_stat_test_linearAlgebra)
+@safe pure nothrow @nogc unittest
+{
+    import std.meta: AliasSeq;
+    import std.math: isNaN;
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        T[3] data = [3, 0, -4];
+        assert(scaledNorm!false(data[]) == 5);
+        assert(scaledNorm!true(data[]) == 25);
+        assert(scaledNorm!false(data[0 .. 0]) == 0);
+        assert(scaledNorm!true(data[1 .. 2]) == 0);
+        foreach (unit; [T.min_normal, T.max / 8])
+        {
+            data[0] = 3 * unit;
+            data[2] = -4 * unit;
+            assert(scaledNorm!false(data[]) == 5 * unit);
+        }
+        data[0] = T.infinity;
+        data[1] = -T.infinity;
+        data[2] = 1;
+        assert(scaledNorm!false(data[]) == T.infinity);
+        data[2] = T.nan;
+        assert(isNaN(scaledNorm!true(data[])));
+        data[0] = T.nan;
+        data[2] = 1;
+        assert(isNaN(scaledNorm!false(data[])));
+    }}
+}

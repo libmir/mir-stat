@@ -17,6 +17,7 @@ import mir.stat.internal.linearAlgebra.quadratic: quadraticForm, quadraticFormWi
 import mir.math.sum: Summation;
 import mir.stat.internal.linearAlgebra.views: symmetricView;
 import mir.stat.internal.linearAlgebra.allocation;
+import mir.stat.internal.linearAlgebra.norms: scaledNorm;
 import mir.stat.internal.linearAlgebra.types: asView, Element, vector, matrix, compatible;
 
 /// Reuse a covariance factor, a precision matrix, or a precision factor.
@@ -557,36 +558,6 @@ package(mir.stat) Element!X prepared(bool squared, CovarianceRepresentation form
         }
 
     }
-}
-
-/// Compute the norm or squared norm using a scaled sum of squares, propagating NaNs and infinities.
-private Element!W scaledNorm(bool squared, W)(W work)
-{
-    import std.math: fabs, sqrt;
-    alias T = Element!W;
-    T scale = 0, sum = 1;
-    bool infinite;
-    foreach (i; 0 .. work.length)
-    {
-        auto v = fabs(work[i]);
-        if (v != v) return T.nan;
-        if (v == T.infinity) { infinite = true; continue; }
-        if (v == 0) continue;
-        if (v > scale)
-        {
-            auto ratio = scale / v;
-            sum = 1 + sum * ratio * ratio;
-            scale = v;
-        }
-        else
-        {
-            auto ratio = v / scale;
-            sum += ratio * ratio;
-        }
-    }
-    if (infinite) return T.infinity;
-    static if (squared) return scale * (scale * sum);
-    else return scale * sqrt(sum);
 }
 
 version(mir_stat_test_distance)

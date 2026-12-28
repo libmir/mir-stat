@@ -154,6 +154,7 @@ version(mir_stat_test_blas) version = mir_stat_test_linearAlgebra;
 /// Public structural policies shared with the distance API.
 public import mir.stat.internal.linearAlgebra.types: TrianglePolicy, DiagonalPolicy;
 package(mir.stat) import mir.stat.internal.linearAlgebra.products;
+package(mir.stat) import mir.stat.internal.linearAlgebra.norms;
 package(mir.stat) import mir.stat.internal.linearAlgebra.crossproducts;
 package(mir.stat) import mir.stat.internal.linearAlgebra.views;
 package(mir.stat) import mir.stat.internal.linearAlgebra.quadratic;

@@ -21,6 +21,7 @@ sources_list = [
     'mir/stat/internal/linearAlgebra/types',
     'mir/stat/internal/linearAlgebra/backend',
     'mir/stat/internal/linearAlgebra/allocation',
+    'mir/stat/internal/linearAlgebra/norms',
     'mir/stat/internal/linearAlgebra/products',
     'mir/stat/internal/linearAlgebra/crossproducts',
     'mir/stat/internal/linearAlgebra/views',
