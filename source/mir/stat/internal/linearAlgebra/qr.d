@@ -371,3 +371,145 @@ version(mir_stat_test_qr)
         assert(order[0] == 0 && order[1] == 1 && order[2] == 2);
     }}
 }
+
+// Extend an approximate right singular vector of the previous R transpose.
+// Restricted to [old direction, new coordinate], the enlarged operator is
+// [sigma, 0; dot, diagonal]. A plane rotation gives the new direction.
+private T extendEstimate(bool largest, T, R)(scope R r, size_t j, T scale,
+    T sigma, scope T[] direction)
+{
+    import mir.math.sum: Summation, Summator;
+    import std.math: fabs, hypot, sqrt;
+    import std.algorithm.comparison: max;
+
+    Summator!(T, Summation.kbn) sum;
+    foreach (i; 0 .. j)
+        sum.put(direction[i] * (r[i, j] / scale));
+    const dot = sum.sum;
+    const diagonal = r[j, j] / scale;
+    const unit = max(sigma, fabs(dot), fabs(diagonal));
+    if (unit == 0) return 0;
+    const s = sigma / unit;
+    const d = diagonal / unit;
+    const a = dot / unit;
+    const high = (hypot(s + d, a) + hypot(s - d, a)) / 2;
+
+    // Use the larger component as the denominator to avoid cancellation.
+    const delta = (s - d) * (s + d) + a * a;
+    const off = 2 * a * d;
+    const divisor = fabs(delta) + hypot(delta, off);
+    const tangent = divisor == 0 ? T(0) : off / divisor;
+    const cosine = 1 / sqrt(1 + tangent * tangent);
+    const sine = tangent * cosine;
+    const first = delta >= 0 ? cosine : sine;
+    const last = delta >= 0 ? sine : cosine;
+    foreach (i; 0 .. j)
+        direction[i] *= largest ? first : -last;
+    direction[j] = largest ? last : first;
+
+    static if (largest) return unit * high;
+    // The product of the singular values is the absolute determinant.
+    else return min(sigma, fabs(diagonal)) * (max(s, fabs(d)) / high);
+}
+
+/// Number of floating-point scratch elements for a rank estimate.
+package(mir.stat) size_t qrRankWorkspaceLength(size_t rows, size_t columns)
+    @safe pure nothrow @nogc
+{
+    const k = min(rows, columns);
+    return k > size_t.max / 2 ? size_t.max : 2 * k;
+}
+
+/++
+Estimate the largest leading triangular block whose estimated reciprocal
+condition number exceeds tolerance. Intended for pivoted factors. An
+unpivoted or fixed deficient prefix can hide later independent columns.
+This is an incremental estimate, not a singular value decomposition.
+Pass a relative tolerance in [0, 1) and disjoint scratch of at least
+qrRankWorkspaceLength(m,n) elements. Zero tests only the stored diagonal.
++/
+package(mir.stat) size_t qrRank(A, W, P, T)(scope ref const QrFactor!(A, W, P) factor,
+    T tolerance, scope T[] work)
+    if (is(T == Element!A))
+{
+    import std.math: fabs;
+    import std.algorithm.comparison: max;
+    auto r = factor.data.lightScope;
+    const k = factor.weights.length;
+    assert(tolerance >= 0 && tolerance < 1);
+    assert(work.length >= qrRankWorkspaceLength(r.length!0, r.length!1));
+    if (!k || !r[0, 0]) return 0;
+    auto low = work[0 .. k];
+    auto high = work[k .. k * 2];
+    low[0] = high[0] = 1;
+    T smallest = 1, largest = 1, scale = fabs(r[0, 0]);
+    foreach (j; 1 .. k)
+    {
+        if (!r[j, j]) return j;
+        if (tolerance == 0) continue;
+        const previous = scale;
+        foreach (i; 0 .. j + 1) scale = max(scale, fabs(r[i, j]));
+        const ratio = previous / scale;
+        smallest = extendEstimate!false(r, j, scale, smallest * ratio, low);
+        largest = extendEstimate!true(r, j, scale, largest * ratio, high);
+        if (!(smallest / largest > tolerance)) return j;
+    }
+    return k;
+}
+
+version(mir_stat_test_qr)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+    import std.meta: AliasSeq;
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        T[4] data, work;
+        T[2] tau;
+        size_t[2] order;
+        auto factor = qrStorage(data[].sliced(2, 2), tau[].sliced, order[].sliced);
+        foreach (scale; [T(1), T.min_normal * 16, T.max / 4])
+        {
+            // [1, 1; 0, 1] has reciprocal condition (3 - sqrt(5))/2.
+            data[0] = data[1] = data[3] = scale;
+            data[2] = 0;
+            assert(tryQrDecomposeInPlace(factor, 1) == 0);
+            assert(qrRank(factor, T(0.38), work[]) == 2);
+            assert(qrRank(factor, T(0.39), work[]) == 1);
+            data[3] = scale * T.epsilon;
+            assert(tryQrDecomposeInPlace(factor) == 0);
+            assert(qrRank(factor, T(8 * T.epsilon), work[]) == 1);
+            assert(qrRank(factor, T(0), work[]) == 2);
+            data[0] = data[1] = scale;
+            data[2] = data[3] = 0;
+            assert(tryQrDecomposeInPlace(factor) == 0);
+            assert(qrRank(factor, T(0), work[]) == 1);
+        }
+        data[] = 0;
+        assert(tryQrDecomposeInPlace(factor) == 0);
+        assert(qrRank(factor, T(0), work[]) == 0);
+    }}
+    assert(qrRankWorkspaceLength(3, 2) == 4);
+    assert(qrRankWorkspaceLength(size_t.max, size_t.max) == size_t.max);
+}
+
+/// A dependent combination survives until the third pivot. Keep the
+/// independent columns even after scaling the whole design.
+version(mir_stat_test_qr)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+    const double[12] input = [1, 0, 1, 0, 1, 2, 1, 1, 3, 1, -1, -1];
+    double[12] data;
+    double[3] tau;
+    double[6] work;
+    size_t[3] order;
+    auto f = qrStorage(data[].sliced(4, 3), tau[].sliced, order[].sliced);
+    foreach (scale; [1e-290, 1.0, 1e290])
+    {
+        foreach (i; 0 .. data.length) data[i] = input[i] * scale;
+        assert(tryQrDecomposeInPlace(f) == 0);
+        assert(order[0] == 2);
+        assert(qrRank(f, 1e-12, work[]) == 2);
+    }
+}
