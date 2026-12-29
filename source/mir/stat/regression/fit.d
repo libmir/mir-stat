@@ -158,6 +158,177 @@ struct OlsFit(T, OlsStorage retention = OlsStorage.standard, Allocation allocati
         }
     }
 
+    /++
+    Predict responses for new observations, returning a GC-owned vector.
+    Use the training orientation, or pass a rectangular selection of
+    observations. A vector represents observations of a single predictor.
+    Supply predictor rows in the original order without an intercept row.
+    Constant-only models use only the observation count.
+
+    Throws: RegressionException for incompatible dimensions, nonfinite
+        predictors or numerical failure. Input exceptions propagate.
+    +/
+    auto predict(X)(scope auto ref X x) const scope
+        if (compatibleOls!(X, T[]))
+    {
+        return tryPredict(x).orThrow();
+    }
+
+    /// Checked prediction with GC-owned results.
+    auto tryPredict(X)(scope auto ref X x) const scope
+        if (compatibleOls!(X, T[]))
+    {
+        int unused;
+        return allocatePrediction!(Allocation.gc)(unused, x);
+    }
+
+    /// Predict into independently owned reference-counted storage.
+    auto rcPredict(X)(scope auto ref X x) const scope
+        if (compatibleOls!(X, T[]))
+    {
+        return tryRcPredict(x).orThrow();
+    }
+
+    /// Checked reference-counted prediction.
+    auto tryRcPredict(X)(scope auto ref X x) const scope
+        if (compatibleOls!(X, T[]))
+    {
+        int unused;
+        return allocatePrediction!(Allocation.rc)(unused, x);
+    }
+
+    /// Predict with a custom allocator. Dispose the nonempty result's field once.
+    auto makePredict(A, X)(auto ref A allocator, scope auto ref X x) const scope
+        if (compatibleOls!(X, T[]))
+    {
+        return tryMakePredict(allocator, x).orThrow();
+    }
+
+    /// Checked custom prediction. Allocator and input exceptions propagate.
+    auto tryMakePredict(A, X)(auto ref A allocator, scope auto ref X x) const scope
+        if (compatibleOls!(X, T[]))
+    {
+        return allocatePrediction!(Allocation.custom)(allocator, x);
+    }
+
+    /++
+    Predict into caller-owned storage. Supply one output and at least one
+    scratch element per new observation. Both used ranges must be disjoint
+    from each other, the model and all inputs, including any storage hidden
+    by computed inputs. The output changes only on success.
+    +/
+    void predictWithWorkspace(X)(scope auto ref X x, scope T[] output, scope T[] work) const scope
+        if (compatibleOls!(X, T[]))
+    {
+        tryPredictWithWorkspace(x, output, work).orThrow();
+    }
+
+    /// Checked prediction without allocation for ordinary arrays.
+    RegressionStatus tryPredictWithWorkspace(X)(scope auto ref X x,
+        scope T[] output, scope T[] work) const scope
+        if (compatibleOls!(X, T[]))
+    {
+        import mir.ndslice.slice: toSlice;
+        import mir.stat.regression.internal.ols: validatePrediction;
+        // A conversion or iterator may replace the caller's model.
+        scope auto snapshot = this;
+        static if (isObservationSelection!X) auto input = observationColumns(x);
+        else auto input = x.toSlice;
+        size_t n;
+        auto status = snapshot.predictionShape(input, n);
+        if (status != RegressionStatus.success) return status;
+        if (output.length != n) return RegressionStatus.invalidStorage;
+        if (work.length < n) return RegressionStatus.insufficientWorkspace;
+        if (!n) return RegressionStatus.success;
+        status = validatePrediction(input, snapshot.values.lightScope.field, snapshot.order.lightScope.field,
+            output, work[0 .. n]);
+        if (status != RegressionStatus.success) return status;
+        status = snapshot.project(input, work[0 .. n]);
+        if (status == RegressionStatus.success) output[] = work[0 .. n];
+        return status;
+    }
+
+    private auto allocatePrediction(Allocation policy, A, X)(ref A allocator, scope ref X x) const scope
+    {
+        import mir.ndslice.slice: toSlice;
+        alias Result = RegressionResult!(AllocatedSlice!(policy, T, 1));
+        scope auto snapshot = this;
+        static if (isObservationSelection!X) auto input = observationColumns(x);
+        else auto input = x.toSlice;
+        size_t n;
+        auto status = snapshot.predictionShape(input, n);
+        if (status != RegressionStatus.success || !n) return Result(status);
+        auto output = regressionBuffer!(policy, T)(allocator, n, RegressionStatus.insufficientStorage, status);
+        if (status != RegressionStatus.success) return Result(status);
+        static if (policy == Allocation.custom) bool transferred;
+        scope(exit) static if (policy == Allocation.custom)
+        {
+            import std.experimental.allocator: dispose;
+            if (!transferred) allocator.dispose(output.field);
+        }
+        static if (policy == Allocation.custom)
+        {
+            import mir.stat.regression.internal.ols: validatePrediction;
+            status = validatePrediction(input, snapshot.values.lightScope.field, snapshot.order.lightScope.field,
+                output.field);
+            if (status != RegressionStatus.success) return Result(status);
+        }
+        status = snapshot.project(input, output.lightScope.field);
+        if (status != RegressionStatus.success) return Result(status);
+        static if (policy == Allocation.custom) transferred = true;
+        return Result(status, output);
+    }
+
+    private RegressionStatus predictionShape(X)(scope ref X x, out size_t n) const scope
+    {
+        if (!rank) return RegressionStatus.uninitialized;
+        static if (X.N == 1)
+        {
+            n = x.length;
+            enum p = 1;
+        }
+        else
+        {
+            n = x.length!1;
+            const p = x.length!0;
+        }
+        if ((predictors && p != predictors) || n > size_t.max / T.sizeof)
+            return RegressionStatus.invalidDimensions;
+        return RegressionStatus.success;
+    }
+
+    private RegressionStatus project(X)(scope ref X x, scope T[] output) const scope
+    {
+        import mir.stat.regression.internal.fit: PredictionSum;
+        import std.math: isFinite;
+        static if (is(T == float)) alias F = double;
+        else alias F = T;
+        const k = rank;
+        auto data = values.lightScope.field;
+        // Work around the training origin to avoid cancellation between
+        // the original intercept and a large common predictor offset.
+        foreach (i; 0 .. output.length)
+        {
+            PredictionSum!F sum;
+            if (hasIntercept)
+            {
+                sum.put(state.responseOrigin, 0, state.responseUnit, 1);
+                sum.put(data[k], 0, 1, 1);
+            }
+            foreach (j; size_t(hasIntercept) .. k)
+            {
+                static if (X.N == 1) const v = x[i];
+                else const v = x[j - hasIntercept, i];
+                if (!isFinite(v)) return RegressionStatus.nonfiniteInput;
+                sum.put(v, data[2*k + j], data[3*k + j], data[k + j]);
+            }
+            const value = cast(T) sum.value(state.responseUnit);
+            if (!isFinite(value)) return RegressionStatus.numericalFailure;
+            output[i] = value;
+        }
+        return RegressionStatus.success;
+    }
+
     /// Sum of squared residuals.
     @property T residualSumOfSquares() const { return state.residual.squared; }
     /// Sum of squared fitted deviations from the mean, or zero baseline without a constant.
@@ -701,6 +872,17 @@ version(mir_stat_test_regression)
         assert(0);
     }
     catch (Exception e) assert(e is failure && !stack.live);
+    auto owner = ols(x[], y[]);
+    try
+    {
+        cast(void) owner.tryMakePredict(stack, x[].sliced.map!fail);
+        assert(0);
+    }
+    catch (Exception e) assert(e is failure && !stack.live);
+    stack.stop = 0;
+    stack.failure = null;
+    assert(owner.tryMakePredict(stack, x[]).status == S.insufficientStorage);
+    stack.stop = 3;
     x[] = 1;
     assert(tryMakeOls(stack, x[], y[]).status == S.rankDeficient && !stack.live);
     assert(tryRcOls(x[], y[]).status == S.rankDeficient);
@@ -846,4 +1028,156 @@ version(mir_stat_test_regression)
     assert(failed.status == S.numericalFailure && data == saved && order[0] == pivot);
     assert(first.value.response[3] == 4);
     assert(tryRcOls!(spec, OlsStorage.compact)(x[], y[]).status == S.success);
+}
+
+/// Predict from compact storage with predictors in rows.
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    import std.math: fabs;
+    const double[8] x = [0, 1, 0, 1, 0, 0, 1, 1];
+    const double[4] y = [2, 5, 1, 4];
+    auto fit = ols!(OlsStorage.compact)(x[].sliced(2, 4), y[]);
+    const double[4] newX = [2, 3, 1, 0];
+    auto predictions = fit.predict(newX[].sliced(2, 2));
+    assert(fabs(predictions[0] - 7) < 1e-13);
+    assert(fabs(predictions[1] - 11) < 1e-13);
+}
+
+version(mir_stat_test_regression)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: byDim, map;
+    import std.math: fabs;
+    alias S = RegressionStatus;
+    enum sizes = olsWorkspaceSize!double(1, 3);
+    double[sizes.result] data;
+    double[sizes.work] work;
+    size_t[sizes.order] order;
+    double[3] x = [1e12, 1e12 + 1, 1e12 + 2], y = [1, 4, 7];
+    auto checked = tryOlsWithWorkspace(x[], y[], data[], work[], order[]);
+    assert(checked.status == S.success);
+    auto fit = checked.value;
+    double[3] prediction;
+    auto status = fit.tryPredictWithWorkspace(x[].sliced.map!"a + 1",
+        prediction[], work[]);
+    assert(status == S.success);
+    foreach (i; 0 .. 3) assert(fabs(prediction[i] - (4 + 3*i)) < 1e-13);
+    auto expected = fit.tryRcPredict(x[].sliced(3, 1).byDim!0);
+    assert(expected.status == S.success && fabs(expected.value[1] - 4) < 1e-13);
+    assert(fit.tryPredictWithWorkspace(x[], prediction[], work[0 .. 2]) == S.insufficientWorkspace);
+    assert(fit.tryPredictWithWorkspace(x[], prediction[0 .. 2], work[]) == S.invalidStorage);
+    assert(fit.tryPredictWithWorkspace(x[], prediction[], prediction[]) == S.invalidStorage);
+    assert(fit.tryPredictWithWorkspace(x[], x[], work[]) == S.invalidStorage);
+    assert(fit.tryPredictWithWorkspace(x[], prediction[], data[]) == S.invalidStorage);
+    assert(fit.tryPredictWithWorkspace(x[], data[0 .. 3], work[]) == S.invalidStorage);
+    assert(fit.tryPredictWithWorkspace(x[0 .. 0], prediction[0 .. 0], work[]) == S.success);
+    prediction[] = 42;
+    x[2] = double.nan;
+    assert(fit.tryPredictWithWorkspace(x[], prediction[], work[]) == S.nonfiniteInput);
+    assert(prediction[0] == 42 && prediction[2] == 42);
+    x[2] = double.max;
+    assert(fit.tryPredictWithWorkspace(x[], prediction[], work[]) == S.numericalFailure);
+    assert(prediction[0] == 42 && prediction[2] == 42);
+    OlsFit!double empty;
+    assert(empty.tryRcPredict(x[]).status == S.uninitialized);
+}
+
+version(mir_stat_test_regression)
+@system unittest
+{
+    import mir.ndslice.slice: sliced;
+    import std.experimental.allocator: dispose;
+    import std.experimental.allocator.mallocator: Mallocator;
+    import std.math: fabs;
+    import mir.stat.regression.errors: RegressionException;
+    import std.exception: assertThrown;
+    alias S = RegressionStatus;
+    double[3] x = [1, 2, 3], y = [2, 4, 6];
+    auto fit = rcOls!"~ . - 1"(x[], y[]);
+    double[3] outp, scratch;
+    fit.predictWithWorkspace(x[], outp[], scratch[]);
+    auto custom = fit.makePredict(Mallocator.instance, x[]);
+    scope(exit) Mallocator.instance.dispose(custom.field);
+    assert(custom == outp[] && fit.rcPredict(x[]) == custom);
+    assert(fabs(outp[2] - 6) < 1e-14);
+    assertThrown!RegressionException(fit.predict(x[].sliced(3, 1)));
+    auto empty = fit.tryPredict(x[0 .. 0]);
+    assert(empty.status == S.success && !empty.value.length);
+    auto mean = ols!"~ 1"(x[], y[]);
+    assert(fabs(mean.predict(x[])[0] - 4) < 1e-14);
+    x[1] = double.nan;
+    assert(fit.tryMakePredict(Mallocator.instance, x[]).status == S.nonfiniteInput);
+}
+
+version(mir_stat_test_regression)
+@safe unittest
+{
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: map, universal;
+    import mir.ndslice.dynamic: reversed;
+    import std.math: fabs;
+    size_t reads;
+    double read(double x) @safe { ++reads; return x; }
+    double[6] data = [1, 2, 3, 0, 1, 0];
+    double[3] y = [2, 9, 6];
+    const fit = ols!(OlsStorage.comprehensive)(data[].sliced(2, 3).map!read, y[].sliced.map!read);
+    assert(reads == 9);
+    auto predicted = fit.predict(fit.design.universal.reversed!1.map!read);
+    assert(reads == 15);
+    foreach (i; 0 .. 3) assert(fabs(predicted[i] - y[2 - i]) < 1e-13);
+    double[3] output = [42, 42, 42], work;
+    auto failure = new Exception("prediction failed");
+    double fail(double v) @safe { if (v == 3) throw failure; return v; }
+    try
+    {
+        cast(void) fit.tryPredictWithWorkspace(fit.design.map!fail, output[], work[]);
+        assert(0);
+    }
+    catch (Exception e) assert(e is failure && output[0] == 42 && output[2] == 42);
+}
+
+version(mir_stat_test_regression)
+@safe unittest
+{
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: map;
+    import std.math: fabs;
+    double[3] x = [0, 1, 2], y = [1, 4, 7], output, work;
+    auto model = rcOls(x[], y[]);
+    double replace(double value) @safe
+    {
+        model = typeof(model).init;
+        return value;
+    }
+    auto predictions = model.predict(x[].sliced.map!replace);
+    assert(!model.rank);
+    foreach (i; 0 .. 3) assert(fabs(predictions[i] - y[i]) < 1e-13);
+    model = rcOls(x[], y[]);
+    model.predictWithWorkspace(x[].sliced(1, 3).map!replace, output[], work[]);
+    assert(!model.rank && output[] == predictions);
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import std.math: fabs, ldexp;
+    import mir.ndslice.slice: sliced;
+    const m = double.max / 16;
+    double[3] x = [2, 2.5, 3], y = [5*m, 10*m, 15*m];
+    double[1] at = [0];
+    assert(fabs(ols(x[], y[]).predict(at[])[0] / m + 15) < 1e-13);
+    double[3] large = [8*m, 10*m, 12*m], small = [1, 1.25, 1.5];
+    at[0] = -double.max;
+    assert(fabs(ols(large[], small[]).predict(at[])[0] + 2) < 1e-13);
+    double[2] slopes = [2, -2], point = [double.max, double.max];
+    double[4] identity = [1, 0, 0, 1];
+    auto fit = ols!(Intercept.exclude)(identity[].sliced(2, 2), slopes[]);
+    assert(fit.predict(point[].sliced(2, 1))[0] == 0);
+    double[1] big = [ldexp(1.0, 1022)], tiny = [ldexp(3.0, -54)];
+    auto sub = ols!(Intercept.exclude)(big[], tiny[]);
+    assert(sub.predict(big[])[0] == tiny[0]);
 }

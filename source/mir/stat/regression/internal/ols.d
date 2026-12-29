@@ -83,7 +83,7 @@ private ByteRange bytes(T)(scope T[] buffer) @safe pure nothrow @nogc
 // A negative stride puts the lowest address at the last logical index.
 // For disjoint spans the check takes constant time. Resolve any ambiguous
 // overlap element by element so padding between rows is usable as storage.
-private bool overlapsInput(A)(scope ref A input, ByteRange[3] buffers)
+private bool overlapsInput(A, size_t N)(scope ref A input, ByteRange[N] buffers)
 {
     import std.traits: isPointer;
     auto view = input.lightScope;
@@ -122,6 +122,24 @@ private bool overlapsInput(A)(scope ref A input, ByteRange[3] buffers)
     // Computed iterators can hide their inputs. Evaluating them here would
     // violate single evaluation and still wouldn't prove disjointness.
     return false;
+}
+
+// Empty predictions return before constructing any byte ranges.
+RegressionStatus validatePrediction(X, T)(scope ref X x, scope const(T)[] values,
+    scope const(size_t)[] order, scope T[] output, scope T[] scratch = null)
+{
+    const data = bytes(values);
+    const indices = bytes(order);
+    auto result = bytes(output);
+    if (result.overlaps(data) || result.overlaps(indices)) return RegressionStatus.invalidStorage;
+    if (scratch.length)
+    {
+        auto work = bytes(scratch);
+        if (work.overlaps(result) || work.overlaps(data) || work.overlaps(indices) ||
+            overlapsInput(x, [result, work])) return RegressionStatus.invalidStorage;
+    }
+    else if (overlapsInput(x, [result])) return RegressionStatus.invalidStorage;
+    return RegressionStatus.success;
 }
 
 RegressionStatus validateStorage(X, Y, T)(scope ref X x, scope ref Y y,
@@ -197,6 +215,17 @@ private RegressionStatus prepare(bool intercept, bool response, V, T)(scope V in
     else if (unit != 1 || origin != 0)
         foreach (ref value; dest) value = (value - origin) / unit;
     return RegressionStatus.success;
+}
+
+// Preserve exact zero and avoid runtimes that truncate ldexp underflow.
+// Let a final multiplication round the subnormal result instead.
+T restoreScale(T)(T value, int shift) @safe pure nothrow @nogc
+{
+    if (!value) return value;
+    const result = ldexp(value, shift);
+    if (shift < 0 && fabs(result) <= T.min_normal)
+        return ldexp(value, shift - (T.min_exp - 1)) * T.min_normal;
+    return result;
 }
 
 private int exponentOf(T)(T unit)
@@ -284,14 +313,13 @@ RegressionStatus solve(bool intercept, X, Y, T, Capture = typeof(null))(scope au
         // Avoid ldexp(0, largeExponent) on affected LDC runtimes.
         if (!beta[j]) continue;
         static if (intercept) constant.put(-(F(origins[j]) / units[j]) * beta[j]);
-        const slope = ldexp(beta[j], yExponent - exponentOf(units[j]));
+        const slope = restoreScale(beta[j], yExponent - exponentOf(units[j]));
         if (!isFinite(slope) || !slope) return RegressionStatus.numericalFailure;
         beta[j] = slope;
     }
     static if (intercept)
     {
-        const offset = constant.sum;
-        beta[0] = cast(T)(offset ? ldexp(offset, yExponent) : offset);
+        beta[0] = cast(T) restoreScale(constant.sum, yExponent);
         if (!isFinite(beta[0])) return RegressionStatus.numericalFailure;
     }
     static if (fitting)

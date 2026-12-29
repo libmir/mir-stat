@@ -5,7 +5,7 @@ Copyright: 2026 Mir Stat Authors.
 +/
 module mir.stat.regression.internal.fit;
 
-import mir.stat.regression.internal.ols: OlsDimensions;
+import mir.stat.regression.internal.ols: OlsDimensions, restoreScale;
 import mir.stat.regression.errors: RegressionStatus;
 import std.math: fabs, frexp, isFinite, ldexp, sqrt;
 
@@ -17,16 +17,6 @@ struct OlsNorm(T)
 {
     T fraction = 0;
     int exponent;
-
-    // Some ldexp implementations truncate a result below the normal
-    // range. Let the last multiplication round to a subnormal instead.
-    private static T restore(T value, int shift) @safe pure nothrow @nogc
-    {
-        // Allow for the divisor in a mean square to be as large as size_t.
-        if (shift < T.min_exp + 2 + 8 * int(size_t.sizeof))
-            return ldexp(value, shift - (T.min_exp - 1)) * T.min_normal;
-        return ldexp(value, shift);
-    }
 
     static OlsNorm from(scope const(T)[] values, T unit) @safe pure nothrow @nogc
     {
@@ -55,15 +45,15 @@ struct OlsNorm(T)
 
     T squared() const @safe pure nothrow @nogc
     {
-        return fraction ? restore(fraction * fraction, 2 * exponent) : 0;
+        return restoreScale(fraction * fraction, 2 * exponent);
     }
 
     T residualScale(size_t df, bool variance) const @safe pure nothrow @nogc
     {
         if (!df) return T.nan;
         if (!fraction) return 0;
-        return variance ? restore(fraction * fraction / df, 2 * exponent)
-                        : restore(fraction / sqrt(T(df)), exponent);
+        return variance ? restoreScale(fraction * fraction / df, 2 * exponent)
+                        : restoreScale(fraction / sqrt(T(df)), exponent);
     }
 
     // Add in common units before rounding either square to a subnormal.
@@ -75,8 +65,62 @@ struct OlsNorm(T)
         const a = ldexp(fraction, exponent - e);
         const b = ldexp(other.fraction, other.exponent - e);
         const sum = a * a + b * b;
-        return ratio ? restore(fraction * fraction / sum, 2 * (exponent - e))
-                     : restore(sum, 2 * e);
+        return ratio ? restoreScale(fraction * fraction / sum, 2 * (exponent - e))
+                     : restoreScale(sum, 2 * e);
+    }
+}
+
+// Dot product in transformed response units. The usual path is a
+// compensated sum. Split extreme products into fraction and exponent
+// before multiplying, keeping enough headroom for a size_t count of terms.
+struct PredictionSum(F)
+{
+    import mir.math.sum: Summator, Summation;
+    private Summator!(F, Summation.kbn) sum;
+    private int shift;
+
+    void put(F x, F origin, F divisor, F coefficient) @safe pure nothrow @nogc
+    {
+        if (!coefficient || x == origin) return;
+        F difference = x - origin;
+        const normalized = difference / divisor;
+        const term = normalized * coefficient;
+        enum headroom = F.max / (2.0L ^^ (8 * size_t.sizeof + 1));
+        if (!shift && fabs(normalized) >= F.min_normal &&
+            fabs(term) >= F.min_normal && fabs(term) < headroom)
+        {
+            sum.put(term);
+            return;
+        }
+
+        int extra;
+        if (!isFinite(difference))
+        {
+            difference = x / 2 - origin / 2;
+            extra = 1;
+        }
+        int a, b, c;
+        const product = frexp(difference, a) * frexp(coefficient, b);
+        frexp(divisor, c);
+        const power = a + b - (c - 1) + extra;
+        if (power - shift >= F.max_exp - 8 * int(size_t.sizeof) - 1 ||
+            (power - shift <= F.min_exp && !sum.sum))
+        {
+            const old = sum.sum;
+            sum = typeof(sum).init;
+            if (old) sum.put(ldexp(old, shift - power));
+            shift = power;
+        }
+        sum.put(ldexp(product, power - shift));
+    }
+
+    F value(F unit) @safe pure nothrow @nogc
+    {
+        const total = sum.sum;
+        if (!total) return total;
+        int exponent;
+        frexp(unit, exponent);
+        return restoreScale(total, shift + exponent - 1);
     }
 }
 
