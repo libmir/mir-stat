@@ -464,6 +464,7 @@ version(mir_stat_test)
 {
     import mir.ndslice.slice: sliced;
     import std.meta: AliasSeq;
+    alias IntegerScales = int[2];
     foreach (T; AliasSeq!(float, double, real))
     {
         // Select each vector from a separate column of the same matrix.
@@ -471,7 +472,7 @@ version(mir_stat_test)
         auto rows = data[].sliced(2, 3);
         auto point = rows[0 .. 2, 0], mean = rows[0 .. 2, 1], stdDev = rows[0 .. 2, 2];
         static assert(!__traits(compiles, bivariateNormalLPDF(rows, mean, stdDev, 0)));
-        static assert(!__traits(compiles, bivariateNormalPDF(point, mean, int[2].init, 0)));
+        static assert(!__traits(compiles, bivariateNormalPDF(point, mean, IntegerScales.init, 0)));
         const rho = T(-0.5);
         const expected = bivariateStandardNormalLPDF(T(2), T(-1), rho) - log(T(6));
         const actual = bivariateNormalLPDF(point, mean, stdDev, rho);
