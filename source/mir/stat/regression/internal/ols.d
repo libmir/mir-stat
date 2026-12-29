@@ -143,7 +143,7 @@ RegressionStatus validateStorage(X, Y, T)(scope ref X x, scope ref Y y,
 // subtraction is exact. Shifting is valid only for models with an intercept.
 // A power-of-two divisor puts columns in comparable units for rank testing.
 private RegressionStatus prepare(bool intercept, bool response, V, T)(scope V input, scope T[] dest,
-    out T origin, out T unit)
+    out T origin, out T unit, scope T[] original = null)
 {
     import std.algorithm.comparison: min, max;
     T lo = T.infinity, hi = -T.infinity;
@@ -157,6 +157,7 @@ private RegressionStatus prepare(bool intercept, bool response, V, T)(scope V in
         hi = max(hi, value);
         static if (response) if (value) smallest = min(smallest, fabs(value));
     }
+    if (original.length) original[] = dest[];
     origin = 0;
     static if (intercept)
     {
@@ -201,9 +202,10 @@ private int exponentOf(T)(T unit)
 
 // The first column, when present, is fixed during pivoting. The QR solve
 // restores predictor order before we undo the changes of units.
-RegressionStatus solve(bool intercept, X, Y, T)(scope auto ref X predictors,
+RegressionStatus solve(bool intercept, X, Y, T, Capture = typeof(null))(scope auto ref X predictors,
     scope auto ref Y response, OlsDimensions dims, T tolerance,
-    scope T[] output, scope T[] work, scope size_t[] permutation)
+    scope T[] output, scope T[] work, scope size_t[] permutation,
+    scope auto ref Capture fit = Capture.init)
 {
     import mir.math.sum: Summator, Summation;
     import mir.ndslice.dynamic: transposed;
@@ -221,24 +223,42 @@ RegressionStatus solve(bool intercept, X, Y, T)(scope auto ref X predictors,
     auto units = tail[2*k .. 3*k];
     auto scratch = tail[3*k .. 5*k];
     auto x = predictors.asView;
-    static if (intercept) columns[0][] = 1;
+    enum fitting = !is(Capture == typeof(null));
+    static if (intercept)
+    {
+        columns[0][] = 1;
+        static if (fitting)
+        {
+            origins[0] = 0;
+            units[0] = 1;
+        }
+    }
     foreach (j; size_t(intercept) .. k)
     {
         static if (vector!X) auto row = x;
         else auto row = x[j - intercept];
-        auto status = prepare!(intercept, false)(row, columns[j].field, origins[j], units[j]);
+        static if (fitting && Capture.full)
+            auto raw = fit.original(work, j - intercept);
+        else enum raw = null;
+        auto status = prepare!(intercept, false)(row, columns[j].field, origins[j], units[j], raw);
         if (status != RegressionStatus.success) return status;
     }
     T yOrigin, yUnit;
-    auto responseStatus = prepare!(intercept, true)(response.asView, rhs, yOrigin, yUnit);
+    static if (fitting && Capture.full)
+        auto rawResponse = fit.original(work, k - intercept);
+    else enum rawResponse = null;
+    auto responseStatus = prepare!(intercept, true)(response.asView, rhs, yOrigin, yUnit, rawResponse);
     if (responseStatus != RegressionStatus.success) return responseStatus;
 
     auto factor = qrStorage(columns.universal.transposed, tau.sliced, permutation[0 .. k].sliced);
     if (tryQrDecomposeInPlace(factor, intercept)) return RegressionStatus.numericalFailure;
     if (qrRank(factor, tolerance, scratch) != k) return RegressionStatus.rankDeficient;
     auto beta = scratch[0 .. k];
-    if (!tryQrSolveInto(factor, rhs.sliced, beta.sliced))
+    static if (fitting) auto projected = work[dims.workspace .. dims.workspace + k];
+    else enum projected = null;
+    if (!tryQrSolveInto(factor, rhs.sliced, beta.sliced, projected))
         return RegressionStatus.numericalFailure;
+    static if (fitting) scratch[k .. $] = beta[];
 
     const yExponent = exponentOf(yUnit);
     static if (intercept)
@@ -266,7 +286,13 @@ RegressionStatus solve(bool intercept, X, Y, T)(scope auto ref X predictors,
         beta[0] = cast(T)(offset ? ldexp(offset, yExponent) : offset);
         if (!isFinite(beta[0])) return RegressionStatus.numericalFailure;
     }
-    output[] = beta[];
+    static if (fitting)
+    {
+        if (!fit.finish!intercept(factor, work, output, rhs, origins, units, scratch[k .. $],
+            yOrigin, yUnit))
+            return RegressionStatus.numericalFailure;
+    }
+    output[0 .. k] = beta[];
     return RegressionStatus.success;
 }
 

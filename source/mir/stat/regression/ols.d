@@ -6,6 +6,9 @@ Copyright: 2026 Mir Stat Authors.
 +/
 module mir.stat.regression.ols;
 
+/// Fitted models and their storage policies.
+public import mir.stat.regression.fit;
+
 version(mir_stat_test) version = mir_stat_test_regression;
 version(mir_stat_test_blas) version = mir_stat_test_regression;
 

@@ -137,6 +137,8 @@ sources_list = [
     'mir/stat/distance',
     'mir/stat/inference',
     'mir/stat/regression/errors',
+    'mir/stat/regression/fit',
+    'mir/stat/regression/internal/fit',
     'mir/stat/regression/internal/formula',
     'mir/stat/regression/internal/ols',
     'mir/stat/regression/internal/ols_reference',

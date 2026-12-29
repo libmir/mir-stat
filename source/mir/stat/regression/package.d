@@ -4,6 +4,7 @@ Regression models and coefficient estimation.
 $(BOOKTABLE ,
     $(TR $(TH Modules) $(TH Description))
     $(TR $(TDNW $(MREF mir,stat,regression,ols)) $(TD Ordinary least squares coefficients))
+    $(TR $(TDNW $(MREF mir,stat,regression,fit)) $(TD Fitted ordinary least squares models))
     $(TR $(TDNW $(MREF mir,stat,regression,errors)) $(TD Checked results, status codes and exceptions))
 )
 
