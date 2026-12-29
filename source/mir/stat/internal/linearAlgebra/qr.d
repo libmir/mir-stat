@@ -680,11 +680,15 @@ On success the first n RHS rows hold the solution in factor order and
 the remaining rows hold the orthogonal residual coordinates. Output is
 in original column order. A zero diagonal, nonfinite result or destructive
 underflow when rescaling a quotient returns false without writing output.
-RHS may be partially overwritten.
+RHS may be partially overwritten. For a vector RHS, optional disjoint
+scratch of length n receives the first n entries of Q' RHS before
+substitution. Like RHS, this scratch is unspecified on failure.
 +/
-package(mir.stat) bool tryQrSolveInto(A, W, P, B, X)(
-    scope ref const QrFactor!(A, W, P) factor, scope auto ref B rhs, scope auto ref X output)
-    if (isSlice!B && isSlice!X && B.N == X.N &&
+package(mir.stat) bool tryQrSolveInto(A, W, P, B, X, Z = typeof(null))(
+    scope ref const QrFactor!(A, W, P) factor, scope auto ref B rhs, scope auto ref X output,
+    scope Z projected = null)
+    if ((is(Z == typeof(null)) || (B.N == 1 && is(Z == E[], E) && is(E == Element!A))) &&
+        isSlice!B && isSlice!X && B.N == X.N &&
         is(Element!B == Element!A) && is(Element!X == Element!A) &&
         ((B.N == 1 && __traits(compiles, (rhs[0] = output[0] = Element!A(0)))) ||
          (B.N == 2 && __traits(compiles, (rhs[0, 0] = output[0, 0] = Element!A(0))))))
@@ -705,6 +709,11 @@ package(mir.stat) bool tryQrSolveInto(A, W, P, B, X)(
         else foreach (j; 0 .. rhs.length!1) if (!isFinite(rhs[i, j])) return false;
     }
     if (!tryQrApplyInPlace!true(factor, rhs)) return false;
+    static if (!is(Z == typeof(null)))
+    {
+        assert(projected.length == n);
+        foreach (i; 0 .. n) projected[i] = rhs[i];
+    }
     if (!n) return true;
     auto r = data[0 .. n, 0 .. n];
     auto x = rhs.lightScope[0 .. n];
@@ -745,6 +754,22 @@ package(mir.stat) void qrSolveInto(A, W, P, B, X)(
 {
     import mir.exception: enforce;
     enforce!"QR solve failed"(tryQrSolveInto(factor, rhs, output));
+}
+
+version(mir_stat_test_qr)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+    double[4] a = [2, 0, 0, 4];
+    double[2] tau, b = [6, 8], x, projected;
+    size_t[2] order;
+    auto factor = qrStorage(a[].sliced(2, 2), tau[].sliced, order[].sliced);
+    assert(!tryQrDecomposeInPlace(factor));
+    auto transformed = b;
+    assert(tryQrApplyInPlace!true(factor, transformed[].sliced));
+    assert(tryQrSolveInto(factor, b[].sliced, x[].sliced, projected[]));
+    assert(projected == transformed);
+    assert(x[0] == 3 && x[1] == 2);
 }
 
 /// Reuse a factor for one and two right-hand sides, restoring column order.
