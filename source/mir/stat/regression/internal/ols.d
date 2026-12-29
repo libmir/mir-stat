@@ -46,13 +46,13 @@ RegressionStatus dimensions(bool intercept, T)(size_t p, size_t n,
     return RegressionStatus.success;
 }
 
-RegressionStatus validate(bool intercept, X, Y, T)(scope auto ref X predictors,
+RegressionStatus validate(bool intercept, bool only = false, X, Y, T)(scope auto ref X predictors,
     scope auto ref Y response, real tolerance, out OlsDimensions dims, out T threshold)
 {
     static if (vector!X)
-        auto status = dimensions!(intercept, T)(1, predictors.length, response.length, dims);
+        auto status = dimensions!(intercept, T)(only ? 0 : 1, predictors.length, response.length, dims);
     else
-        auto status = dimensions!(intercept, T)(predictors.length!0, predictors.length!1,
+        auto status = dimensions!(intercept, T)(only ? 0 : predictors.length!0, predictors.length!1,
             response.length, dims);
     if (status != RegressionStatus.success) return status;
     if (tolerance == -1) tolerance = dims.coefficients * T.epsilon;
