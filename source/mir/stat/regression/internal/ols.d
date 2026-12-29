@@ -252,6 +252,8 @@ RegressionStatus solve(bool intercept, X, Y, T, Capture = typeof(null))(scope au
     T yOrigin, yUnit;
     static if (fitting && Capture.full)
         auto rawResponse = fit.original(work, output, k - intercept);
+    else static if (fitting && Capture.retainVectors)
+        auto rawResponse = n == k ? work[dims.workspace + n .. dims.workspace + 2*n] : null;
     else enum rawResponse = null;
     auto responseStatus = prepare!(intercept, true)(response.asView, rhs, yOrigin, yUnit, rawResponse);
     if (responseStatus != RegressionStatus.success) return responseStatus;

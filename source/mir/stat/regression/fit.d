@@ -152,7 +152,7 @@ struct OlsFit(T, OlsStorage retention = OlsStorage.standard, Allocation allocati
     /// Sum of squared fitted deviations from the mean, or zero baseline without a constant.
     @property T explainedSumOfSquares() const { return state.explained.squared; }
     /// Total sum of squares from the orthogonal decomposition.
-    @property T totalSumOfSquares() const { return explainedSumOfSquares + residualSumOfSquares; }
+    @property T totalSumOfSquares() const { return state.explained.combined(state.residual, false); }
     /// Residual sum of squares per residual degree of freedom, NaN when saturated.
     @property T residualVariance() const
     {
@@ -164,13 +164,13 @@ struct OlsFit(T, OlsStorage retention = OlsStorage.standard, Allocation allocati
         return state.residual.residualScale(residualDegreesOfFreedom, false);
     }
     /// Explained fraction of total variation. NaN when total variation is zero.
-    @property T rSquared() const { return state.explained.share(state.residual); }
+    @property T rSquared() const { return state.explained.combined(state.residual, true); }
     /// One minus the residual to total mean square ratio. NaN when saturated.
     @property T adjustedRSquared() const
     {
         const df = residualDegreesOfFreedom;
         if (!df) return T.nan;
-        return 1 - state.residual.share(state.explained) * (observations - hasIntercept) / df;
+        return 1 - state.residual.combined(state.explained, true) * (observations - hasIntercept) / df;
     }
 }
 
@@ -562,4 +562,28 @@ version(mir_stat_test_regression)
     assert(tryMakeOls(stack, x[], y[]).status == S.rankDeficient && !stack.live);
     assert(tryRcOls(x[], y[]).status == S.rankDeficient);
     static assert(!__traits(compiles, disposeOls(stack, ols(x[], y[]))));
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import std.math: ldexp;
+    import std.meta: AliasSeq;
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        T[2] x = [0, 1], y = [ldexp(T(1), T.mant_dig + 3), 1];
+        static foreach (s; AliasSeq!(OlsStorage.standard, OlsStorage.comprehensive))
+        {{
+            auto saturated = ols!s(x[], y[]);
+            assert(saturated.fittedValues == y[]);
+            assert(saturated.residuals[0] == 0 && saturated.residuals[1] == 0);
+        }}
+    }}
+    const double tiny = double.min_normal * double.epsilon;
+    double[2] axis = [1, 0], response = [ldexp(1.0, -537), 1];
+    auto small = ols!(Intercept.exclude)(axis[], response[]);
+    assert(small.explainedSumOfSquares == tiny && small.rSquared == tiny);
+    response[] = 1.4e-162;
+    auto split = ols!(Intercept.exclude)(axis[], response[]);
+    assert(split.totalSumOfSquares == tiny && split.rSquared == 0.5);
 }

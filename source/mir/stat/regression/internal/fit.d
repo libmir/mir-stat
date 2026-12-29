@@ -18,6 +18,16 @@ struct OlsNorm(T)
     T fraction = 0;
     int exponent;
 
+    // Some ldexp implementations truncate a result below the normal
+    // range. Let the last multiplication round to a subnormal instead.
+    private static T restore(T value, int shift) @safe pure nothrow @nogc
+    {
+        // Allow for the divisor in a mean square to be as large as size_t.
+        if (shift < T.min_exp + 2 + 8 * int(size_t.sizeof))
+            return ldexp(value, shift - (T.min_exp - 1)) * T.min_normal;
+        return ldexp(value, shift);
+    }
+
     static OlsNorm from(scope const(T)[] values, T unit) @safe pure nothrow @nogc
     {
         import mir.stat.internal.linearAlgebra.norms: ScaledSquares;
@@ -45,26 +55,28 @@ struct OlsNorm(T)
 
     T squared() const @safe pure nothrow @nogc
     {
-        return fraction ? ldexp(fraction * fraction, 2 * exponent) : 0;
+        return fraction ? restore(fraction * fraction, 2 * exponent) : 0;
     }
 
     T residualScale(size_t df, bool variance) const @safe pure nothrow @nogc
     {
         if (!df) return T.nan;
         if (!fraction) return 0;
-        return variance ? ldexp(fraction * fraction / df, 2 * exponent)
-                        : ldexp(fraction / sqrt(T(df)), exponent);
+        return variance ? restore(fraction * fraction / df, 2 * exponent)
+                        : restore(fraction / sqrt(T(df)), exponent);
     }
 
-    // Compute this^2 / (this^2 + other^2) in common units.
-    T share(OlsNorm other) const @safe pure nothrow @nogc
+    // Add in common units before rounding either square to a subnormal.
+    T combined(OlsNorm other, bool ratio) const @safe pure nothrow @nogc
     {
-        if (!fraction) return other.fraction ? 0 : T.nan;
-        if (!other.fraction) return 1;
+        if (!fraction) return ratio ? (other.fraction ? 0 : T.nan) : other.squared;
+        if (!other.fraction) return ratio ? 1 : squared;
         const e = exponent > other.exponent ? exponent : other.exponent;
         const a = ldexp(fraction, exponent - e);
         const b = ldexp(other.fraction, other.exponent - e);
-        return a * a / (a * a + b * b);
+        const sum = a * a + b * b;
+        return ratio ? restore(fraction * fraction / sum, 2 * (exponent - e))
+                     : restore(sum, 2 * e);
     }
 }
 
@@ -111,13 +123,22 @@ RegressionStatus layout(T, bool vectors, bool full)(OlsDimensions dims, bool int
         if (stage) l.work += raw;
         l.result = l.data + raw;
     }
-    else l.result = l.data;
+    else
+    {
+        l.result = l.data;
+        static if (vectors) if (n == k)
+        {
+            if (n > limit - l.work) return RegressionStatus.invalidDimensions;
+            l.work += n;
+        }
+    }
     return RegressionStatus.success;
 }
 
 struct FitState(T, bool vectors, bool keepData)
 {
     enum full = keepData;
+    enum retainVectors = vectors;
     FitLayout layout;
     bool hasIntercept;
     T responseOrigin;
@@ -157,15 +178,25 @@ struct FitState(T, bool vectors, bool keepData)
         static if (vectors)
         {
             rhs[0 .. k] = 0;
-            projected[k .. $] = 0;
-            if (!tryQrApplyInPlace!false(factor, rhs.sliced) ||
-                !tryQrApplyInPlace!false(factor, projected.sliced))
-                return false;
-            foreach (i; 0 .. n)
+            if (n == k)
             {
-                rhs[i] *= unit;
-                projected[i] = origin + projected[i] * unit;
-                if (!isFinite(rhs[i]) || !isFinite(projected[i])) return false;
+                // The projection is the identity. Reapplying Q could lose
+                // small responses even though every residual is zero.
+                static if (full) projected[] = original(work, result, k - intercept)[];
+                else projected[] = work[start + n .. start + 2*n];
+            }
+            else
+            {
+                projected[k .. $] = 0;
+                if (!tryQrApplyInPlace!false(factor, rhs.sliced) ||
+                    !tryQrApplyInPlace!false(factor, projected.sliced))
+                    return false;
+                foreach (i; 0 .. n)
+                {
+                    rhs[i] *= unit;
+                    projected[i] = origin + projected[i] * unit;
+                    if (!isFinite(rhs[i]) || !isFinite(projected[i])) return false;
+                }
             }
         }
 
