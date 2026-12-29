@@ -76,51 +76,75 @@ struct OlsNorm(T)
 struct PredictionSum(F)
 {
     import mir.math.sum: Summator, Summation;
-    private Summator!(F, Summation.kbn) sum;
-    private int shift;
+    // A difference times a coefficient divided by a power of two spans
+    // about three times the exponent range of F. Keep the usual terms
+    // at scale one, even when other terms would overflow that scale.
+    private enum int step = F.max_exp + F.max_exp / 2;
+    private alias Sum = Summator!(F, Summation.kbn);
+    private Sum[5] sums;
+    private bool extended;
 
     void put(F x, F origin, F divisor, F coefficient) @safe pure nothrow @nogc
     {
         if (!coefficient || x == origin) return;
-        F difference = x - origin;
-        const normalized = difference / divisor;
-        const term = normalized * coefficient;
-        enum headroom = F.max / (2.0L ^^ (8 * size_t.sizeof + 1));
-        if (!shift && fabs(normalized) >= F.min_normal &&
-            fabs(term) >= F.min_normal && fabs(term) < headroom)
+        // Nearby values of the same sign subtract exactly (Sterbenz).
+        // Otherwise sum the products separately: subtracting first can
+        // erase a small extrapolation point or overflow the difference.
+        if (origin && x && ((x < 0) != (origin < 0) ||
+            fabs(x) < fabs(origin) / 2 || fabs(origin) < fabs(x) / 2))
         {
-            sum.put(term);
+            addProduct(-origin, divisor, coefficient);
+            addProduct(x, divisor, coefficient);
+        }
+        else addProduct(x - origin, divisor, coefficient);
+    }
+
+    private void addProduct(F x, F divisor, F coefficient) @safe pure nothrow @nogc
+    {
+        const normalized = x / divisor;
+        const term = normalized * coefficient;
+        enum F limit = 2.0L ^^ (step / 2);
+        if (fabs(normalized) >= F.min_normal &&
+            fabs(term) >= 1 / limit && fabs(term) < limit)
+        {
+            sums[2].put(term);
             return;
         }
 
-        int extra;
-        if (!isFinite(difference))
-        {
-            difference = x / 2 - origin / 2;
-            extra = 1;
-        }
-        int a, b, c;
-        const product = frexp(difference, a) * frexp(coefficient, b);
+        int a, b, c, d;
+        const product = frexp(x, a) * frexp(coefficient, b);
         frexp(divisor, c);
-        const power = a + b - (c - 1) + extra;
-        if (power - shift >= F.max_exp - 8 * int(size_t.sizeof) - 1 ||
-            (power - shift <= F.min_exp && !sum.sum))
-        {
-            const old = sum.sum;
-            sum = typeof(sum).init;
-            if (old) sum.put(ldexp(old, shift - power));
-            shift = power;
-        }
-        sum.put(ldexp(product, power - shift));
+        const fraction = frexp(product, d);
+        const power = a + b - c + d; // floor(log2(abs(term)))
+        const index = (power + 2 * step + step / 2) / step;
+        sums[index].put(ldexp(fraction, power + 1 - (index - 2) * step));
+        extended = true;
     }
 
     F value(F unit) @safe pure nothrow @nogc
     {
-        const total = sum.sum;
-        if (!total) return total;
         int exponent;
         frexp(unit, exponent);
-        return restoreScale(total, shift + exponent - 1);
+        if (!extended) return restoreScale(sums[2].sum, exponent - 1);
+
+        // Carry the rounded sum and its correction into the next smaller
+        // scale before rounding that scale. Adjacent scales can cancel.
+        auto total = sums[$ - 1];
+        foreach_reverse (i; 1 .. 5)
+        {
+            Sum carry;
+            carry.put(total.s);
+            carry.put(total.c);
+            // At this magnitude even a size_t count of smaller terms
+            // cannot affect the result. Avoid overflow on rescaling.
+            enum F cutoff = 2.0L ^^ (F.max_exp - step - 1);
+            if (fabs(carry.s) >= cutoff)
+                return restoreScale(carry.s, (i - 2) * step + exponent - 1);
+            total = sums[i - 1];
+            if (carry.s) total.put(ldexp(carry.s, step));
+            if (carry.c) total.put(ldexp(carry.c, step));
+        }
+        return restoreScale(total.sum, exponent - 1 - 2 * step);
     }
 }
 

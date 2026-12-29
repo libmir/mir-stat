@@ -1180,4 +1180,72 @@ version(mir_stat_test_regression)
     double[1] big = [ldexp(1.0, 1022)], tiny = [ldexp(3.0, -54)];
     auto sub = ols!(Intercept.exclude)(big[], tiny[]);
     assert(sub.predict(big[])[0] == tiny[0]);
+
+    // The large contributions cancel exactly. A common exponent for
+    // all three products would underflow the unit contribution.
+    double[9] eye = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+    const p = ldexp(1.0, 700), q = ldexp(1.0, 1000);
+    double[3] b = [p, 1, -p], atPoint = [q, 1, q];
+    foreach (i; 0 .. 3)
+    {
+        import std.algorithm.mutation: swap;
+        swap(b[1], b[i]);
+        swap(atPoint[1], atPoint[i]);
+        auto model = ols!(Intercept.exclude)(eye[].sliced(3, 3), b[]);
+        assert(model.predict(atPoint[].sliced(3, 1))[0] == 1);
+        swap(b[1], b[i]);
+        swap(atPoint[1], atPoint[i]);
+    }
+    auto extreme = ols!(Intercept.exclude)(eye[].sliced(3, 3), b[]);
+    atPoint[1] = 1 / p; // The scaled term is smaller than double.min_normal.
+    assert(extreme.predict(atPoint[].sliced(3, 1))[0] == 1 / p);
+    atPoint[2] = 0;
+    assert(extreme.tryPredict(atPoint[].sliced(3, 1)).status == RegressionStatus.numericalFailure);
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import std.math: ldexp;
+    import std.meta: AliasSeq;
+    // The fitted line is exactly y = x. Subtracting the training offset
+    // from a distant predictor first would round away the predictor.
+    foreach (h; [ldexp(1.0, 52), -ldexp(1.0, 52)])
+    {
+        double[4] x = [h, h+1, h+2, h+3];
+        double[6] points = [0, 0.01, 0.1, 0.25, 0.375, -0.125], results, work;
+        static foreach (policy; AliasSeq!(OlsStorage.compact, OlsStorage.standard,
+            OlsStorage.comprehensive))
+        {{
+            auto fit = ols!policy(x[], x[]);
+            assert(fit.predict(points[]).field == points[]);
+            assert(fit.tryPredictWithWorkspace(points[], results[], work[]) == RegressionStatus.success);
+            assert(results[] == points[]);
+        }}
+    }
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.ndslice.slice: sliced;
+    import std.math: ldexp;
+    // A large term cancels two half-sized terms. The unit contribution
+    // must survive even when those terms straddle a scale boundary.
+    double[25] eye = 0;
+    foreach (i; 0 .. 5) eye[6*i] = 1;
+    double[5] y = [1, 1, -1, -1, -1];
+    auto fit = ols!(Intercept.exclude)(eye[].sliced(5, 5), y[]);
+    foreach (e; [767, 768, 769, -767, -768, -769])
+    {
+        const p = ldexp(1.0, e);
+        const small = e > 0 ? 1.0 : ldexp(1.0, -950);
+        double[5] point = [p, small, p/2, p/2, 0];
+        assert(fit.predict(point[].sliced(5, 1))[0] == small);
+        // The second addition rounds off one ulp of p. That correction
+        // must also survive when carried from the larger scale.
+        const ulp = p * double.epsilon;
+        point = [p, p + ulp, p, p/2, p/2];
+        assert(fit.predict(point[].sliced(5, 1))[0] == ulp);
+    }
 }
