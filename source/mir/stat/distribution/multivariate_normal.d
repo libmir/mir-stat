@@ -2012,7 +2012,15 @@ version(mir_stat_test_multivariate_normal)
     assert(failure.failedPivot == 1 && failure.distribution.isNull);
     auto success = tryRcMultivariateNormal(x[], precisionView(x[].sliced(1, 1)));
     auto retained = success;
-    success = failure;
+    // DMD 2.098 infers @system for generated assignment of Nullable
+    // with a pointer-bearing payload. Still release the original model.
+    static if (__VERSION__ <= 2098)
+    {
+        import core.lifetime: move;
+        move(failure, success);
+    }
+    else
+        success = failure;
     assert(success.failedPivot == 1 && success.distribution.isNull);
     assert(retained.failedPivot == 0 && retained.distribution.get.pdf(x[]) > 0);
 }
@@ -2122,20 +2130,31 @@ version(mir_stat_test_multivariate_normal)
     assert(owner.live == 0);
 }
 
+// Older Phobos accepts caller-owned storage directly in Region.
+version(mir_stat_test_multivariate_normal)
+{
+    private static import regions = std.experimental.allocator.building_blocks.region;
+    static if (__traits(hasMember, regions, "BorrowedRegion"))
+        private alias TestRegion = regions.BorrowedRegion!(double.alignof);
+    else
+    {
+        private import std.experimental.allocator.building_blocks.null_allocator: NullAllocator;
+        private alias TestRegion = regions.Region!(NullAllocator, double.alignof);
+    }
+}
+
 // Scratch must be released while the caller still owns the batch result.
 version(mir_stat_test_multivariate_normal)
 @system nothrow @nogc unittest
 {
     import mir.ndslice.slice: sliced;
     import std.experimental.allocator: dispose;
-    import std.experimental.allocator.building_blocks.region: BorrowedRegion;
 
     double[1] mean = [0], factor = [1], scalarWork;
     double[2] observations = [0, 1], parameters;
     double[4] batchStorage;
-    alias Region = BorrowedRegion!(double.alignof);
-    auto owner = Region(cast(ubyte[]) parameters[]);
-    auto region = Region(cast(ubyte[]) batchStorage[]);
+    auto owner = TestRegion(cast(ubyte[]) parameters[]);
+    auto region = TestRegion(cast(ubyte[]) batchStorage[]);
     auto model = makeMultivariateNormal(owner, mean[], covarianceCholeskyView(factor[].sliced(1, 1)));
     scope(exit) model.dispose(owner);
     auto columns = observations[].sliced(1, 2);
@@ -2182,18 +2201,20 @@ private auto checkedModel(M, R)(R outcome)
 private auto buildModel(Allocation policy, A, C, M)(ref A allocator, scope auto ref C mean, scope auto ref M metric)
 {
     import core.exception: onOutOfMemoryError;
+    import core.lifetime: move;
     import mir.ndslice.slice: sliced;
     import mir.stat.internal.linearAlgebra.cholesky: tryCholeskyDecomposeInPlace;
-    import std.typecons: nullable;
+    import std.typecons: Nullable;
     alias T = Element!C;
+    alias Model = MultivariateNormal!(T, policy);
     alias Result = MultivariateNormalResult!(T, policy);
     auto input = metric.storage.asView;
     const n = mean.length;
     assert(input.length!0 == n && input.length!1 == n);
     if (n && n > (size_t.max - n) / n)
         onOutOfMemoryError();
-    MultivariateNormal!(T, policy) model;
-    if (!n) return Result(0, nullable(model));
+    Model model;
+    if (!n) return Result(0, Nullable!Model(move(model)));
     model.k = n;
     model.parameters = allocate!(policy, T)(allocator, [n + n * n]);
     scope(failure) static if (policy == Allocation.custom) model.dispose(allocator);
@@ -2225,7 +2246,7 @@ private auto buildModel(Allocation policy, A, C, M)(ref A allocator, scope auto 
     }
     else
         model.terms = logDensityTerms(covarianceCholeskyView!(TrianglePolicy.lower)(storage));
-    return Result(0, nullable(model));
+    return Result(0, Nullable!Model(move(model)));
 }
 
 
@@ -3760,12 +3781,11 @@ version(mir_stat_test_multivariate_normal)
 @system nothrow @nogc unittest
 {
     import mir.ndslice.slice: sliced;
-    import std.experimental.allocator.building_blocks.region: BorrowedRegion;
     double[2] data = [10, 14];
     double[1] mean = [10], singular = [0];
     // Two results, two observation scratch elements, and one factor element.
     double[5] storage;
-    auto region = BorrowedRegion!(double.alignof)(cast(ubyte[]) storage[]);
+    auto region = TestRegion(cast(ubyte[]) storage[]);
     foreach (attempt; 0 .. 2)
     {
         auto result = tryMakeMultivariateNormalLPDFBatch(region, data[].sliced(1, 2),
