@@ -54,7 +54,8 @@ Returns: A GC-owned contiguous vector in original units, with the optional
     intercept first and slopes in input row order.
 Throws: `RegressionException` for invalid input, deficient rank or numerical
     failure, including destructive underflow during predictor scaling or
-    reflector storage, or a nonzero slope that rounds to zero in its original units.
+    reflector storage or scaled substitution, or a nonzero slope that
+    rounds to zero in its original units.
     Exceptions from computed inputs propagate.
 +/
 auto ordinaryLeastSquaresCoefficients(Intercept intercept = Intercept.include, X, Y)(
@@ -809,12 +810,42 @@ version(mir_stat_test_regression)
     enum omit = Intercept.exclude;
     static foreach (T; AliasSeq!(float, double, real))
     {{
+        T[olsCoefficientsWorkspaceSize!(T, omit)(2, 2)] work;
+        size_t[2] order;
+
+        // Dividing tiny by the scaled diagonal 1.5 rounds back to tiny.
+        // Restoring the units would then report 1/2 instead of 1/3.
+        const T tiny = T.min_normal * T.epsilon;
+        T[4] diagonal = [3 * tiny, 0, 0, 1];
+        T[2] response = [tiny, 1], slopes = [42, 42];
+        assert(tryOlsCoefficientsWithWorkspace!omit(diagonal[].sliced(2, 2),
+            response[], slopes[], work[], order[]) == S.numericalFailure);
+        assert(slopes[0] == 42 && slopes[1] == 42);
+        diagonal[0] = 2 * tiny;
+        assert(tryOlsCoefficientsWithWorkspace!omit(diagonal[].sliced(2, 2),
+            response[], slopes[], work[], order[]) == S.success);
+        assert(slopes[0] == T(0.5) && slopes[1] == 1);
+
+        // Rounding up to min_normal can lose a bit during reflector
+        // storage (leading 1) or predictor scaling (leading 2).
+        foreach (leading; [1, 2])
+        {
+            T[4] x = [leading, 2 * T.min_normal - tiny, 0, tiny];
+            T[2] y = [leading, 2 * T.min_normal];
+            slopes[] = 42;
+            assert(tryOlsCoefficientsWithWorkspace!omit(x[].sliced(2, 2),
+                y[], slopes[], work[], order[]) == S.numericalFailure);
+            assert(slopes[0] == 42 && slopes[1] == 42);
+            x[1] = 2 * T.min_normal;
+            assert(tryOlsCoefficientsWithWorkspace!omit(x[].sliced(2, 2),
+                y[], slopes[], work[], order[]) == S.success);
+            assert(slopes[0] == 1 && slopes[1] == 0);
+        }
+
         // All entries survive predictor scaling. The first reflector must
         // store half of k times the smallest subnormal. Both slopes are 1.
         const T v = ldexp(T(1), T.max_exp - 4);
         const T u = ldexp(T(1), T.max_exp - 4 + T.min_exp - T.mant_dig);
-        T[olsCoefficientsWorkspaceSize!(T, omit)(2, 2)] work;
-        size_t[2] order;
         foreach (k; 1 .. 5)
         {
             T[4] data = [v, k * u, 0, u];
@@ -832,6 +863,12 @@ version(mir_stat_test_regression)
                 assert(beta[0] == 1 && beta[1] == 1);
             }
         }
+
+        // An intercept-only model with a large response scale and zero mean.
+        T[4] centered = [0, v, -v, 0];
+        assert(tryOlsCoefficientsWithWorkspace(centered[0 .. 0].sliced(0, 4),
+            centered[], slopes[0 .. 1], work[], order[]) == S.success);
+        assert(slopes[0] == 0);
     }}
 }
 

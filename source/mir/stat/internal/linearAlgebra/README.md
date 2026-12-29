@@ -543,8 +543,8 @@ result through `allocator.dispose(result.field)`.
 including a deficient factor.
 A numerical failure reports the one-based step. An input failing the
 finite check reports its original one-based column capped at k. Discard
-partial factors. A reflector tail that underflows to zero or a subnormal
-value must reproduce the original entry when rescaled, or the step fails.
+partial factors. A reflector tail at or below the smallest normal magnitude
+must reproduce the original entry when rescaled, or the step fails.
 The native algorithm recomputes trailing norms in scaled
 units, preferring the first remaining column on ties. Use finite inputs
 and scale extreme data before factorization when necessary. QR does
@@ -576,6 +576,8 @@ Factorization and orthogonal updates use native D for float, double and
 real. Ordinary solves use the existing native or BLAS triangular kernels.
 Subnormal diagonals and extreme intermediate products or partial sums
 select scaled native substitution to reduce overflow and underflow.
+If restoring a quotient to its working scale loses bits to underflow,
+the solve fails before using it in another row or publishing output.
 See the [QR benchmark guide](../../../../../benchmarks/README.md#rectangular-qr)
 for layout, copying and allocation comparisons.
 

@@ -61,7 +61,7 @@ package Element!X householderInPlace(X)(scope X x)
     {
         const T original = x[i];
         const T tail = cast(T)(-(original / beta) / tau);
-        if (fabs(tail) < T.min_normal && original != 0)
+        if (fabs(tail) <= T.min_normal && original != 0)
         {
             // A tiny tail can multiply a large RHS. Check the stored value
             // in normal range so a second underflow cannot hide lost bits.

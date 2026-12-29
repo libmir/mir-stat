@@ -182,7 +182,7 @@ private RegressionStatus prepare(bool intercept, bool response, V, T)(scope V in
         foreach (ref value; dest)
         {
             const T scaled = value / unit;
-            if (fabs(scaled) < T.min_normal && scaled * unit != value)
+            if (fabs(scaled) <= T.min_normal && scaled * unit != value)
                 return RegressionStatus.numericalFailure;
             value = scaled;
         }
@@ -253,14 +253,17 @@ RegressionStatus solve(bool intercept, X, Y, T)(scope auto ref X predictors,
     }
     foreach (j; size_t(intercept) .. k)
     {
+        // Avoid ldexp(0, largeExponent) on affected LDC runtimes.
+        if (!beta[j]) continue;
         static if (intercept) constant.put(-(F(origins[j]) / units[j]) * beta[j]);
         const slope = ldexp(beta[j], yExponent - exponentOf(units[j]));
-        if (!isFinite(slope) || (beta[j] && !slope)) return RegressionStatus.numericalFailure;
+        if (!isFinite(slope) || !slope) return RegressionStatus.numericalFailure;
         beta[j] = slope;
     }
     static if (intercept)
     {
-        beta[0] = cast(T) ldexp(constant.sum, yExponent);
+        const offset = constant.sum;
+        beta[0] = cast(T)(offset ? ldexp(offset, yExponent) : offset);
         if (!isFinite(beta[0])) return RegressionStatus.numericalFailure;
     }
     output[] = beta[];
