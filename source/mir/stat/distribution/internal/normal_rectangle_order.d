@@ -66,14 +66,13 @@ private double principalMinor(M)(scope auto ref M covariance, scope const(size_t
         Integer previous = 1;
         foreach (k; 0 .. n - 1)
         {
-            const ref pivot = a[k][k];
             // Every leading principal minor must be positive.
-            if (!pivot.length || pivot.sign) return 0;
+            if (!a[k][k].length || a[k][k].sign) return 0;
             foreach (i; k + 1 .. n)
                 foreach (j; i .. n)
                 {
                     Product value, cross;
-                    if (a[i][j].length) value.multiply(pivot, a[i][j]);
+                    if (a[i][j].length) value.multiply(a[k][k], a[i][j]);
                     if (a[k][i].length && a[k][j].length)
                     {
                         cross.multiply(a[k][i], a[k][j]);
@@ -82,7 +81,7 @@ private double principalMinor(M)(scope auto ref M covariance, scope const(size_t
                     if (k && value.length) value /= previous;
                     a[i][j] = value;
                 }
-            previous = pivot;
+            previous = a[k][k];
         }
         auto det = a[n - 1][n - 1];
         if (!det.length || det.sign) return 0;

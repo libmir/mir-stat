@@ -554,7 +554,8 @@ version(mir_stat_test_linearAlgebra)
     import mir.stat.covariance_views: covarianceView;
     double[1] data = [9], buffer;
     auto factor = choleskyDecomposeInto(covarianceView(data[].sliced(1, 1)), buffer[].sliced(1, 1));
-    assert(factor.storage[0, 0] == 3 && &factor.storage[0, 0] == &buffer[0]);
+    assert(factor.storage[0, 0] == 3);
+    assert(factor.storage.ptr == buffer[].ptr);
 }
 
 /++
