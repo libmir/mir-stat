@@ -180,7 +180,7 @@ and per-round CSV output follow the existing scheduler.
 | Function | Algorithms |
 | --- | --- |
 | `qr` | `copy`, `unpivoted`, `pivoted`, `into`, `gc` |
-| `ols` | `copy`, `workspace`, `gc`, `rc`, `custom` |
+| `ols` | `copy`, `workspace`, `gc`, `rc`, `custom`, `compact`, `standard`, `comprehensive`, `fitWorkspace`, `predict` |
 | `triangularLeft` | `dense`, `triangular`, `packed` |
 | `triangularRight` | `dense`, `triangular`, `packed` |
 | `quadratic` | `composed`, `general`, `symmetric`, `singleTriangle`, `generalFast`, `symmetricFast`, `packedSymmetric`, `packedFast` |
@@ -417,7 +417,7 @@ generation, allocation, and reference checks are excluded from timings.
 
 [Compare direct and corrected midpoint integration](harrell-davis/README.md) for ordinary, frequency and relative quantiles, with and without trimming, on presorted and shuffled observations.
 
-## Ordinary least squares coefficients
+## Ordinary least squares
 
 ```sh
 dub run --quiet mir-stat:benchmarks --config=native-d --build=release --compiler=ldc2 -- --function=ols --size=8 --columns=1024 --iterations=20 --rounds=5 --warmup=3 --format=csv
@@ -431,16 +431,24 @@ through a transposed view. Use `--config=openblas` to exercise the optional
 BLAS kernels with the same QR algorithm.
 
 The `copy` baseline copies the predictor matrix and response into reusable
-contiguous storage. The other cases include scaling, packing, pivoted QR,
+contiguous storage. All estimation cases include scaling, packing, pivoted QR,
 rank estimation, solving and conversion to original units. `workspace`
 reuses caller storage. `gc`, `rc` and `custom` include result and scratch
 allocation, using the GC, reference counting and Phobos Mallocator,
 respectively. Scratch cleanup happens inside the call. Result verification
 and disposal are outside the timer.
 
+The `compact`, `standard` and `comprehensive` cases fit GC-owned models.
+Compare `standard` with `fitWorkspace` to measure the effect of reusing
+caller buffers, or compare `fitWorkspace` with `workspace` to measure the
+cost of retaining fitted values, residuals and model statistics.
+The `predict` case fits one compact model outside the timer and reuses it
+with preallocated output and scratch. It checks every prediction and
+reports the mean first prediction.
+
 Each iteration generates a seeded normal design with intercept 0.5 and
-slope `1 / j` for predictor `j` starting at 1. The benchmark verifies every
-coefficient and reports the mean estimated intercept. The copy baseline
+slope `1 / j` for predictor `j` starting at 1. Estimation cases verify every
+coefficient and report the mean estimated intercept. The copy baseline
 reports the mean first predictor entry. Use `--function=qr` for separate
 factorization measurements.
 
