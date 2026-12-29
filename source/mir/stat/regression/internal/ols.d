@@ -127,11 +127,17 @@ private bool overlapsInput(A)(scope ref A input, ByteRange[3] buffers)
 RegressionStatus validateStorage(X, Y, T)(scope ref X x, scope ref Y y,
     OlsDimensions dims, scope T[] output, scope T[] work, scope size_t[] order)
 {
-    if (output.length != dims.coefficients) return RegressionStatus.invalidStorage;
-    if (work.length < dims.workspace || order.length < dims.coefficients)
+    return validateBuffers(x, y, output, work, order, dims.coefficients, dims.workspace, dims.coefficients);
+}
+
+RegressionStatus validateBuffers(X, Y, T)(scope ref X x, scope ref Y y,
+    scope T[] output, scope T[] work, scope size_t[] order,
+    size_t retained, size_t scratch, size_t indices)
+{
+    if (output.length != retained) return RegressionStatus.invalidStorage;
+    if (work.length < scratch || order.length < indices)
         return RegressionStatus.insufficientWorkspace;
-    ByteRange[3] buffers = [bytes(output), bytes(work[0 .. dims.workspace]),
-        bytes(order[0 .. dims.coefficients])];
+    ByteRange[3] buffers = [bytes(output), bytes(work[0 .. scratch]), bytes(order[0 .. indices])];
     if (buffers[0].overlaps(buffers[1]) || buffers[0].overlaps(buffers[2]) ||
         buffers[1].overlaps(buffers[2]) || overlapsInput(x, buffers) || overlapsInput(y, buffers))
         return RegressionStatus.invalidStorage;
@@ -238,14 +244,14 @@ RegressionStatus solve(bool intercept, X, Y, T, Capture = typeof(null))(scope au
         static if (vector!X) auto row = x;
         else auto row = x[j - intercept];
         static if (fitting && Capture.full)
-            auto raw = fit.original(work, j - intercept);
+            auto raw = fit.original(work, output, j - intercept);
         else enum raw = null;
         auto status = prepare!(intercept, false)(row, columns[j].field, origins[j], units[j], raw);
         if (status != RegressionStatus.success) return status;
     }
     T yOrigin, yUnit;
     static if (fitting && Capture.full)
-        auto rawResponse = fit.original(work, k - intercept);
+        auto rawResponse = fit.original(work, output, k - intercept);
     else enum rawResponse = null;
     auto responseStatus = prepare!(intercept, true)(response.asView, rhs, yOrigin, yUnit, rawResponse);
     if (responseStatus != RegressionStatus.success) return responseStatus;

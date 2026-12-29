@@ -79,10 +79,11 @@ struct FitLayout
     size_t data;
     size_t result;
     size_t work;
+    bool staged;
 }
 
 RegressionStatus layout(T, bool vectors, bool full)(OlsDimensions dims, bool intercept,
-    out FitLayout l) @safe pure nothrow @nogc
+    out FitLayout l, bool stage = false) @safe pure nothrow @nogc
 {
     enum limit = size_t.max / T.sizeof;
     const n = dims.observations;
@@ -102,9 +103,12 @@ RegressionStatus layout(T, bool vectors, bool full)(OlsDimensions dims, bool int
         if (k > limit - l.weights) return RegressionStatus.invalidDimensions;
         l.data += k;
         const raw = n * (k - intercept + 1);
-        if (raw > limit - l.data || raw > limit - l.work)
+        if (raw > limit - l.data || (stage && raw > limit - l.work))
             return RegressionStatus.invalidDimensions;
-        l.work += raw;
+        // Fresh allocations can receive the original inputs directly.
+        // Stage them only for the caller-owned, commit-on-success path.
+        l.staged = stage;
+        if (stage) l.work += raw;
         l.result = l.data + raw;
     }
     else l.result = l.data;
@@ -123,9 +127,11 @@ struct FitState(T, bool vectors, bool keepData)
 
     static if (full)
     {
-        T[] original(return scope T[] work, size_t row) const scope
+        T[] original(return scope T[] work, return scope T[] result, size_t row) const scope
         {
             const n = layout.dims.observations;
+            if (!layout.staged)
+                return result[layout.data + row*n .. layout.data + (row+1)*n];
             const start = layout.dims.workspace + n + row*n;
             return work[start .. start + n];
         }
@@ -172,7 +178,8 @@ struct FitState(T, bool vectors, bool keepData)
         {
             result[4*k .. layout.vectors] = work[0 .. n*k];
             result[layout.weights .. layout.data] = factor.tau.field[];
-            result[layout.data .. layout.result] = work[start + n .. layout.work];
+            if (layout.staged)
+                result[layout.data .. layout.result] = work[start + n .. layout.work];
         }
         else foreach (j; 0 .. k)
         {

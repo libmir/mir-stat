@@ -160,7 +160,7 @@ alias tryMakeOlsCoefficients = tryMakeOrdinaryLeastSquaresCoefficients;
 
 // dimensions has already checked all byte counts. As in qrBuffer, validate
 // the entire raw block before converting it, leaving safety inference intact.
-private auto coefficientBuffer(Allocation policy, T, A)(ref A allocator,
+package auto regressionBuffer(Allocation policy, T, A)(ref A allocator,
     size_t count, RegressionStatus tooShort, ref RegressionStatus status)
 {
     static if (policy != Allocation.custom)
@@ -205,17 +205,17 @@ private auto estimate(Allocation policy, alias intercept, A, X, Y)(
     if (status != RegressionStatus.success) return Result(status);
 
     // Keep the result below both temporary allocations on a stack allocator.
-    auto beta = coefficientBuffer!(policy, T)(allocator, dims.coefficients,
+    auto beta = regressionBuffer!(policy, T)(allocator, dims.coefficients,
         RegressionStatus.insufficientStorage, status);
     if (status != RegressionStatus.success) return Result(status);
     static if (policy == Allocation.custom) bool transferred;
     scope(exit) static if (policy == Allocation.custom)
         if (!transferred) allocator.dispose(beta.field);
-    auto work = coefficientBuffer!(policy, T)(allocator, dims.workspace,
+    auto work = regressionBuffer!(policy, T)(allocator, dims.workspace,
         RegressionStatus.insufficientWorkspace, status);
     if (status != RegressionStatus.success) return Result(status);
     scope(exit) static if (policy == Allocation.custom) allocator.dispose(work.field);
-    auto order = coefficientBuffer!(policy, size_t)(allocator, dims.coefficients,
+    auto order = regressionBuffer!(policy, size_t)(allocator, dims.coefficients,
         RegressionStatus.insufficientWorkspace, status);
     if (status != RegressionStatus.success) return Result(status);
     scope(exit) static if (policy == Allocation.custom) allocator.dispose(order.field);

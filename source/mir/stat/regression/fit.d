@@ -11,9 +11,9 @@ version(mir_stat_test_blas) version = mir_stat_test_regression;
 import mir.stat.internal.linearAlgebra.allocation: Allocation, AllocatedSlice;
 import mir.stat.internal.linearAlgebra.types: Element, isObservationSelection, observationColumns;
 import mir.stat.regression.errors: RegressionStatus, RegressionResult;
-import mir.stat.regression.ols: Intercept;
+import mir.stat.regression.ols: Intercept, regressionBuffer;
 import mir.stat.regression.internal.formula: OlsSpec;
-import mir.stat.regression.internal.ols: compatibleOls, OlsDimensions, validate, solve;
+import mir.stat.regression.internal.ols: compatibleOls, OlsDimensions, validate, validateBuffers, solve;
 import mir.stat.regression.internal.fit: FitState, layout;
 
 /// Select the information retained after fitting, independently of allocation.
@@ -29,17 +29,18 @@ enum OlsStorage
 
 private template Options(alias spec, OlsStorage storage)
 {
-    static if (is(typeof(spec) == OlsStorage))
+    import std.traits: Unqual;
+    static if (is(typeof(spec)) && is(Unqual!(typeof(spec)) == OlsStorage))
     {
         alias formula = OlsSpec!(Intercept.include);
         enum policy = spec;
-        enum valid = storage == OlsStorage.standard && policy <= OlsStorage.max;
+        enum valid = storage == OlsStorage.standard && policy >= OlsStorage.min && policy <= OlsStorage.max;
     }
     else
     {
         alias formula = OlsSpec!spec;
         enum policy = storage;
-        enum valid = formula.valid && storage <= OlsStorage.max;
+        enum valid = formula.valid && storage >= OlsStorage.min && storage <= OlsStorage.max;
     }
 }
 
@@ -205,11 +206,90 @@ auto tryOrdinaryLeastSquares(alias spec = Intercept.include, OlsStorage storage 
     scope auto ref X x, scope auto ref Y y, real tolerance = -1)
     if (Options!(spec, storage).valid && compatibleOls!(X, Y))
 {
-    import mir.stat.internal.linearAlgebra.allocation: allocate;
+    int unused;
+    return estimateFit!(Allocation.gc, spec, storage)(unused, x, y, tolerance);
+}
+
+/// Short name for tryOrdinaryLeastSquares.
+alias tryOls = tryOrdinaryLeastSquares;
+
+/++
+Reference-counted fit. Copies of the model and returned slices share
+ownership of their storage. Keep an owning copy alive when borrowing
+a pointer or a lightScope view.
++/
+auto rcOrdinaryLeastSquares(alias spec = Intercept.include, OlsStorage storage = OlsStorage.standard, X, Y)(
+    scope auto ref X x, scope auto ref Y y, real tolerance = -1)
+    if (Options!(spec, storage).valid && compatibleOls!(X, Y))
+{
+    return tryRcOrdinaryLeastSquares!(spec, storage)(x, y, tolerance).orThrow();
+}
+
+/// Short name for rcOrdinaryLeastSquares.
+alias rcOls = rcOrdinaryLeastSquares;
+
+/// Checked reference-counted fit. Input exceptions propagate.
+auto tryRcOrdinaryLeastSquares(alias spec = Intercept.include, OlsStorage storage = OlsStorage.standard, X, Y)(
+    scope auto ref X x, scope auto ref Y y, real tolerance = -1)
+    if (Options!(spec, storage).valid && compatibleOls!(X, Y))
+{
+    int unused;
+    return estimateFit!(Allocation.rc, spec, storage)(unused, x, y, tolerance);
+}
+
+/// Short name for tryRcOrdinaryLeastSquares.
+alias tryRcOls = tryRcOrdinaryLeastSquares;
+
+/++
+Fit with a custom allocator. Dispose exactly once with `disposeOls` after
+the last use of the model, its copies and any borrowed views. Keep the
+allocator and its backing storage alive until disposal.
++/
+auto makeOrdinaryLeastSquares(alias spec = Intercept.include, OlsStorage storage = OlsStorage.standard, A, X, Y)(
+    auto ref A allocator, scope auto ref X x, scope auto ref Y y, real tolerance = -1)
+    if (Options!(spec, storage).valid && compatibleOls!(X, Y))
+{
+    return tryMakeOrdinaryLeastSquares!(spec, storage)(allocator, x, y, tolerance).orThrow();
+}
+
+/// Short name for makeOrdinaryLeastSquares.
+alias makeOls = makeOrdinaryLeastSquares;
+
+/++
+Checked custom fit. The allocator must supply disjoint, aligned blocks of
+the requested byte sizes and support nonthrowing disposal. Allocator and
+input exceptions propagate. Scratch is released on every path. Only a
+successful call transfers the two retained blocks to the caller.
++/
+auto tryMakeOrdinaryLeastSquares(alias spec = Intercept.include, OlsStorage storage = OlsStorage.standard, A, X, Y)(
+    auto ref A allocator, scope auto ref X x, scope auto ref Y y, real tolerance = -1)
+    if (Options!(spec, storage).valid && compatibleOls!(X, Y))
+{
+    return estimateFit!(Allocation.custom, spec, storage)(allocator, x, y, tolerance);
+}
+
+/// Short name for tryMakeOrdinaryLeastSquares.
+alias tryMakeOls = tryMakeOrdinaryLeastSquares;
+
+/// Release a custom fit in reverse allocation order and reset its descriptor.
+void disposeOls(A, T, OlsStorage storage)(auto ref A allocator,
+    ref OlsFit!(T, storage, Allocation.custom) fit)
+{
+    import std.experimental.allocator: dispose;
+    if (!fit.rank) return;
+    allocator.dispose(fit.order.field);
+    allocator.dispose(fit.values.field);
+    fit = typeof(fit).init;
+}
+
+private auto estimateFit(Allocation allocation, alias spec, OlsStorage storage, A, X, Y)(
+    ref A allocator, scope ref X x, scope ref Y y, real tolerance)
+{
+    static if (allocation == Allocation.custom) import std.experimental.allocator: dispose;
     import mir.ndslice.slice: toSlice;
     alias Opt = Options!(spec, storage);
     alias T = Element!Y;
-    alias Fit = OlsFit!(T, Opt.policy);
+    alias Fit = OlsFit!(T, Opt.policy, allocation);
     alias Result = RegressionResult!Fit;
     enum constant = Opt.formula.constant;
     static if (isObservationSelection!X) auto predictors = observationColumns(x);
@@ -223,18 +303,35 @@ auto tryOrdinaryLeastSquares(alias spec = Intercept.include, OlsStorage storage 
     Fit fit;
     status = layout!(T, Fit.vectors, Fit.full)(dims, constant, fit.state.layout);
     if (status != RegressionStatus.success) return Result(status);
-    int unused;
-    fit.values = allocate!(Allocation.gc, T)(unused, [fit.state.layout.result]);
-    fit.order = allocate!(Allocation.gc, size_t)(unused, [dims.coefficients]);
-    auto work = allocate!(Allocation.gc, T)(unused, [fit.state.layout.work]);
-    status = solve!constant(predictors, response, dims, threshold, fit.values.field,
-        work.field, fit.order.field, fit.state);
+    static if (allocation == Allocation.custom) bool transferred;
+    fit.values = regressionBuffer!(allocation, T)(allocator, fit.state.layout.result,
+        RegressionStatus.insufficientStorage, status);
     if (status != RegressionStatus.success) return Result(status);
+    scope(exit) static if (allocation == Allocation.custom)
+        if (!transferred) allocator.dispose(fit.values.field);
+
+    fit.order = regressionBuffer!(allocation, size_t)(allocator, dims.coefficients,
+        RegressionStatus.insufficientStorage, status);
+    if (status != RegressionStatus.success) return Result(status);
+    scope(exit) static if (allocation == Allocation.custom)
+        if (!transferred) allocator.dispose(fit.order.field);
+
+    auto work = regressionBuffer!(allocation, T)(allocator, fit.state.layout.work,
+        RegressionStatus.insufficientWorkspace, status);
+    if (status != RegressionStatus.success) return Result(status);
+    scope(exit) static if (allocation == Allocation.custom) allocator.dispose(work.field);
+    static if (allocation == Allocation.custom)
+    {
+        status = validateBuffers(predictors, response, fit.values.field, work.field, fit.order.field,
+            fit.state.layout.result, fit.state.layout.work, dims.coefficients);
+        if (status != RegressionStatus.success) return Result(status);
+    }
+    status = solve!constant(predictors, response, dims, threshold, fit.values.lightScope.field,
+        work.lightScope.field, fit.order.lightScope.field, fit.state);
+    if (status != RegressionStatus.success) return Result(status);
+    static if (allocation == Allocation.custom) transferred = true;
     return Result(status, fit);
 }
-
-/// Short name for tryOrdinaryLeastSquares.
-alias tryOls = tryOrdinaryLeastSquares;
 
 /// Fit a line, inspect the residuals and reuse the fitted statistics.
 version(mir_stat_test_regression)
@@ -335,6 +432,9 @@ version(mir_stat_test_regression)
     }
     assert(tryOls(x, y[1 .. $]).status == RegressionStatus.invalidDimensions);
     static assert(!__traits(compiles, ols!"~ age"(x, y[])));
+    static assert(!__traits(compiles, ols!(cast(OlsStorage) -1)(x, y[])));
+    const OlsStorage policy = OlsStorage.compact;
+    assert(rcOls!policy(x, y[]).coefficients == compact.coefficients);
 }
 
 version(mir_stat_test_regression)
@@ -354,4 +454,112 @@ version(mir_stat_test_regression)
     assert(failed.status == RegressionStatus.numericalFailure);
     assert(tryOls!(Intercept.exclude, OlsStorage.compact)(a[], b[]).status ==
         RegressionStatus.success);
+}
+
+/// Reference-counted results and views outlive the inputs and the original fit.
+version(mir_stat_test_regression)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.regression;
+    import std.math: fabs;
+    auto line()
+    {
+        double[3] x = [0, 1, 2], y = [1, 3, 5];
+        auto result = tryRcOls!(OlsStorage.comprehensive)(x[], y[]);
+        assert(result.status == RegressionStatus.success);
+        return result.value;
+    }
+    auto fit = line();
+    auto copy = fit;
+    fit = typeof(fit).init;
+    auto design = copy.design;
+    auto residual = copy.residuals;
+    auto beta = copy.coefficients;
+    auto order = copy.permutation;
+    auto r = copy.triangularFactor;
+    copy = typeof(copy).init;
+    assert(design[0, 1] == 1 && fabs(residual[1]) < 1e-14);
+    assert(fabs(beta[1] - 2) < 1e-14 && order[0] == 0 && fabs(r[0, 0]) > 1);
+}
+
+/// Release both retained buffers together.
+version(mir_stat_test_regression)
+@system nothrow @nogc unittest
+{
+    import mir.stat.regression;
+    import std.experimental.allocator.mallocator: Mallocator;
+    double[3] x = [1, 0, 0], y = [2, 4, 6];
+    auto result = tryMakeOls!"~ . - 1"(Mallocator.instance, x[], y[]);
+    assert(result.status == RegressionStatus.success);
+    scope(exit) disposeOls(Mallocator.instance, result.value);
+    assert(result.value.coefficients[0] == 2);
+}
+
+version(mir_stat_test_regression)
+@system unittest
+{
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: map;
+    import std.experimental.allocator.mallocator: Mallocator;
+    alias S = RegressionStatus;
+    static struct Stack
+    {
+        void[][3] blocks;
+        size_t live;
+        size_t stop = 3;
+        Exception failure;
+
+        void[] allocate(size_t bytes)
+        {
+            if (live == stop)
+            {
+                if (failure !is null) throw failure;
+                return null;
+            }
+            auto b = Mallocator.instance.allocate(bytes);
+            blocks[live++] = b;
+            return b;
+        }
+
+        bool deallocate(void[] block) nothrow
+        {
+            assert(live && blocks[live-1] is block);
+            --live;
+            return Mallocator.instance.deallocate(block);
+        }
+    }
+    double[3] x = [1, 2, 3], y = [1, 3, 5];
+    Stack stack;
+    auto model = makeOls!(OlsStorage.comprehensive)(stack, x[], y[]);
+    assert(stack.live == 2 && model.design[0, 1] == 2);
+    disposeOls(stack, model);
+    assert(!stack.live && !model.rank);
+    auto failure = new Exception("fit evaluation");
+    foreach (i; 0 .. 3)
+    {
+        stack.stop = i;
+        stack.failure = null;
+        auto result = tryMakeOls(stack, x[], y[]);
+        assert(!stack.live && !result.value.rank);
+        assert(result.status == (i == 2 ? S.insufficientWorkspace : S.insufficientStorage));
+        stack.failure = failure;
+        try
+        {
+            cast(void) tryMakeOls(stack, x[], y[]);
+            assert(0);
+        }
+        catch (Exception e) assert(e is failure && !stack.live);
+    }
+    stack.stop = 3;
+    double fail(double v) { throw failure; }
+    try
+    {
+        cast(void) tryMakeOls(stack, x[], y[].sliced.map!fail);
+        assert(0);
+    }
+    catch (Exception e) assert(e is failure && !stack.live);
+    x[] = 1;
+    assert(tryMakeOls(stack, x[], y[]).status == S.rankDeficient && !stack.live);
+    assert(tryRcOls(x[], y[]).status == S.rankDeficient);
+    static assert(!__traits(compiles, disposeOls(stack, ols(x[], y[]))));
 }
