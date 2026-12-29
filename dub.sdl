@@ -18,6 +18,11 @@ configuration "library" {
     targetType "library"
     # default or user specified mir-lapack sub-configuration is used
 }
+// Keep old frontend warnings visible without changing other test builds.
+configuration "legacy-ldc" {
+    targetType "library"
+    buildRequirements "allowWarnings" platform="ldc"
+}
 buildType "unittest" {
     buildOptions "unittests" "debugMode" "debugInfo"
     versions "mir_stat_test"

@@ -44,14 +44,13 @@ jobs:
         # Keep the compiler coverage previously provided by CircleCI.
         compiler: ldc-1.28.1
     - name: Run standard library tests
-      env:
-        # The old frontend warns about unreachable histogram template branches.
-        DFLAGS: -wi
       run: |
         ldc2 --version
         dub --version
         cpus=$(python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:2])))')
-        exec taskset -c "$cpus" bash .github/scripts/linux-resources.sh run dub test --compiler=ldc2 --build-mode=singleFile --parallel
+        exec taskset -c "$cpus" bash .github/scripts/linux-resources.sh run \
+          dub test --compiler=ldc2 --config=legacy-ldc --build=unittest \
+          --main-file=.github/scripts/legacy_ldc_main.d --build-mode=singleFile --parallel
     - name: Report kernel memory diagnostics on failure
       if: failure()
       run: bash .github/scripts/linux-resources.sh kernel
