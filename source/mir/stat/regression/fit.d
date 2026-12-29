@@ -569,8 +569,13 @@ alias tryOlsWorkspaceSize = tryOrdinaryLeastSquaresWorkspaceSize;
 Fit into caller storage sized by `olsWorkspaceSize`. The model and every
 copy borrow `result` and the first k elements of `order`, where k is the
 coefficient count. Keep those buffers alive and unchanged throughout use.
-Reusing them replaces the fit. The floating-point `work` and next k indices
-are scratch and may be reused immediately. No inputs are retained.
+Successfully reusing either buffer invalidates every previous fit, copy
+and view that borrows it. Use the newly returned fit. Earlier copies keep
+their old scalar statistics even though the buffer contents have changed.
+
+The floating-point `work` and next k elements of `order` are scratch and
+may be reused immediately. No fit borrows the inputs. Comprehensive fits
+copy the original observations into `result`.
 
 Supply exactly the requested result length and at least the requested
 work and order lengths. Used ranges must be disjoint from each other and
@@ -592,6 +597,7 @@ auto ordinaryLeastSquaresWithWorkspace(alias spec = Intercept.include,
 alias olsWithWorkspace = ordinaryLeastSquaresWithWorkspace;
 
 /// Checked caller-owned fit. The native D path allocates no memory for ordinary arrays.
+/// The buffer lifetimes and reuse rules of `ordinaryLeastSquaresWithWorkspace` apply.
 auto tryOrdinaryLeastSquaresWithWorkspace(alias spec = Intercept.include,
     OlsStorage storage = OlsStorage.standard, X, Y, T)(scope auto ref X x, scope auto ref Y y,
     return scope T[] result, scope T[] work, return scope size_t[] order, real tolerance = -1)
