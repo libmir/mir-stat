@@ -25,8 +25,9 @@ private template Accumulator(T)
 /++
 Replace x with [beta, v_tail] and return tau for H = I - tau v v',
 where v[0] is implicitly one and H x_original = [beta, 0, ...].
-An empty or already triangular column gives the identity. A nonfinite
-input or unrepresentable diagonal returns NaN.
+An empty or already triangular column gives the identity. Return NaN for
+nonfinite input, an unrepresentable diagonal or a reflector tail that
+loses information through underflow. Failure may partially overwrite x.
 +/
 package Element!X householderInPlace(X)(scope X x)
     if (!isStaticArray!X && vector!X && __traits(compiles, (x[0] = Element!X(0))))
@@ -57,7 +58,22 @@ package Element!X householderInPlace(X)(scope X x)
     if (alpha >= 0) beta = -beta;
     const tau = 1 - alpha / beta;
     foreach (i; 1 .. x.length)
-        x[i] = cast(T)(-(x[i] / beta) / tau);
+    {
+        const T original = x[i];
+        const T tail = cast(T)(-(original / beta) / tau);
+        if (fabs(tail) < T.min_normal && original != 0)
+        {
+            // A tiny tail can multiply a large RHS. Check the stored value
+            // in normal range so a second underflow cannot hide lost bits.
+            enum scale = F(1) / T.epsilon;
+            // Halve both sides to avoid overflow in alpha - beta and
+            // avoid reconstructing that denominator from a rounded tau.
+            const halfDenominator = alpha / 2 - beta / 2;
+            if (tail * scale * halfDenominator != original * scale / 2)
+                return T.nan;
+        }
+        x[i] = tail;
+    }
     x[0] = cast(T) beta;
     return cast(T) tau;
 }
@@ -174,6 +190,38 @@ version(mir_stat_test_qr)
         T[2] v = [T.nan, 0];
         x[1] = 0;
         assert(applyHouseholder(v[], T(2), x[]) && x[0] == -T.max);
+    }}
+}
+
+version(mir_stat_test_qr)
+@safe pure nothrow @nogc unittest
+{
+    import std.math: isNaN;
+    import std.meta: AliasSeq;
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        const T tiny = T.min_normal * T.epsilon;
+        // With tau = 2 the tail rounds to zero or to a nonzero neighbor.
+        foreach (k; [1, 3])
+        {
+            T[2] lost = [1, k * tiny];
+            assert(isNaN(householderInPlace(lost[])));
+        }
+        // A subnormal reconstruction rounds 2.5 * tiny back to 2 * tiny.
+        T[2] rounded = [1.25, 2 * tiny];
+        assert(isNaN(householderInPlace(rounded[])));
+
+        T[2] exact = [-1, 2 * tiny];
+        assert(householderInPlace(exact[]) == 2);
+        assert(exact[0] == 1 && exact[1] == -tiny);
+
+        // The denominator is exactly 8, even though tau = 8/5 rounds.
+        foreach (q; [3, 13])
+        {
+            T[3] v = [3, 4, 8 * q * tiny];
+            assert(!isNaN(householderInPlace(v[])));
+            assert(v[0] == -5 && v[2] == q * tiny);
+        }
     }}
 }
 

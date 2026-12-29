@@ -543,7 +543,9 @@ result through `allocator.dispose(result.field)`.
 including a deficient factor.
 A numerical failure reports the one-based step. An input failing the
 finite check reports its original one-based column capped at k. Discard
-partial factors. The native algorithm recomputes trailing norms in scaled
+partial factors. A reflector tail that underflows to zero or a subnormal
+value must reproduce the original entry when rescaled, or the step fails.
+The native algorithm recomputes trailing norms in scaled
 units, preferring the first remaining column on ties. Use finite inputs
 and scale extreme data before factorization when necessary. QR does
 not shift, equilibrate or otherwise change the model. For uniformly

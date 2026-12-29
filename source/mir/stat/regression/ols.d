@@ -53,8 +53,8 @@ using the reciprocal condition of leading triangular blocks.
 Returns: A GC-owned contiguous vector in original units, with the optional
     intercept first and slopes in input row order.
 Throws: `RegressionException` for invalid input, deficient rank or numerical
-    failure, including underflow that loses predictor information during
-    scaling or a nonzero slope that rounds to zero in its original units.
+    failure, including destructive underflow during predictor scaling or
+    reflector storage, or a nonzero slope that rounds to zero in its original units.
     Exceptions from computed inputs propagate.
 +/
 auto ordinaryLeastSquaresCoefficients(Intercept intercept = Intercept.include, X, Y)(
@@ -796,6 +796,42 @@ version(mir_stat_test_regression)
         T[2] z = [0, 2];
         auto line = olsCoefficients(z[], samples[0 .. 2]);
         assert(fabs(line[0] - 1) < 16 * T.epsilon && fabs(line[1] - 2) < 16 * T.epsilon);
+    }}
+}
+
+version(mir_stat_test_regression)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+    import std.math: ldexp;
+    import std.meta: AliasSeq;
+    alias S = RegressionStatus;
+    enum omit = Intercept.exclude;
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        // All entries survive predictor scaling. The first reflector must
+        // store half of k times the smallest subnormal. Both slopes are 1.
+        const T v = ldexp(T(1), T.max_exp - 4);
+        const T u = ldexp(T(1), T.max_exp - 4 + T.min_exp - T.mant_dig);
+        T[olsCoefficientsWorkspaceSize!(T, omit)(2, 2)] work;
+        size_t[2] order;
+        foreach (k; 1 .. 5)
+        {
+            T[4] data = [v, k * u, 0, u];
+            T[2] y = [v, (k + 1) * u], beta = [42, 42];
+            auto status = tryOlsCoefficientsWithWorkspace!omit(
+                data[].sliced(2, 2), y[], beta[], work[], order[]);
+            if (k % 2)
+            {
+                assert(status == S.numericalFailure);
+                assert(beta[0] == 42 && beta[1] == 42);
+            }
+            else
+            {
+                assert(status == S.success);
+                assert(beta[0] == 1 && beta[1] == 1);
+            }
+        }
     }}
 }
 
