@@ -16,12 +16,20 @@ version(mir_stat_test_regression)
 {
     import mir.stat.regression;
     import mir.ndslice.slice: sliced;
-    import std.math: fabs;
+    import std.math: fabs, sqrt;
+
+    // Certified residual degrees of freedom, regression and residual
+    // sums of squares, residual standard deviation and R-squared.
+    struct Reference
+    {
+        size_t df;
+        double explained, residual, error, r2;
+    }
 
     // Use relative error per coefficient. The raw powers in Filip and the
     // cancellation in noisy Wampler data lose digits even with pivoted QR.
     void check(Intercept intercept = Intercept.include)(string name, const double[] predictors,
-        const double[] y, const double[] certified, double tolerance)
+        const double[] y, const double[] certified, double tolerance, Reference reference)
     {
         const p = certified.length - (intercept == Intercept.include);
         const n = y.length;
@@ -39,6 +47,27 @@ version(mir_stat_test_regression)
         auto result = tryOlsCoefficients!intercept(design.sliced(p, n), y);
         assert(result.status == RegressionStatus.success, name);
         assert(result.value.length == certified.length, name);
+        auto fit = ols!intercept(design.sliced(p, n), y);
+        assert(fit.coefficients == result.value, name);
+        assert(fit.residualDegreesOfFreedom == reference.df, name);
+        // Raw powers in Filip make the high-degree design ill-conditioned.
+        const tol = name == "Filip" ? 5e-7 : 5e-11;
+        assert(fabs(fit.explainedSumOfSquares / reference.explained - 1) < tol, name);
+        assert(fabs(fit.rSquared / reference.r2 - 1) < tol, name);
+        if (reference.residual)
+        {
+            assert(fabs(fit.residualSumOfSquares / reference.residual - 1) < tol, name);
+            assert(fabs(fit.residualStandardError / reference.error - 1) < tol, name);
+        }
+        else
+        {
+            // Wampler1 and Wampler2 are exact fits in exact arithmetic.
+            assert(sqrt(fit.residualSumOfSquares / reference.explained) < 64 * double.epsilon, name);
+        }
+        const norm = sqrt(reference.explained + reference.residual);
+        foreach (i, value; y)
+            assert(fabs(fit.fittedValues[i] + fit.residuals[i] - value) <=
+                64 * double.epsilon * (norm + fabs(value)), name);
         foreach (i, b; certified)
         {
             const relative = fabs((result.value[i] - b) / b);
@@ -60,7 +89,9 @@ version(mir_stat_test_regression)
             888.8, 119.6, 0.3, 0.6, 557.6, 339.3, 888,
             998.5, 778.9, 10.2, 117.6, 228.9, 668.4, 449.2,
             0.2],
-        [-0.262323073774029, 1.00211681802045], 5e-12);
+        [-0.262323073774029, 1.00211681802045], 5e-12,
+        Reference(34, 4255954.13232369, 26.6173985294224,
+            0.884796396144373, 0.999993745883712));
 
     check("Pontius", [
             150000, 300000, 450000, 600000, 750000, 900000,
@@ -77,7 +108,9 @@ version(mir_stat_test_regression)
             0.22018, 0.32939, 0.43886, 0.54798, 0.65739, 0.76596, 0.87474,
             0.983, 1.0915, 1.20004, 1.30818, 1.41613, 1.52408, 1.63159,
             1.73965, 1.84696, 1.95445, 2.06177, 2.16829],
-        [0.000673565789473684, 7.32059160401003e-7, -3.16081871345029e-15], 2e-11);
+        [0.000673565789473684, 7.32059160401003e-7, -3.16081871345029e-15], 2e-11,
+        Reference(37, 15.6040343244198, 0.155761768796992E-05,
+            0.205177424076185E-03, 0.999999900178537));
 
     check!(Intercept.exclude)("NoInt1", [
             60, 61, 62, 63, 64, 65,
@@ -85,11 +118,15 @@ version(mir_stat_test_regression)
         [
             130, 131, 132, 133, 134, 135, 136,
             137, 138, 139, 140],
-        [2.07438016528926], 1e-14);
+        [2.07438016528926], 1e-14,
+        Reference(10, 200457.727272727, 127.272727272727,
+            3.56753034006338, 0.999365492298663));
 
     check!(Intercept.exclude)("NoInt2", [4, 5, 6],
         [3, 4, 4],
-        [0.727272727272727], 1e-14);
+        [0.727272727272727], 1e-14,
+        Reference(2, 40.7272727272727, 0.272727272727273,
+            0.369274472937998, 0.993348115299335));
 
     check("Longley", [
             83, 88.5, 88.2, 89.5, 96.2, 98.1, 99, 100,
@@ -109,7 +146,9 @@ version(mir_stat_test_regression)
             66019, 67857, 68169, 66513, 68655, 69564, 69331, 70551],
         [
             -3482258.63459582, 15.0618722713733, -0.035819179292591, -2.02022980381683,
-            -1.03322686717359, -0.0511041056535807, 1829.15146461355], 1e-12);
+            -1.03322686717359, -0.0511041056535807, 1829.15146461355], 1e-12,
+        Reference(9, 184172401.944494, 836424.055505915,
+            304.854073561965, 0.995479004577296));
 
     check("Filip", [
             -6.860120914, -4.324130045, -4.358625055, -4.358426747, -6.955852379, -6.661145254,
@@ -142,7 +181,9 @@ version(mir_stat_test_regression)
         [
             -1467.4896142298, -2772.17959193342, -2316.37108160893, -1127.97394098372,
             -354.478233703349, -75.1242017393757, -10.8753180355343, -1.06221498588947,
-            -0.0670191154593408, -0.00246781078275479, -0.0000402962525080404], 1e-7);
+            -0.0670191154593408, -0.00246781078275479, -0.0000402962525080404], 1e-7,
+        Reference(71, 0.242391619837339, 0.795851382172941E-03,
+            0.334801051324544E-02, 0.996727416185620));
 
     static immutable double[21] grid = [
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
@@ -155,7 +196,9 @@ version(mir_stat_test_regression)
             579195, 813616, 1118481, 1508598, 2000719, 2613660, 3368421],
         [
             1, 1, 1, 1,
-            1, 1], 2e-9);
+            1, 1], 2e-9,
+        Reference(15, 18814317208116.7, 0.000000000000000,
+            0.000000000000000, 1.00000000000000));
 
     check("Wampler2", grid,
         [
@@ -164,7 +207,9 @@ version(mir_stat_test_regression)
             16.32384, 20.78125, 26.29536, 33.05367, 41.26528, 51.16209, 63],
         [
             1, 0.1, 0.01, 0.001,
-            0.0001, 0.00001], 5e-12);
+            0.0001, 0.00001], 5e-12,
+        Reference(15, 6602.91858365167, 0.000000000000000,
+            0.000000000000000, 1.00000000000000));
 
     check("Wampler3", grid,
         [
@@ -173,7 +218,9 @@ version(mir_stat_test_regression)
             581243, 811568, 1121004, 1506550, 2002767, 2611612, 3369180],
         [
             1, 1, 1, 1,
-            1, 1], 2e-9);
+            1, 1], 2e-9,
+        Reference(15, 18814317208116.7, 83554268.0000000,
+            2360.14502379268, 0.999995559025820));
 
     check("Wampler4", grid,
         [
@@ -182,7 +229,9 @@ version(mir_stat_test_regression)
             783995, 608816, 1370781, 1303798, 2205519, 2408860, 3444321],
         [
             1, 1, 1, 1,
-            1, 1], 2e-8);
+            1, 1], 2e-8,
+        Reference(15, 18814317208116.7, 835542680000.000,
+            236014.502379268, 0.957478440825662));
 
     check("Wampler5", grid,
         [
@@ -191,5 +240,7 @@ version(mir_stat_test_regression)
             21059195, -19666384, 26348481, -18971402, 22480719, -17866340, 10958421],
         [
             1, 1, 1, 1,
-            1, 1], 2e-6);
+            1, 1], 2e-6,
+        Reference(15, 18814317208116.7, 0.835542680000000E+16,
+            23601450.2379268, 0.224668921574940E-02));
 }
