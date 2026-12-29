@@ -11,7 +11,7 @@ version(mir_stat_test_blas) version = mir_stat_test_regression;
 import mir.stat.internal.linearAlgebra.allocation: Allocation, AllocatedSlice;
 import mir.stat.internal.linearAlgebra.types: Element, isObservationSelection, observationColumns;
 import mir.stat.regression.errors: RegressionStatus, RegressionResult;
-import mir.stat.regression.ols: Intercept, regressionBuffer;
+import mir.stat.regression.coefficients: Intercept, regressionBuffer;
 import mir.stat.regression.internal.formula: OlsSpec;
 import mir.stat.regression.internal.ols: compatibleOls, OlsDimensions, validate, validateBuffers, solve;
 import mir.stat.regression.internal.fit: FitState, layout;
@@ -667,13 +667,24 @@ version(mir_stat_test_regression)
     assert(fabs(fit.rSquared - 4.0 / 7) < 1e-14);
 }
 
+/// Use fully qualified names with a static import.
 version(mir_stat_test_regression)
 @safe pure unittest
 {
+    static import mir.stat.regression;
+    double[3] x = [-1, 0, 1], y = [2, 1, 6];
+    auto fit = mir.stat.regression.ols(x[], y[]);
+    assert(fit.coefficients == mir.stat.regression.olsCoefficients(x[], y[]));
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
     import mir.ndslice.slice: sliced;
     import std.math: fabs;
     double[3] x = [-1, 0, 1], y = [2, 1, 6];
-    auto compact = ols!(OlsStorage.compact)(x[], y[]);
+    auto compact = mir.stat.regression.ols!(OlsStorage.compact)(x[], y[]);
     static assert(!__traits(compiles, compact.residuals));
     static assert(!__traits(compiles, compact.design));
     static assert(!__traits(compiles, { compact.coefficients[0] = 1; }));

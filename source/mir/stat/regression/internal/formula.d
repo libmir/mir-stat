@@ -5,7 +5,7 @@ Copyright: 2026 Mir Stat Authors.
 +/
 module mir.stat.regression.internal.formula;
 
-import mir.stat.regression.ols: Intercept;
+import mir.stat.regression.coefficients: Intercept;
 import std.traits: Unqual;
 
 private string compact(string formula) @safe pure

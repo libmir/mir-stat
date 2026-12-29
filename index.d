@@ -20,7 +20,7 @@ $(BOOKTABLE ,
     $(TR $(TDNW $(MREF mir,stat,descriptive,weighted)) $(TD Descriptive statistics with weights ))
     $(LEADINGROW Regression)
     $(TR $(TDNW $(MREF mir,stat,regression)) $(TD Regression models and coefficient estimation ))
-    $(TR $(TDNW $(MREF mir,stat,regression,ols)) $(TD Ordinary least squares coefficients ))
+    $(TR $(TDNW $(MREF mir,stat,regression,coefficients)) $(TD Ordinary least squares coefficients ))
     $(TR $(TDNW $(MREF mir,stat,regression,fit)) $(TD Fitted ordinary least squares models ))
     $(LEADINGROW Other Statistical Modules)
     $(TR $(TDNW $(MREF mir,stat,summation)) $(TD Accumulators for transformed values and paired products ))

@@ -4,10 +4,7 @@ Ordinary least squares coefficient estimation.
 License: $(HTTP www.apache.org/licenses/LICENSE-2.0, Apache-2.0)
 Copyright: 2026 Mir Stat Authors.
 +/
-module mir.stat.regression.ols;
-
-/// Fitted models and their storage policies.
-public import mir.stat.regression.fit;
+module mir.stat.regression.coefficients;
 
 version(mir_stat_test) version = mir_stat_test_regression;
 version(mir_stat_test_blas) version = mir_stat_test_regression;
