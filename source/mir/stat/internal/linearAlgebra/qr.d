@@ -596,9 +596,9 @@ private bool needsScaledSolve(R, X)(scope R r, scope X x)
 // to underflow or overflow before division. Normalize each substitution
 // equation, including products with the already solved entries, by a
 // common power of two. No change to the shared factor is required.
-private void scaledBackSubstitution(R, X)(scope R r, scope X x)
+private bool scaledBackSubstitution(R, X)(scope R r, scope X x)
 {
-    import std.math: frexp, ldexp;
+    import std.math: fabs, frexp, ldexp;
     import std.algorithm.comparison: max;
     import mir.math.sum: Summation, Summator;
     alias T = Element!R;
@@ -650,9 +650,23 @@ private void scaledBackSubstitution(R, X)(scope R r, scope X x)
         }
         int diagonal;
         const mantissa = frexp(r[i, i], diagonal);
-        x[i] = ldexp(value / mantissa, scale - diagonal);
-        if (!isFinite(x[i])) return;
+        const T quotient = value / mantissa;
+        const shift = scale - diagonal;
+        // Some LDC runtimes return nonzero for ldexp(0, largeExponent).
+        if (!quotient)
+        {
+            x[i] = quotient;
+            continue;
+        }
+        const T solution = ldexp(quotient, shift);
+        // A later row or the caller may magnify a tiny quotient. Check
+        // for lost bits before using it in another substitution.
+        if (!solution || !isFinite(solution) ||
+            (fabs(solution) <= T.min_normal && ldexp(solution, -shift) != quotient))
+            return false;
+        x[i] = solution;
     }
+    return true;
 }
 
 /++
@@ -664,8 +678,9 @@ be disjoint from the factor. No additional scratch is needed.
 
 On success the first n RHS rows hold the solution in factor order and
 the remaining rows hold the orthogonal residual coordinates. Output is
-in original column order. A zero diagonal or nonfinite result returns
-false without writing output. RHS may be partially overwritten.
+in original column order. A zero diagonal, nonfinite result or destructive
+underflow when rescaling a quotient returns false without writing output.
+RHS may be partially overwritten.
 +/
 package(mir.stat) bool tryQrSolveInto(A, W, P, B, X)(
     scope ref const QrFactor!(A, W, P) factor, scope auto ref B rhs, scope auto ref X output)
@@ -695,8 +710,12 @@ package(mir.stat) bool tryQrSolveInto(A, W, P, B, X)(
     auto x = rhs.lightScope[0 .. n];
     if (needsScaledSolve(r, x))
     {
-        static if (B.N == 1) scaledBackSubstitution(r, x);
-        else foreach (j; 0 .. x.length!1) scaledBackSubstitution(r, x.universal.transposed[j]);
+        static if (B.N == 1)
+        {
+            if (!scaledBackSubstitution(r, x)) return false;
+        }
+        else foreach (j; 0 .. x.length!1)
+            if (!scaledBackSubstitution(r, x.universal.transposed[j])) return false;
     }
     else static if (B.N == 1)
         triangularVectorInPlace!(true, TrianglePolicy.upper)(r, x);
@@ -1196,6 +1215,45 @@ version(mir_stat_test_qr)
         rhs[2 .. $] = term;
         assert(tryQrSolveInto(f, rhs[].sliced, x[].sliced));
         assert(x[0] == 960 * term && x[1] == -x[0]);
+    }}
+}
+
+// A rounded quotient can corrupt an earlier row or a later change of units.
+version(mir_stat_test_qr)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+    import std.meta: AliasSeq;
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        const T tiny = T.min_normal * T.epsilon;
+        T[1] data = [2], tau, rhs = [tiny], solution = [42];
+        auto f = qrStorage(data[].sliced(1, 1), tau[].sliced);
+        assert(tryQrDecomposeInPlace(f) == 0);
+        assert(!tryQrSolveInto(f, rhs[].sliced, solution[].sliced));
+        assert(solution[0] == 42);
+        // A half-ulp below the normal range rounds up to min_normal.
+        rhs[0] = 2 * T.min_normal - tiny;
+        assert(!tryQrSolveInto(f, rhs[].sliced, solution[].sliced));
+        assert(solution[0] == 42);
+        rhs[0] = 2 * T.min_normal;
+        assert(tryQrSolveInto(f, rhs[].sliced, solution[].sliced));
+        assert(solution[0] == T.min_normal);
+        T[2] batch = [2 * tiny, 3 * tiny], output = [42, 42];
+        assert(!tryQrSolveInto(f, batch[].sliced(1, 2), output[].sliced(1, 2)));
+        assert(output[0] == 42 && output[1] == 42);
+        batch[0] = 2 * tiny;
+        batch[1] = 4 * tiny;
+        assert(tryQrSolveInto(f, batch[].sliced(1, 2), output[].sliced(1, 2)));
+        assert(output[0] == tiny && output[1] == 2 * tiny);
+
+        // Exact cancellation in the first row must survive a large shift.
+        T[4] upper = [tiny, 1, 0, 1];
+        T[2] weights, b = [1, 1];
+        auto g = qrStorage(upper[].sliced(2, 2), weights[].sliced);
+        assert(tryQrDecomposeInPlace(g) == 0);
+        assert(tryQrSolveInto(g, b[].sliced, output[].sliced));
+        assert(output[0] == 0 && output[1] == 1);
     }}
 }
 
