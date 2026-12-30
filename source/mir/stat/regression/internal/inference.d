@@ -14,7 +14,7 @@ import std.math: frexp, isFinite, sqrt;
 
 package(mir.stat.regression):
 
-enum Measure { covariance, errors, t, probability, confidence }
+enum Measure { covariance, errors, t, probability, confidence, mean, prediction }
 
 bool validLevel(real level) @safe pure nothrow @nogc
 {
@@ -197,6 +197,79 @@ RegressionStatus coefficientsInto(Measure what, M, T)(scope ref const M model,
                 }
             }
         }
+    }
+    return RegressionStatus.success;
+}
+
+// Solve R' u = P' z for each new design point. The squared norm of u
+// is the leverage. A new observation contributes one more variance unit.
+RegressionStatus intervalsInto(Measure what, M, X, T)(scope ref const M fit,
+    scope ref X input, scope T[] result, scope T[] work, real level)
+{
+    import mir.stat.internal.linearAlgebra.norms: ScaledSquares;
+    import std.math: ldexp;
+    static if (is(T == float)) alias F = double;
+    else alias F = T;
+
+    const n = result.length / 2;
+    const k = fit.rank;
+    const df = fit.residualDegreesOfFreedom;
+    const residual = fit.state.residual;
+    int criticalShift;
+    const critical = df ? criticalValue!F(level, df, criticalShift) : F.nan;
+    const sigma = df ? F(residual.fraction) / sqrt(F(df)) : F.nan;
+    auto data = fit.values.lightScope.field;
+    auto permutation = fit.order.lightScope.field;
+    auto rt = lower(fit);
+    auto row = work[0 .. k];
+    auto u = work[k .. 2*k];
+    foreach (i; 0 .. n)
+    {
+        F center;
+        int base;
+        auto status = fit.predictPoint!true(input, i, center, base, row);
+        if (status != RegressionStatus.success) return status;
+        const prediction = cast(T) restoreScale(center, base);
+        if (!isFinite(prediction)) return RegressionStatus.numericalFailure;
+        if (!df || !sigma)
+        {
+            result[i] = result[n+i] = df ? prediction : T.nan;
+            continue;
+        }
+        if (fit.hasIntercept) row[0] = 1;
+
+        // A prediction can be finite even when a predictor divided by
+        // its training unit overflows. Reuse the consumed row for powers
+        // of two and put the whole right-hand side on a common scale.
+        int peak = what == Measure.prediction ? 0 : int.min;
+        foreach (a, j; permutation)
+        {
+            F delta = F(row[j]) - data[2*k+j];
+            int extra;
+            if (!isFinite(delta))
+            {
+                delta = F(row[j]) / 2 - F(data[2*k+j]) / 2;
+                extra = 1;
+            }
+            int exponent;
+            u[a] = cast(T) frexp(delta, exponent);
+            exponent += extra - power(data[3*k+j]);
+            row[j] = exponent;
+            if (delta && exponent > peak) peak = exponent;
+        }
+        if (peak == int.min) peak = 0;
+        foreach (a, j; permutation)
+            if (u[a]) u[a] = ldexp(u[a], cast(int) row[j] - peak);
+        triangularVectorInPlace!(true, TrianglePolicy.lower)(rt, u.sliced);
+        ScaledSquares!(F, true) ss;
+        static if (what == Measure.prediction) ss.put(restoreScale(F(1), -peak));
+        foreach (v; u) ss.put(v);
+        const norm = ss.norm;
+        if (!isFinite(norm)) return RegressionStatus.numericalFailure;
+        int shift;
+        const width = critical * sigma * frexp(norm, shift);
+        bounds(center, base, width, residual.exponent + shift + peak + criticalShift,
+            result[i], result[n+i]);
     }
     return RegressionStatus.success;
 }

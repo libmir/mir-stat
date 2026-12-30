@@ -279,7 +279,7 @@ struct OlsFit(T, OlsStorage retention = OlsStorage.standard, Allocation allocati
         return Result(status, output);
     }
 
-    private RegressionStatus predictionShape(X)(scope ref X x, out size_t n) const scope
+    package(mir.stat.regression) RegressionStatus predictionShape(X)(scope ref X x, out size_t n) const scope
     {
         if (!rank) return RegressionStatus.uninitialized;
         static if (X.N == 1)
@@ -297,35 +297,51 @@ struct OlsFit(T, OlsStorage retention = OlsStorage.standard, Allocation allocati
         return RegressionStatus.success;
     }
 
+    static if (is(T == float)) private alias PredictionType = double;
+    else private alias PredictionType = T;
+
     private RegressionStatus project(X)(scope ref X x, scope T[] output) const scope
+    {
+        import mir.stat.regression.internal.ols: restoreScale;
+        import std.math: isFinite;
+        foreach (i, ref value; output)
+        {
+            PredictionType center;
+            int base;
+            auto status = predictPoint!false(x, i, center, base);
+            if (status != RegressionStatus.success) return status;
+            value = cast(T) restoreScale(center, base);
+            if (!isFinite(value)) return RegressionStatus.numericalFailure;
+        }
+        return RegressionStatus.success;
+    }
+
+    // Intervals also need the predictor values for the leverage solve.
+    // Capture them during prediction so lazy inputs are evaluated once.
+    package(mir.stat.regression) RegressionStatus predictPoint(bool capture, X)(
+        scope ref X x, size_t i, out PredictionType center, out int base, scope T[] row = null) const scope
     {
         import mir.stat.regression.internal.fit: PredictionSum;
         import std.math: isFinite;
-        static if (is(T == float)) alias F = double;
-        else alias F = T;
         const k = rank;
         auto data = values.lightScope.field;
         // Work around the training origin to avoid cancellation between
         // the original intercept and a large common predictor offset.
-        foreach (i; 0 .. output.length)
+        PredictionSum!PredictionType sum;
+        if (hasIntercept)
         {
-            PredictionSum!F sum;
-            if (hasIntercept)
-            {
-                sum.put(state.responseOrigin, 0, state.responseUnit, 1);
-                sum.put(data[k], 0, 1, 1);
-            }
-            foreach (j; size_t(hasIntercept) .. k)
-            {
-                static if (X.N == 1) const v = x[i];
-                else const v = x[j - hasIntercept, i];
-                if (!isFinite(v)) return RegressionStatus.nonfiniteInput;
-                sum.put(v, data[2*k + j], data[3*k + j], data[k + j]);
-            }
-            const value = cast(T) sum.value(state.responseUnit);
-            if (!isFinite(value)) return RegressionStatus.numericalFailure;
-            output[i] = value;
+            sum.put(state.responseOrigin, 0, state.responseUnit, 1);
+            sum.put(data[k], 0, 1, 1);
         }
+        foreach (j; size_t(hasIntercept) .. k)
+        {
+            static if (X.N == 1) const v = x[i];
+            else const v = x[j - hasIntercept, i];
+            if (!isFinite(v)) return RegressionStatus.nonfiniteInput;
+            static if (capture) row[j] = v;
+            sum.put(v, data[2*k + j], data[3*k + j], data[k + j]);
+        }
+        center = sum.scaledValue(state.responseUnit, base);
         return RegressionStatus.success;
     }
 

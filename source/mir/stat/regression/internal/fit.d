@@ -121,11 +121,11 @@ struct PredictionSum(F)
         extended = true;
     }
 
-    F value(F unit) @safe pure nothrow @nogc
+    F scaledValue(F unit, out int exponent) @safe pure nothrow @nogc
     {
-        int exponent;
         frexp(unit, exponent);
-        if (!extended) return restoreScale(sums[2].sum, exponent - 1);
+        --exponent;
+        if (!extended) return sums[2].sum;
 
         // Carry the rounded sum and its correction into the next smaller
         // scale before rounding that scale. Adjacent scales can cancel.
@@ -139,12 +139,16 @@ struct PredictionSum(F)
             // cannot affect the result. Avoid overflow on rescaling.
             enum F cutoff = 2.0L ^^ (F.max_exp - step - 1);
             if (fabs(carry.s) >= cutoff)
-                return restoreScale(carry.s, (i - 2) * step + exponent - 1);
+            {
+                exponent += (i - 2) * step;
+                return carry.s;
+            }
             total = sums[i - 1];
             if (carry.s) total.put(ldexp(carry.s, step));
             if (carry.c) total.put(ldexp(carry.c, step));
         }
-        return restoreScale(total.sum, exponent - 1 - 2 * step);
+        exponent -= 2 * step;
+        return total.sum;
     }
 }
 
