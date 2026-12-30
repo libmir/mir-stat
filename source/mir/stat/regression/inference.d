@@ -510,6 +510,14 @@ version(mir_stat_test_regression)
     double[3] b = [0, 0, tiny];
     auto ill = ols!"~ . - 1"(a[].sliced(2, 3), b[], 0);
     assert(ill.covarianceMatrix.field == [1.0, -1, -1, 1]);
+    // The cross term is subnormal before applying the residual variance.
+    import std.math: fabs;
+    double[6] axes = [1.875, 0, 0, double.min_normal * double.epsilon, 1.625, 0];
+    double[3] errors = [0, 0, ldexp(1.0, 511)];
+    auto diagonal = ols!"~ . - 1"(axes[].sliced(2, 3), errors[]);
+    const cross = -double.epsilon / (1.875 * 1.625 * 1.625);
+    assert(fabs(diagonal.covarianceMatrix[0, 1] / cross - 1) < 1e-14);
+
     // A still smaller pivot makes even the first solve unrepresentable.
     a[4] = ldexp(1.0, -1070);
     auto singular = ols!"~ . - 1"(a[].sliced(2, 3), b[], 0);
@@ -896,4 +904,38 @@ version(mir_stat_test_regression)
     points[0] = -2*unit;
     auto far = ols(x[], y[]).meanConfidenceIntervals(points[], 0.5);
     assert(fabs(far[1, 0] - (1 + sqrt(57.0))) < 1e-13);
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    import std.math: fabs, isNaN, ldexp, sqrt;
+
+    // The norm of two minimal subnormal residuals rounds to a single
+    // unit. Recover the unrounded norm before dividing by sqrt(df).
+    enum m = double.min_normal;
+    enum q = m * double.epsilon;
+    double[8] x = [1, 0, 0, 0, 0, m, 0, 0];
+    double[4] y = [1, q, q, q];
+    auto fit = ols!"~ . - 1"(x[].sliced(2, 4), y[]);
+    assert(fit.standardErrors[1] == double.epsilon);
+    assert(fit.tStatistics[1] == 1);
+    assert(fabs(fit.pValues[1] - (1 - 1/sqrt(3.0))) < 1e-14);
+
+    // The two-sided probability rounds to one unit, each half to zero.
+    y[1] = ldexp(1.25, -537);
+    y[2] = 0;
+    auto tail = ols!"~ . - 1"(x[0 .. 3], y[0 .. 3]);
+    assert(tail.pValues[0] == q && tail.fTest.pValue == q);
+
+    // With zero residuals even a very small admitted pivot needs no
+    // solve. Keep the zero-over-zero test undefined.
+    double[6] a = [1, 0, 0, 1, ldexp(1.0, -1070), 0];
+    double[3] b = [1, 0, 0];
+    auto exact = ols!"~ . - 1"(a[].sliced(2, 3), b[], 0);
+    assert(exact.standardErrors[0] == 0 && exact.covarianceMatrix[1, 1] == 0);
+    assert(exact.tStatistics[0] == double.infinity && isNaN(exact.pValues[1]));
+    assert(exact.confidenceIntervals(0.95).field == [1.0, 0, 1, 0]);
 }

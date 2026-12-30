@@ -25,22 +25,11 @@ struct OlsNorm(T)
         else alias F = T;
         ScaledSquares!(F, true) squares;
         foreach (v; values) squares.put(v);
-        F norm = squares.norm;
-        if (!norm) return OlsNorm.init;
-        int extra;
-        if (!isFinite(norm))
-        {
-            // Divide by a power of two greater than sqrt(length).
-            extra = 1;
-            for (size_t n = values.length; n > 1; n >>= 2) ++extra;
-            squares = typeof(squares).init;
-            foreach (v; values) squares.put(ldexp(F(v), -extra));
-            norm = squares.norm;
-        }
         int e, u;
-        const f = frexp(norm, e);
+        const f = squares.frexpNorm(e);
+        if (!f) return OlsNorm.init;
         frexp(unit, u);
-        return OlsNorm(cast(T) f, e + u - 1 + extra);
+        return OlsNorm(cast(T) f, e + u - 1);
     }
 
     T squared() const @safe pure nothrow @nogc

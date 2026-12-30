@@ -29,7 +29,8 @@ version(mir_stat_test_regression)
     // Use relative error per coefficient. The raw powers in Filip and the
     // cancellation in noisy Wampler data lose digits even with pivoted QR.
     void check(Intercept intercept = Intercept.include)(string name, const double[] predictors,
-        const double[] y, const double[] certified, double tolerance, Reference reference)
+        const double[] y, const double[] certified, double tolerance, Reference reference,
+        const double[] errors, double statistic)
     {
         const p = certified.length - (intercept == Intercept.include);
         const n = y.length;
@@ -64,6 +65,24 @@ version(mir_stat_test_regression)
             // Wampler1 and Wampler2 are exact fits in exact arithmetic.
             assert(sqrt(fit.residualSumOfSquares / reference.explained) < 64 * double.epsilon, name);
         }
+        auto se = fit.standardErrors;
+        auto covariance = fit.covarianceMatrix;
+        auto test = fit.fTest;
+        assert(test.numeratorDegreesOfFreedom == p && test.denominatorDegreesOfFreedom == reference.df, name);
+        assert(test.pValue >= 0 && test.pValue <= 1, name);
+        assert(errors.length == se.length, name);
+        if (reference.residual)
+            assert(fabs(test.statistic / statistic - 1) < 2 * tol, name);
+        else
+            assert(test.statistic > 1e26 && test.pValue < 1e-150, name);
+        foreach (i, error; errors)
+        {
+            if (error)
+                assert(fabs(se[i] / error - 1) < tol, name);
+            else
+                assert(se[i] < 64 * double.epsilon * sqrt(reference.explained), name);
+            assert(fabs(covariance[i, i] - se[i] * se[i]) <= 4 * double.epsilon * covariance[i, i], name);
+        }
         const norm = sqrt(reference.explained + reference.residual);
         foreach (i, value; y)
             assert(fabs(fit.fittedValues[i] + fit.residuals[i] - value) <=
@@ -91,7 +110,8 @@ version(mir_stat_test_regression)
             0.2],
         [-0.262323073774029, 1.00211681802045], 5e-12,
         Reference(34, 4255954.13232369, 26.6173985294224,
-            0.884796396144373, 0.999993745883712));
+            0.884796396144373, 0.999993745883712),
+        [0.232818234301152, 0.429796848199937E-03], 5436385.54079785);
 
     check("Pontius", [
             150000, 300000, 450000, 600000, 750000, 900000,
@@ -110,7 +130,8 @@ version(mir_stat_test_regression)
             1.73965, 1.84696, 1.95445, 2.06177, 2.16829],
         [0.000673565789473684, 7.32059160401003e-7, -3.16081871345029e-15], 2e-11,
         Reference(37, 15.6040343244198, 0.155761768796992E-05,
-            0.205177424076185E-03, 0.999999900178537));
+            0.205177424076185E-03, 0.999999900178537),
+        [0.107938612033077E-03, 0.157817399981659E-09, 0.486652849992036E-16], 185330865.995752);
 
     check!(Intercept.exclude)("NoInt1", [
             60, 61, 62, 63, 64, 65,
@@ -120,13 +141,15 @@ version(mir_stat_test_regression)
             137, 138, 139, 140],
         [2.07438016528926], 1e-14,
         Reference(10, 200457.727272727, 127.272727272727,
-            3.56753034006338, 0.999365492298663));
+            3.56753034006338, 0.999365492298663),
+        [0.165289256198347E-01], 15750.2500000000);
 
     check!(Intercept.exclude)("NoInt2", [4, 5, 6],
         [3, 4, 4],
         [0.727272727272727], 1e-14,
         Reference(2, 40.7272727272727, 0.272727272727273,
-            0.369274472937998, 0.993348115299335));
+            0.369274472937998, 0.993348115299335),
+        [0.420827318078432E-01], 298.6666666666667);
 
     check("Longley", [
             83, 88.5, 88.2, 89.5, 96.2, 98.1, 99, 100,
@@ -148,7 +171,10 @@ version(mir_stat_test_regression)
             -3482258.63459582, 15.0618722713733, -0.035819179292591, -2.02022980381683,
             -1.03322686717359, -0.0511041056535807, 1829.15146461355], 1e-12,
         Reference(9, 184172401.944494, 836424.055505915,
-            304.854073561965, 0.995479004577296));
+            304.854073561965, 0.995479004577296),
+        [890420.383607373, 84.9149257747669, 0.334910077722432E-01,
+         0.488399681651699, 0.214274163161675, 0.226073200069370,
+         455.478499142212], 330.285339234588);
 
     check("Filip", [
             -6.860120914, -4.324130045, -4.358625055, -4.358426747, -6.955852379, -6.661145254,
@@ -183,7 +209,11 @@ version(mir_stat_test_regression)
             -354.478233703349, -75.1242017393757, -10.8753180355343, -1.06221498588947,
             -0.0670191154593408, -0.00246781078275479, -0.0000402962525080404], 1e-7,
         Reference(71, 0.242391619837339, 0.795851382172941E-03,
-            0.334801051324544E-02, 0.996727416185620));
+            0.334801051324544E-02, 0.996727416185620),
+        [298.084530995537, 559.779865474950, 466.477572127796,
+         227.204274477751, 71.6478660875927, 15.2897178747400,
+         2.23691159816033, 0.221624321934227, 0.142363763154724E-01,
+         0.535617408889821E-03, 0.896632837373868E-05], 2162.43954511489);
 
     static immutable double[21] grid = [
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
@@ -198,7 +228,9 @@ version(mir_stat_test_regression)
             1, 1, 1, 1,
             1, 1], 2e-9,
         Reference(15, 18814317208116.7, 0.000000000000000,
-            0.000000000000000, 1.00000000000000));
+            0.000000000000000, 1.00000000000000),
+        [0, 0, 0,
+         0, 0, 0], double.infinity);
 
     check("Wampler2", grid,
         [
@@ -209,7 +241,9 @@ version(mir_stat_test_regression)
             1, 0.1, 0.01, 0.001,
             0.0001, 0.00001], 5e-12,
         Reference(15, 6602.91858365167, 0.000000000000000,
-            0.000000000000000, 1.00000000000000));
+            0.000000000000000, 1.00000000000000),
+        [0, 0, 0,
+         0, 0, 0], double.infinity);
 
     check("Wampler3", grid,
         [
@@ -220,7 +254,9 @@ version(mir_stat_test_regression)
             1, 1, 1, 1,
             1, 1], 2e-9,
         Reference(15, 18814317208116.7, 83554268.0000000,
-            2360.14502379268, 0.999995559025820));
+            2360.14502379268, 0.999995559025820),
+        [2152.32624678170, 2363.55173469681, 779.343524331583,
+         101.475507550350, 5.64566512170752, 0.112324854679312], 675524.458240122);
 
     check("Wampler4", grid,
         [
@@ -231,7 +267,9 @@ version(mir_stat_test_regression)
             1, 1, 1, 1,
             1, 1], 2e-8,
         Reference(15, 18814317208116.7, 835542680000.000,
-            236014.502379268, 0.957478440825662));
+            236014.502379268, 0.957478440825662),
+        [215232.624678170, 236355.173469681, 77934.3524331583,
+         10147.5507550350, 564.566512170752, 11.2324854679312], 67.5524458240122);
 
     check("Wampler5", grid,
         [
@@ -242,5 +280,33 @@ version(mir_stat_test_regression)
             1, 1, 1, 1,
             1, 1], 2e-6,
         Reference(15, 18814317208116.7, 0.835542680000000E+16,
-            23601450.2379268, 0.224668921574940E-02));
+            23601450.2379268, 0.224668921574940E-02),
+        [21523262.4678170, 23635517.3469681, 7793435.24331583,
+         1014755.07550350, 56456.6512170752, 1123.24854679312], 6.7552445824012241E-03);
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    import std.math: fabs, sqrt;
+
+    // Two orthogonal unit regressors, two residual degrees of freedom
+    // and unit residual variance. The t(2) and F(2,2) tails and the
+    // central t(2) quantile have elementary closed forms.
+    double[8] x = [1, 0, 0, 0, 0, 1, 0, 0];
+    double[4] y = [1, -2, 1, -1];
+    auto fit = ols!"~ . - 1"(x[].sliced(2, 4), y[]);
+    auto p = fit.pValues;
+    assert(fabs(p[0] - (1 - 1/sqrt(3.0))) < 1e-14);
+    assert(fabs(p[1] - (1 - 2/sqrt(6.0))) < 1e-14);
+    assert(fabs(fit.fTest.pValue - 2.0/7) < 1e-14);
+    foreach (level; [0.1, 0.95, 0.999999])
+    {
+        const q = level * sqrt(2 / ((1 - level) * (1 + level)));
+        auto ci = fit.confidenceIntervals(level);
+        assert(fabs((ci[1, 0] - 1) / q - 1) < 1e-13);
+        assert(fabs((ci[0, 1] + 2) / q + 1) < 1e-13);
+    }
 }

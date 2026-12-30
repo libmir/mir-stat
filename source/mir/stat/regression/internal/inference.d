@@ -105,6 +105,12 @@ RegressionStatus coefficientsInto(Measure what, M, T)(scope ref const M model,
 
     auto residual = model.state.residual;
     const sigma = F(residual.fraction) / sqrt(F(df));
+    static if (what == Measure.covariance || what == Measure.errors)
+        if (!sigma)
+        {
+            result[] = 0;
+            return RegressionStatus.success;
+        }
     static if (what == Measure.confidence)
     {
         int criticalShift;
@@ -113,22 +119,39 @@ RegressionStatus coefficientsInto(Measure what, M, T)(scope ref const M model,
     auto data = model.values.lightScope.field;
     auto permutation = model.order.lightScope.field;
     auto rt = lower(model);
+    // A tiny off-diagonal can become an ordinary covariance after
+    // restoring the residual and predictor scales. Give both solves
+    // room below one for subnormal products. Preserve overflow headroom
+    // instead when a small rank tolerance admitted very small pivots.
+    int lift;
+    static if (what == Measure.covariance)
+    {
+        import std.math: fabs;
+        lift = T.mant_dig + 4;
+        foreach (j; 0 .. k)
+            if (fabs(rt[j, j]) < T.epsilon) lift = 0;
+    }
+    const unit = restoreScale(T(1), lift);
     auto u = work[0 .. k];
     foreach (i; 0 .. k)
     {
-        // Each row of the back-transformation is a contrast. The
-        // intercept must undo the shifts of all original predictors.
-        foreach (a, j; permutation)
-            u[a] = i == j ? T(1) : i == 0 && model.hasIntercept ?
-                -data[2*k+j] / data[3*k+j] : T(0);
-        triangularVectorInPlace!(true, TrianglePolicy.lower)(rt, u.sliced);
-        ScaledSquares!(F, true) ss;
-        foreach (v; u) ss.put(v);
-        const norm = ss.norm;
-        if (!isFinite(norm)) return RegressionStatus.numericalFailure;
-        const e = residual.exponent - power(data[3*k+i]);
         int extra;
-        const se = frexp(norm, extra) * sigma;
+        F se = 0;
+        if (sigma)
+        {
+            // Each row of the back-transformation is a contrast. The
+            // intercept must undo the shifts of all original predictors.
+            foreach (a, j; permutation)
+                u[a] = i == j ? unit : i == 0 && model.hasIntercept ?
+                    -data[2*k+j] / data[3*k+j] * unit : T(0);
+            triangularVectorInPlace!(true, TrianglePolicy.lower)(rt, u.sliced);
+            ScaledSquares!(F, true) ss;
+            foreach (v; u) ss.put(v);
+            const fraction = ss.frexpNorm(extra);
+            if (!isFinite(fraction)) return RegressionStatus.numericalFailure;
+            se = fraction * sigma;
+        }
+        const e = residual.exponent - power(data[3*k+i]) - lift;
         static if (what == Measure.covariance)
         {
             // R v = u gives the remaining entries of this covariance
@@ -186,14 +209,29 @@ RegressionStatus coefficientsInto(Measure what, M, T)(scope ref const M model,
                 {
                     import mir.stat.distribution.students_t: studentsTCCDF;
                     import std.math: fabs, PI;
-                    if (df == 1 && fabs(t) == F.infinity && se)
+                    if (df == 1 && fabs(t) > 1 / sqrt(F.epsilon) && se)
                     {
                         // A Cauchy tail can survive overflow of t.
                         int exp;
                         const f = frexp(fabs(estimate), exp);
                         result[i] = cast(T) restoreScale((2 / F(PI)) * se / f, scale - exp);
                     }
-                    else result[i] = cast(T)(2 * studentsTCCDF(fabs(t), F(df)));
+                    else if (df == 2 && fabs(t) > 1 / sqrt(F.min_normal))
+                    {
+                        // The two-sided tail is 1/t² to working precision.
+                        // Squaring t first would overflow.
+                        const inverse = 1 / t;
+                        result[i] = cast(T)(inverse * inverse);
+                    }
+                    else
+                    {
+                        const probability = 2 * studentsTCCDF(fabs(t), F(df));
+                        // Recover the final bit when the one-sided tail
+                        // rounded to a subnormal before doubling.
+                        import mir.stat.distribution.f: fCCDF;
+                        result[i] = cast(T)(probability < F.min_normal && df > 2 ?
+                            fCCDF(t*t, F(1), F(df)) : probability);
+                    }
                 }
             }
         }
@@ -264,10 +302,10 @@ RegressionStatus intervalsInto(Measure what, M, X, T)(scope ref const M fit,
         ScaledSquares!(F, true) ss;
         static if (what == Measure.prediction) ss.put(restoreScale(F(1), -peak));
         foreach (v; u) ss.put(v);
-        const norm = ss.norm;
-        if (!isFinite(norm)) return RegressionStatus.numericalFailure;
         int shift;
-        const width = critical * sigma * frexp(norm, shift);
+        const fraction = ss.frexpNorm(shift);
+        if (!isFinite(fraction)) return RegressionStatus.numericalFailure;
+        const width = critical * sigma * fraction;
         bounds(center, base, width, residual.exponent + shift + peak + criticalShift,
             result[i], result[n+i]);
     }
