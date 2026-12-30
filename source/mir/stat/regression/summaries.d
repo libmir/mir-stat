@@ -7,6 +7,11 @@ and two-sided probability. The summary copies the estimates and scalar
 statistics and retains neither the fitted model nor its factorization.
 The conventions for undefined statistics match $(MREF mir,stat,regression,inference).
 
+Print the report with `writeln(fit.summary)` or `writefln("%s", fit.summary)`.
+Formatting only reads stored results. The table uses NA for undefined
+statistics and Inf for infinity. Small nonzero probabilities use scientific
+notation. Without an intercept both R-squared statistics are uncentered.
+
 License: $(HTTP www.apache.org/licenses/LICENSE-2.0, Apache-2.0)
 Copyright: 2026 Mir Stat Authors.
 +/
@@ -21,6 +26,35 @@ import mir.stat.regression.errors: RegressionResult, RegressionStatus;
 import mir.stat.regression.inference: OlsFTest, tryFTest, isFit, Scalar;
 import mir.stat.regression.internal.inference: Measure, coefficientsInto;
 import mir.stat.regression.internal.ols: validateResult;
+import mir.stat.regression.internal.summary_format: writeSummary;
+
+/// Display options for regression summaries. These do not affect inference.
+struct SummaryFormat
+{
+    /// Maximum significant digits (1 to 36) of Mir's shortest decimal.
+    uint precision = 5;
+    /// Always use scientific notation. Otherwise use it for decimal
+    /// exponents below -4 or at least the requested precision.
+    bool scientific;
+}
+
+private bool validPredictorName(string name) @safe pure nothrow @nogc
+{
+    import std.typecons: Yes;
+    import std.utf: decode, replacementDchar;
+    if (!name.length) return false;
+    size_t i;
+    while (i < name.length)
+    {
+        const start = i;
+        const c = decode!(Yes.useReplacementDchar)(name, i);
+        // Distinguish a literal U+FFFD from a decoding error.
+        if (c == replacementDchar && name[start .. i] != "\ufffd") return false;
+        if (c < ' ' || c == 127 || c == '\u0085' || c == '\u2028' || c == '\u2029')
+            return false;
+    }
+    return true;
+}
 
 /++
 Classical OLS results in original coefficient order. The four read-only
@@ -33,7 +67,7 @@ struct OlsSummary(T, Allocation allocation = Allocation.gc, bool callerOwned = f
     /// Whether this summary borrows the output of summaryWithWorkspace.
     enum borrowed = callerOwned;
 
-    private AllocatedSlice!(allocation, T, 1) values;
+    package(mir.stat.regression) AllocatedSlice!(allocation, T, 1) values;
     private size_t n;
     private bool intercept;
     private T error, r2, adjusted;
@@ -66,6 +100,46 @@ struct OlsSummary(T, Allocation allocation = Allocation.gc, bool callerOwned = f
     /// Joint test of all slopes against zero.
     @property OlsFTest!T fTest() const { return test; }
 
+    /// Stream the default report. The writer determines the inferred attributes.
+    void toString(W)(ref W writer) const scope
+    {
+        writeSummary(writer, this, null, SummaryFormat.init);
+    }
+
+    /++
+    Choose predictor names and display precision without recomputing statistics.
+    Omit names to use x1, x2, ... or pass one nonempty UTF-8 name per predictor
+    in original order, excluding the intercept. ASCII control characters and
+    Unicode line breaks are invalid. Padding counts one column per Unicode code point.
+
+    The formatted view copies the summary descriptor and borrows the name
+    array. Keep the names and any caller-owned or custom storage alive and
+    unchanged throughout its use. Throws RegressionException for invalid input.
+    For stack-backed names under DIP1000, use `view.toString(writer)` or
+    `mir.format.text(view)` if Phobos rejects passing a scoped view to writeln.
+    +/
+    auto formatted(return scope const(string)[] names = null,
+        SummaryFormat options = SummaryFormat.init) const return scope
+    {
+        return tryFormatted(names, options).orThrow();
+    }
+
+    /// Checked form of formatted. The view does not allocate or write output.
+    auto tryFormatted(return scope const(string)[] names = null,
+        SummaryFormat options = SummaryFormat.init) const return scope
+    {
+        alias View = FormattedOlsSummary!OlsSummary;
+        alias Result = RegressionResult!View;
+        if (!rank) return Result(RegressionStatus.uninitialized);
+        if (!options.precision || options.precision > 36)
+            return Result(RegressionStatus.invalidPrecision);
+        if (names.length && names.length != predictors)
+            return Result(RegressionStatus.invalidPredictorNames);
+        foreach (name; names)
+            if (!validPredictorName(name)) return Result(RegressionStatus.invalidPredictorNames);
+        return Result(RegressionStatus.success, View(this, names, options));
+    }
+
     private void capture(M)(scope ref const M fit) scope
     {
         n = fit.observations;
@@ -74,6 +148,29 @@ struct OlsSummary(T, Allocation allocation = Allocation.gc, bool callerOwned = f
         r2 = fit.rSquared;
         adjusted = fit.adjustedRSquared;
         test = tryFTest(fit).value;
+    }
+}
+
+/// Printable view returned by OlsSummary.formatted.
+struct FormattedOlsSummary(S)
+{
+    private const(S) report;
+    private const(string[]) names;
+    private const SummaryFormat options;
+
+    // Keep construction behind tryFormatted's validation.
+    private this(return scope const S report, return scope const(string)[] names,
+        SummaryFormat options) @safe pure nothrow @nogc
+    {
+        this.report = report;
+        this.names = names;
+        this.options = options;
+    }
+
+    /// Stream the table to an output range without allocating a report string.
+    void toString(W)(ref W writer) const scope
+    {
+        writeSummary(writer, report, names, options);
     }
 }
 
@@ -380,4 +477,130 @@ version(mir_stat_test_regression)
     foreach (v; output) assert(v == 42);
     auto borrowed = ols(x[], y[]).summaryWithWorkspace(output[], work[]);
     assert(borrowed.coefficients == expected.coefficients);
+}
+
+/// Print default or named coefficient tables from the same results.
+version(mir_stat_test_regression)
+unittest
+{
+    import mir.stat.regression;
+    import std.stdio: File;
+    import std.string: chomp, splitLines;
+    import std.format: format;
+    import mir.format: text;
+    import std.algorithm: canFind;
+    double[3] x = [-1, 0, 1], y = [2, 1, 6];
+    auto report = ols(x[], y[]).summary;
+    string[] names = ["Distance"];
+    auto named = report.formatted(names, SummaryFormat(3, true));
+    auto output = File.tmpfile();
+    scope(exit) output.close();
+    output.writeln(report);
+    output.writefln("%s", named);
+    output.rewind();
+    enum expected = `Ordinary least squares
+Observations  3    Residual df  1
+
+Term         Estimate  Std. Error  t value  Pr(>|t|)
+(Intercept)         3      1.4142   2.1213   0.28044
+x1                  2      1.7321   1.1547   0.45437
+
+Residual standard error  2.4495
+R-squared  0.57143    Adjusted R-squared  0.14286
+F(1, 1)  1.3333    p-value  0.45437`;
+    assert(format("%s", report) == expected);
+    assert(text(report) == expected);
+    assert(format("%s", named).canFind("Distance         2e+0     1.73e+0  1.15e+0   4.54e-1"));
+    foreach (line; splitLines(expected ~ "\n" ~ text(named)))
+        assert(output.readln().chomp == line);
+    assert(!output.readln().length);
+}
+
+version(mir_stat_test_regression)
+@safe unittest
+{
+    import mir.stat.regression;
+    import mir.format: text;
+    import std.algorithm: canFind;
+    import std.exception: assertThrown;
+    import std.format: format;
+    alias S = RegressionStatus;
+    OlsSummary!double empty;
+    assert(empty.tryFormatted.status == S.uninitialized);
+    assert(text(empty) == "Uninitialized OLS summary");
+    double[3] x = [1, 0, 0], y = [-1, 0, 0];
+    auto report = ols!"~ . - 1"(x[], y[]).rcSummary;
+    assert(report.tryFormatted(["a", "b"]).status == S.invalidPredictorNames);
+    foreach (name; ["", "a\nb", "a\tb", "a\x7f", "a\u0085b", "a\u2028b", "a\u2029b",
+        "\x80", "a\xc2", "\xe2\x28\xa1", "\xc0\xaf", "\xed\xa0\x80", "\xf4\x90\x80\x80"])
+    {
+        assert(report.tryFormatted([name]).status == S.invalidPredictorNames);
+        assertThrown!RegressionException(report.formatted([name]));
+    }
+    foreach (p; [0u, 37u])
+        assert(report.tryFormatted(null, SummaryFormat(p)).status == S.invalidPrecision);
+    string[1] local = ["age"];
+    auto checked = report.tryFormatted(local[]).orThrow();
+    assert(text(checked).canFind("age"));
+    version(mir_stat_test_lifetime) static assert(!__traits(compiles, {
+        auto escape(typeof(report) r) @safe
+        {
+            string[1] labels = ["age"];
+            return r.tryFormatted(labels[]).orThrow();
+        }
+    }));
+    auto view = report.formatted(["Very long predictor name spanning several words"]);
+    report = typeof(report).init;
+    const line = format("%s", view);
+    assert(line.canFind("Ordinary least squares (no intercept)"));
+    assert(line.canFind("Uncentered R-squared  1"));
+    assert(line.canFind("Very long predictor name spanning several words        -1           0     -Inf         0"));
+    assert(line.canFind("F(1, 2)  Inf    p-value  0"));
+    y[] = 0;
+    auto flat = ols!"~ 1"(x[], y[]).summary;
+    assert(text(flat).canFind("F(0, 2)  NA    p-value  NA"));
+    auto saturated = ols(x[0 .. 2], y[0 .. 2]).summary;
+    assert(text(saturated).canFind("Residual standard error  NA"));
+}
+
+version(mir_stat_test_regression)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.regression;
+    static struct Writer
+    {
+        char[1024] buffer;
+        size_t length;
+        void put(scope const(char)[] part) @safe pure nothrow @nogc
+        {
+            buffer[length .. length+part.length] = part[];
+            length += part.length;
+        }
+    }
+    double[3] x = [1, 0, 0], y = [1, 1e-12, 0];
+    double[4] output, scratch;
+    auto model = tryRcOls!"~ . - 1"(x[], y[]);
+    auto checked = model.value.trySummaryWithWorkspace(output[], scratch[]);
+    assert(checked.status == RegressionStatus.success);
+    Writer writer;
+    checked.value.toString(writer);
+    assert(writer.length > 100);
+    string[1] names = ["\x80"];
+    assert(checked.value.tryFormatted(names[]).status == RegressionStatus.invalidPredictorNames);
+    names[0] = "Mass \u00b5g \ufffd \U0001f30d";
+    auto display = checked.value.tryFormatted(names[], SummaryFormat(3));
+    assert(display.status == RegressionStatus.success);
+    writer.length = 0;
+    display.value.toString(writer);
+    import std.algorithm: canFind;
+    assert(writer.buffer[0 .. writer.length].canFind(names[0]));
+    assert(writer.buffer[0 .. writer.length].canFind("5e-25"));
+
+    version(mir_stat_test_lifetime) static assert(!__traits(compiles, {
+        auto escape(OlsSummary!double report) @safe
+        {
+            string[1] local = ["age"];
+            return report.formatted(local[]);
+        }
+    }));
 }

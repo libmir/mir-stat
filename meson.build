@@ -145,6 +145,7 @@ sources_list = [
     'mir/stat/regression/internal/formula',
     'mir/stat/regression/internal/ols',
     'mir/stat/regression/internal/ols_reference',
+    'mir/stat/regression/internal/summary_format',
     'mir/stat/regression/package',
     'mir/stat/regression/summaries',
     'mir/stat/summation',
