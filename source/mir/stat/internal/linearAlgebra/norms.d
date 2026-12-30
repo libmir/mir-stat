@@ -86,6 +86,17 @@ package(mir.stat) struct ScaledSquares(T, bool compensated = false) if (isFloati
         return scale * sqrt(total);
     }
 
+    /// Return the significand and binary exponent without rounding the
+    /// norm to a subnormal or overflowing when restoring the scale.
+    T frexpNorm(out int exponent) const @safe pure nothrow @nogc
+    {
+        import std.math: frexp, sqrt;
+        int extra;
+        const fraction = frexp(frexp(scale, exponent) * sqrt(total), extra);
+        exponent += extra;
+        return fraction;
+    }
+
     T squaredNorm() const @safe pure nothrow @nogc
     {
         return scale * (scale * total);
@@ -117,6 +128,20 @@ version(mir_stat_test_linearAlgebra)
         assert(scaledNorm!true(data[]) == 25);
         assert(scaledNorm!false(data[0 .. 0]) == 0);
         assert(scaledNorm!true(data[1 .. 2]) == 0);
+        import std.math: sqrt, ldexp;
+        foreach (unit; [T.min_normal * T.epsilon, ldexp(T(1), T.max_exp - 1)])
+        {
+            ScaledSquares!(T, true) squares;
+            squares.put(unit);
+            squares.put(-unit);
+            int exponent;
+            assert(squares.frexpNorm(exponent) == sqrt(T(0.5)));
+            assert(exponent == (unit < 1 ? T.min_exp - T.mant_dig + 1 : T.max_exp));
+            squares.put(unit);
+            squares.put(unit);
+            assert(squares.frexpNorm(exponent) == T(0.5));
+            assert(exponent == (unit < 1 ? T.min_exp - T.mant_dig + 2 : T.max_exp + 1));
+        }
         foreach (unit; [T.min_normal, T.max / 8])
         {
             data[0] = 3 * unit;

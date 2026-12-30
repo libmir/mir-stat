@@ -1,0 +1,357 @@
+/++
+Classical inference from a retained OLS factorization.
+License: $(HTTP www.apache.org/licenses/LICENSE-2.0, Apache-2.0)
+Copyright: 2026 Mir Stat Authors.
++/
+module mir.stat.regression.internal.inference;
+
+import mir.stat.regression.errors: RegressionStatus;
+import mir.stat.regression.internal.ols: restoreScale;
+import mir.stat.internal.linearAlgebra.triangular: triangularVectorInPlace;
+import mir.stat.internal.linearAlgebra.types: TrianglePolicy;
+import mir.ndslice.slice: sliced;
+import std.math: frexp, isFinite, sqrt;
+
+package(mir.stat.regression):
+
+enum Measure { covariance, errors, t, probability, confidence, mean, prediction }
+
+bool validLevel(real level) @safe pure nothrow @nogc
+{
+    return level > 0 && level < 1;
+}
+
+// Use the lower tail so that a level close to one does not round the
+// requested quantile to one. Evaluate only once per interval batch.
+F criticalValue(F)(real level, size_t df, out int shift) @safe pure nothrow @nogc
+{
+    import mir.stat.distribution.students_t: studentsTInvCDF;
+    if (level < 0.5L)
+    {
+        // Invert the central mass directly instead of subtracting two
+        // nearly equal probabilities for a narrow interval.
+        import mir.stat.distribution.beta: betaInvCDF;
+        import mir.math.internal.log_beta: logBeta;
+        import std.math: exp;
+        const nu = F(df);
+        if (level < sqrt(F.epsilon) / 2)
+            return cast(F) frexp(level, shift) * (sqrt(nu) * exp(logBeta(F(0.5), nu / 2)) / 2);
+        const z = betaInvCDF(cast(F) level, F(0.5), nu / 2);
+        return sqrt(nu) * sqrt(z / (1 - z));
+    }
+    return -studentsTInvCDF(cast(F)((1 - level) / 2), F(df));
+}
+
+// Combine center and width before converting either to the output
+// scale. Both may round to subnormals, or one may overflow on its own.
+void bounds(T, F)(F center, int base, F width, int shift, out T lo, out T hi)
+    @safe pure nothrow @nogc
+{
+    import std.math: ldexp;
+    int a, b;
+    const x = frexp(center, a);
+    const w = frexp(width, b);
+    a += base;
+    b += shift;
+    const common = !w || (x && a > b) ? a : b;
+    const left = x ? ldexp(x, a - common) : F(0);
+    const right = w ? ldexp(w, b - common) : F(0);
+    lo = cast(T) restoreScale(left - right, common);
+    hi = cast(T) restoreScale(left + right, common);
+}
+
+private F statistic(F)(F estimate, F se, int scale) @safe pure nothrow @nogc
+{
+    if (!se) return estimate ? (estimate < 0 ? -F.infinity : F.infinity) : F.nan;
+    int exponent;
+    return restoreScale(frexp(estimate, exponent) / se, exponent - scale);
+}
+
+// For |t| < 1/2 the central mass is less than half, so subtracting
+// it is safe. Phobos can round 1 - x to one inside the complementary
+// beta function when x = t² / (df + t²) is tiny. Use t² ~ F(1, df)
+// to evaluate the small mass directly for both one-parameter tests.
+F centralTestPValue(F)(F square, size_t df) @safe pure nothrow @nogc
+{
+    import mir.stat.distribution.f: fCDF;
+    return 1 - fCDF(square, F(1), F(df));
+}
+
+// Predictor divisors are powers of two. Apply them after solving so a
+// small divisor cannot overflow a right-hand side before cancellation.
+private int power(T)(T unit) @safe pure nothrow @nogc
+{
+    int e;
+    frexp(unit, e);
+    return e - 1;
+}
+
+// The factor is stored by column. The lower triangle of this view is
+// R transpose. In comprehensive fits the unused entries hold reflectors.
+private auto lower(M)(return scope ref const M model)
+{
+    const k = model.rank;
+    const stride = (model.state.layout.vectors - 4*k) / k;
+    return model.values.lightScope.field[4*k .. model.state.layout.vectors]
+        .sliced(k, stride)[0 .. k, 0 .. k];
+}
+
+RegressionStatus coefficientsInto(Measure what, M, T)(scope ref const M model,
+    scope T[] result, scope T[] work, real level = 0)
+{
+    import mir.ndslice.dynamic: transposed;
+    import mir.ndslice.topology: universal;
+    import mir.stat.internal.linearAlgebra.norms: ScaledSquares;
+    static if (is(T == float)) alias F = double;
+    else alias F = T;
+
+    const k = model.rank;
+    const df = model.residualDegreesOfFreedom;
+    if (!df)
+    {
+        result[] = T.nan;
+        return RegressionStatus.success;
+    }
+
+    auto residual = model.state.residual;
+    const sigma = F(residual.fraction) / sqrt(F(df));
+    static if (what == Measure.covariance || what == Measure.errors)
+        if (!sigma)
+        {
+            result[] = 0;
+            return RegressionStatus.success;
+        }
+    static if (what == Measure.confidence)
+    {
+        int criticalShift;
+        const critical = criticalValue!F(level, df, criticalShift);
+    }
+    auto data = model.values.lightScope.field;
+    auto permutation = model.order.lightScope.field;
+    auto rt = lower(model);
+    // A tiny off-diagonal can become an ordinary covariance after
+    // restoring the residual and predictor scales. Give both solves
+    // room below one for subnormal products. Preserve overflow headroom
+    // instead when a small rank tolerance admitted very small pivots.
+    int lift;
+    static if (what == Measure.covariance)
+    {
+        import std.math: fabs;
+        lift = T.mant_dig + 4;
+        foreach (j; 0 .. k)
+            if (fabs(rt[j, j]) < T.epsilon) lift = 0;
+    }
+    const unit = restoreScale(T(1), lift);
+    auto u = work[0 .. k];
+    foreach (i; 0 .. k)
+    {
+        int extra;
+        F se = 0;
+        if (sigma)
+        {
+            // Each row of the back-transformation is a contrast. The
+            // intercept must undo the shifts of all original predictors.
+            foreach (a, j; permutation)
+                u[a] = i == j ? unit : i == 0 && model.hasIntercept ?
+                    -data[2*k+j] / data[3*k+j] * unit : T(0);
+            triangularVectorInPlace!(true, TrianglePolicy.lower)(rt, u.sliced);
+            ScaledSquares!(F, true) ss;
+            foreach (v; u) ss.put(v);
+            const fraction = ss.frexpNorm(extra);
+            if (!isFinite(fraction)) return RegressionStatus.numericalFailure;
+            se = fraction * sigma;
+        }
+        const e = residual.exponent - power(data[3*k+i]) - lift;
+        static if (what == Measure.covariance)
+        {
+            // R v = u gives the remaining entries of this covariance
+            // row in pivot order. Only slopes remain after row zero.
+            result[i*k+i] = cast(T) restoreScale(se * se, 2 * (e + extra));
+            if (i + 1 == k) break;
+            // With an explicit zero rank tolerance the second solve can
+            // overflow even when the residual scale makes covariance small.
+            const down = extra > T.max_exp / 2 - 2 ? extra : 0;
+            if (down)
+            {
+                import std.math: ldexp;
+                foreach (ref v; u) v = ldexp(v, -down);
+            }
+            triangularVectorInPlace!(true, TrianglePolicy.upper)(rt.universal.transposed, u.sliced);
+            foreach (a, j; permutation)
+            {
+                if (j <= i) continue;
+                const value = u[a];
+                if (!isFinite(value)) return RegressionStatus.numericalFailure;
+                int exponent;
+                const fraction = frexp(F(value), exponent) * sigma * sigma;
+                const shift = e + residual.exponent - power(data[3*k+j]) + exponent + down;
+                result[i*k+j] = result[j*k+i] = cast(T) restoreScale(fraction, shift);
+            }
+        }
+        else static if (what == Measure.errors)
+            result[i] = cast(T) restoreScale(se, e + extra);
+        else
+        {
+            // Use the coefficient before conversion back to its original
+            // units. A subnormal estimate can still give an accurate test.
+            const base = power(model.state.responseUnit) - power(data[3*k+i]);
+            F estimate = data[k+i];
+            if (model.hasIntercept && !i)
+            {
+                // Undo predictor shifts in the same order as the solver.
+                import mir.math.sum: Summator, Summation;
+                Summator!(F, Summation.kbn) constant;
+                constant.put(F(model.state.responseOrigin) / model.state.responseUnit);
+                constant.put(estimate);
+                foreach (j; 1 .. k)
+                    constant.put(-(F(data[2*k+j]) / data[3*k+j]) * data[k+j]);
+                estimate = constant.sum;
+            }
+            static if (what == Measure.confidence)
+                bounds(estimate, base, critical * se, e + extra + criticalShift,
+                    result[i], result[k+i]);
+            else
+            {
+                const scale = e + extra - base;
+                const t = statistic(estimate, se, scale);
+                static if (what == Measure.t) result[i] = cast(T) t;
+                else
+                {
+                    import mir.stat.distribution.students_t: studentsTCCDF;
+                    import std.math: fabs, PI;
+                    if (fabs(t) < F(0.5))
+                        result[i] = cast(T) centralTestPValue(t*t, df);
+                    else if (df == 1 && fabs(t) > 1 / sqrt(F.epsilon) && se)
+                    {
+                        // A Cauchy tail can survive overflow of t.
+                        int exp;
+                        const f = frexp(fabs(estimate), exp);
+                        result[i] = cast(T) restoreScale((2 / F(PI)) * se / f, scale - exp);
+                    }
+                    else if (df == 2 && fabs(t) > 1 / sqrt(F.min_normal))
+                    {
+                        // The two-sided tail is 1/t² to working precision.
+                        // Squaring t first would overflow.
+                        const inverse = 1 / t;
+                        result[i] = cast(T)(inverse * inverse);
+                    }
+                    else
+                    {
+                        const probability = 2 * studentsTCCDF(fabs(t), F(df));
+                        // Recover the final bit when the one-sided tail
+                        // rounded to a subnormal before doubling.
+                        import mir.stat.distribution.f: fCCDF;
+                        result[i] = cast(T)(probability < F.min_normal && df > 2 ?
+                            fCCDF(t*t, F(1), F(df)) : probability);
+                    }
+                }
+            }
+        }
+    }
+    return RegressionStatus.success;
+}
+
+// Solve R' u = P' z for each new design point. The squared norm of u
+// is the leverage. A new observation contributes one more variance unit.
+RegressionStatus intervalsInto(Measure what, M, X, T)(scope ref const M fit,
+    scope ref X input, scope T[] result, scope T[] work, real level)
+{
+    import mir.stat.internal.linearAlgebra.norms: ScaledSquares;
+    import std.math: ldexp;
+    static if (is(T == float)) alias F = double;
+    else alias F = T;
+
+    const n = result.length / 2;
+    const k = fit.rank;
+    const df = fit.residualDegreesOfFreedom;
+    const residual = fit.state.residual;
+    int criticalShift;
+    const critical = df ? criticalValue!F(level, df, criticalShift) : F.nan;
+    const sigma = df ? F(residual.fraction) / sqrt(F(df)) : F.nan;
+    auto data = fit.values.lightScope.field;
+    auto permutation = fit.order.lightScope.field;
+    auto rt = lower(fit);
+    // A user-specified rank tolerance can admit pivots so small that
+    // even a subnormal right-hand side affects the leverage.
+    import std.math: fabs;
+    bool tinyPivot;
+    foreach (j; 0 .. k)
+        if (fabs(rt[j, j]) < T.min_normal / T.epsilon) tinyPivot = true;
+    auto row = work[0 .. k];
+    auto u = work[k .. 2*k];
+    foreach (i; 0 .. n)
+    {
+        F center;
+        int base;
+        auto status = fit.predictPoint!true(input, i, center, base, row);
+        if (status != RegressionStatus.success) return status;
+        const prediction = cast(T) restoreScale(center, base);
+        if (!isFinite(prediction)) return RegressionStatus.numericalFailure;
+        if (!df || !sigma)
+        {
+            result[i] = result[n+i] = df ? prediction : T.nan;
+            continue;
+        }
+        if (fit.hasIntercept) row[0] = 1;
+
+        // A prediction can be finite even when a predictor divided by
+        // its training unit overflows. Reuse the consumed row for powers
+        // of two and put the whole right-hand side on a common scale.
+        int peak = what == Measure.prediction ? 0 : int.min;
+        foreach (a, j; permutation)
+        {
+            F delta = F(row[j]) - data[2*k+j];
+            int extra;
+            if (!isFinite(delta))
+            {
+                delta = F(row[j]) / 2 - F(data[2*k+j]) / 2;
+                extra = 1;
+            }
+            int exponent;
+            u[a] = cast(T) frexp(delta, exponent);
+            exponent += extra - power(data[3*k+j]);
+            row[j] = exponent;
+            if (delta && exponent > peak) peak = exponent;
+        }
+        if (peak == int.min) peak = 0;
+        int retry = peak;
+        if (tinyPivot)
+        {
+            import std.algorithm.comparison: min;
+            // Leave room for products with subnormal entries of R and
+            // keep each nonzero input normal before division by a pivot.
+            // If no common scale fits, do not solve a different system.
+            retry += T.mant_dig;
+            foreach (a, j; permutation)
+                if (u[a]) retry = min(retry, cast(int) row[j] - T.min_exp);
+            if (peak - retry > T.max_exp) return RegressionStatus.numericalFailure;
+            peak = min(peak - T.mant_dig, retry);
+        }
+        foreach (a, j; permutation)
+            if (u[a]) u[a] = ldexp(u[a], cast(int) row[j] - peak);
+        if (retry > peak) row[] = u[];
+        triangularVectorInPlace!(true, TrianglePolicy.lower)(rt, u.sliced);
+        // The quotient at a tiny pivot may overflow even when the
+        // residual scale makes the final interval small. Retry from the
+        // saved contrast with extra headroom, without rereading input.
+        if (retry > peak)
+            foreach (v; u)
+                if (!isFinite(v))
+                {
+                    foreach (a, value; row) u[a] = ldexp(value, peak - retry);
+                    peak = retry;
+                    triangularVectorInPlace!(true, TrianglePolicy.lower)(rt, u.sliced);
+                    break;
+                }
+        ScaledSquares!(F, true) ss;
+        static if (what == Measure.prediction) ss.put(restoreScale(F(1), -peak));
+        foreach (v; u) ss.put(v);
+        int shift;
+        const fraction = ss.frexpNorm(shift);
+        if (!isFinite(fraction)) return RegressionStatus.numericalFailure;
+        const width = critical * sigma * fraction;
+        bounds(center, base, width, residual.exponent + shift + peak + criticalShift,
+            result[i], result[n+i]);
+    }
+    return RegressionStatus.success;
+}

@@ -1,5 +1,5 @@
 /++
-Rectangular ordinary least squares estimation and prediction benchmarks.
+Rectangular ordinary least squares estimation, inference and prediction benchmarks.
 License: $(HTTP www.apache.org/licenses/LICENSE-2.0, Apache-2.0)
 Copyright: 2026 Mir Stat Authors.
 +/
@@ -23,14 +23,21 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
     import std.exception: enforce;
     import std.experimental.allocator: dispose;
     import std.experimental.allocator.mallocator: Mallocator;
-    import std.math: fabs;
+    import std.math: fabs, isFinite;
     import std.meta: AliasSeq;
 
     auto size = tryOlsCoefficientsWorkspaceSize!double(p, n);
     enforce(size.status == RegressionStatus.success, "Invalid OLS dimensions including intercept");
     auto labels = algebraAlgorithms("ols");
-    bool[10] enabled;
+    bool[13] enabled;
     foreach (i, label; labels) enabled[i] = !selected.length || selected.canFind(label);
+    const k = p + 1;
+    if (n == k)
+    {
+        enforce(!selected.length || !enabled[10 .. $].canFind(true),
+            "OLS inference requires at least one residual degree of freedom");
+        enabled[10 .. $] = false;
+    }
     const active = enabled[].count(true);
     static if (transpose) auto x = uninitSlice!double(n, p).universal.transposed;
     else auto x = uninitSlice!double(p, n);
@@ -50,6 +57,14 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
     OlsFit!(double, OlsStorage.compact) trained;
     auto predictions = new double[enabled[9] ? n : 0];
     auto predictionWork = new double[predictions.length];
+    // Keep a separate noisy training response for the inference cases.
+    typeof(trained) noisyFit;
+    auto errors = new double[enabled[10] ? k : 0];
+    auto covariance = new double[enabled[11] ? k*k : 0];
+    auto intervals = new double[enabled[12] ? 2*n : 0];
+    auto inferenceWork = new double[enabled[10] || enabled[11] ? k + (enabled[11] ? k*k : k) : 0];
+    auto intervalWork = new double[enabled[12] ? 2*n + 2*k : 0];
+    double[] referenceErrors, referenceCovariance;
     auto rng = Mt19937_64(seed);
     auto normal = NormalVariable!double(0, 1);
 
@@ -60,6 +75,9 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
         beta[] = double.nan;
         if (enabled[8]) retained[0 .. p + 1] = double.nan;
         predictions[] = double.nan;
+        errors[] = double.nan;
+        covariance[] = double.nan;
+        intervals[] = double.nan;
         y[] = 0.5;
         foreach (j; 0 .. p)
         foreach (i; 0 .. n)
@@ -71,6 +89,14 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
         // the timer, then predict on subsequent independently drawn rows.
         if (enabled[9] && !trained.rank)
             trained = ols!(OlsStorage.compact)(x, y);
+        if (!noisyFit.rank && enabled[10 .. $].canFind(true))
+        {
+            auto noisy = y.field.dup;
+            foreach (i, ref v; noisy) v += i % 2 ? 0.25 : -0.25;
+            noisyFit = ols!(OlsStorage.compact)(x, noisy);
+            if (enabled[10]) referenceErrors = noisyFit.standardErrors.field;
+            if (enabled[11]) referenceCovariance = noisyFit.covarianceMatrix.field;
+        }
     }
 
     double copy()
@@ -110,6 +136,22 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
         return predictions[0];
     }
 
+    double coefficientErrors()
+    {
+        noisyFit.standardErrorsWithWorkspace(errors, inferenceWork);
+        return errors[0];
+    }
+    double coefficientCovariance()
+    {
+        noisyFit.covarianceMatrixWithWorkspace(covariance, inferenceWork);
+        return covariance[0];
+    }
+    double predictionBounds()
+    {
+        noisyFit.predictionIntervalsWithWorkspace(x, intervals, intervalWork, 0.95);
+        return intervals[0];
+    }
+
     void check(size_t index, double value)
     {
         if (index == 0)
@@ -121,6 +163,24 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
         {
             foreach (i, v; predictions)
                 enforce(fabs(v - y[i]) <= 1e-9 * (p + 1), "Incorrect OLS prediction");
+            return;
+        }
+        if (index == 10 || index == 11)
+        {
+            enforce(index == 10 ? errors == referenceErrors : covariance == referenceCovariance,
+                "Incorrect OLS coefficient uncertainty");
+            return;
+        }
+        if (index == 12)
+        {
+            auto center = intervalWork[0 .. n];
+            noisyFit.predictWithWorkspace(x, center, intervalWork[n .. $]);
+            foreach (i, v; center)
+            {
+                const lo = intervals[i], hi = intervals[n+i];
+                enforce(isFinite(lo) && isFinite(hi) && lo < v && v < hi &&
+                    fabs((lo + hi) / 2 - v) <= 1e-9 * (1 + fabs(v)), "Incorrect OLS prediction interval");
+            }
             return;
         }
         scope(exit)
@@ -138,7 +198,8 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
     }
 
     alias functions = AliasSeq!(copy, workspace, gc, rc, custom, fitted!(OlsStorage.compact),
-        fitted!(OlsStorage.standard), fitted!(OlsStorage.comprehensive), fitWorkspace, predict);
+        fitted!(OlsStorage.standard), fitted!(OlsStorage.comprehensive), fitWorkspace, predict,
+        coefficientErrors, coefficientCovariance, predictionBounds);
     static assert(functions.length == enabled.length);
     const id = "ols_" ~ n.to!string ~ (transpose ? "_transposed" : "_rowMajor");
     Result[] results;
@@ -167,8 +228,13 @@ unittest
         assertThrown!Exception(runAlgebra("ols", 1, 3, 5489, [], 1, 0, false, n));
     auto a = runAlgebra("ols", 2, 3, 5489, [], 5, 1, false, 8);
     auto b = runAlgebra("ols", 2, 3, 5489, [], 5, 1, true, 8);
-    assert(a.length == 50 && b.length == 50);
+    assert(a.length == 65 && b.length == 65);
     foreach (i, row; a) assert(row.value == b[i].value);
     auto limited = runAlgebra("ols", 3, 3, 5489, ["fitWorkspace", "predict"], 2, 1, false, 8);
     assert(limited.length == 4);
+    auto inference = runAlgebra("ols", 2, 3, 5489, ["predictionIntervals"], 2, 0, true, 8);
+    assert(inference.length == 2);
+    auto saturated = runAlgebra("ols", 1, 3, 5489, [], 1, 0, false, 4);
+    assert(saturated.length == 10);
+    assertThrown!Exception(runAlgebra("ols", 1, 3, 5489, ["standardErrors"], 1, 0, false, 4));
 }

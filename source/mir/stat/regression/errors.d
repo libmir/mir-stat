@@ -22,7 +22,7 @@ else
     {
         uninitialized, success, invalidDimensions, insufficientObservations,
         invalidTolerance, nonfiniteInput, rankDeficient, numericalFailure,
-        invalidStorage, insufficientWorkspace, insufficientStorage
+        invalidStorage, insufficientWorkspace, insufficientStorage, invalidConfidenceLevel
     }
 
     private Code code;
@@ -42,6 +42,8 @@ else
     enum insufficientObservations = RegressionStatus(Code.insufficientObservations);
     /// Invalid relative rank tolerance.
     enum invalidTolerance = RegressionStatus(Code.invalidTolerance);
+    /// Confidence level must be strictly between zero and one.
+    enum invalidConfidenceLevel = RegressionStatus(Code.invalidConfidenceLevel);
     /// A predictor or response is NaN or infinite.
     enum nonfiniteInput = RegressionStatus(Code.nonfiniteInput);
     /// The numerical rank is smaller than the number of coefficients.
@@ -126,6 +128,8 @@ package void checkRegressionStatus()(RegressionStatus status) @safe pure
             throw new RegressionException(status, "Fewer observations than coefficients");
         case RegressionStatus.Code.invalidTolerance:
             throw new RegressionException(status, "Invalid relative rank tolerance");
+        case RegressionStatus.Code.invalidConfidenceLevel:
+            throw new RegressionException(status, "Confidence level must be strictly between zero and one");
         case RegressionStatus.Code.nonfiniteInput:
             throw new RegressionException(status, "Nonfinite regression input");
         case RegressionStatus.Code.rankDeficient:
