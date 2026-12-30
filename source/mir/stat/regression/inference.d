@@ -987,3 +987,61 @@ version(mir_stat_test_regression)
     assert(exact.tStatistics[0] == double.infinity && isNaN(exact.pValues[1]));
     assert(exact.confidenceIntervals(0.95).field == [1.0, 0, 1, 0]);
 }
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.ndslice.slice: sliced;
+    import mir.stat.regression;
+    import std.math: fabs, ldexp, sqrt;
+    import std.meta: AliasSeq;
+
+    // With zero rank tolerance the last diagonal of R can be the
+    // smallest subnormal, even when all nonzero inputs are normal.
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        foreach (e; [0, T.max_exp - 1])
+        {
+            const q = e ? ldexp(T(1), T.min_exp - T.mant_dig + e) : T.min_normal * T.epsilon;
+            T[12] x = [1.875, 0, 0, 0, 0, 1.5, 0, 0, ldexp(T(1), e), 0, q, 0];
+            T[4] y = [0, 0, 0, 1];
+            auto design = x[].sliced(3, 4);
+            assert(tryOls!"~ . - 1"(design, y[]).status == RegressionStatus.rankDeficient);
+            auto model = ols!"~ . - 1"(design, y[], 0);
+            // The point is the sum of the second and third observations.
+            // Its leverage is two and the 50% t(1) critical value is one.
+            T[3] point = [0, 1.5, q];
+            auto input = point[].sliced(3, 1);
+            auto mean = model.meanConfidenceIntervals(input, 0.5);
+            auto future = model.predictionIntervals(input, 0.5);
+            assert(fabs(mean[1, 0] - sqrt(T(2))) < 128 * T.epsilon);
+            assert(fabs(future[1, 0] - sqrt(T(3))) < 128 * T.epsilon);
+            assert(mean[0, 0] == -mean[1, 0] && future[0, 0] == -future[1, 0]);
+            point[1] = 12;
+            auto wider = model.meanConfidenceIntervals(input, 0.5);
+            assert(fabs(wider[1, 0] - sqrt(T(65))) < 512 * T.epsilon);
+
+            // No common scale can keep both components normal.
+            point[1] = T.max;
+            T[2] output = 42;
+            T[8] scratch;
+            auto status = model.tryPredictionIntervalsWithWorkspace(input, output[], scratch[], 0.5);
+            assert(status == RegressionStatus.numericalFailure);
+            assert(output[0] == 42 && output[1] == 42);
+        }
+        // A contrast of one divided by the last pivot can overflow.
+        // Its product with the residual scale is still exactly one.
+        foreach (q; [T.min_normal * T.epsilon, ldexp(T(1), T.min_exp + T.mant_dig / 2)])
+        {
+            T[6] x = [1.875, 0, 0, 1.25, q, 0];
+            T[3] y = [0, 0, q];
+            T[2] point = [0, 1];
+            auto model = ols!"~ . - 1"(x[].sliced(2, 3), y[], 0);
+            auto input = point[].sliced(2, 1);
+            auto mean = model.meanConfidenceIntervals(input, 0.5);
+            auto future = model.predictionIntervals(input, 0.5);
+            assert(fabs(mean[1, 0] - 1) < 128 * T.epsilon);
+            assert(fabs(future[0, 0] + 1) < 128 * T.epsilon);
+        }
+    }}
+}

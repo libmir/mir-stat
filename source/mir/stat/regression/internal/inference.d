@@ -259,6 +259,12 @@ RegressionStatus intervalsInto(Measure what, M, X, T)(scope ref const M fit,
     auto data = fit.values.lightScope.field;
     auto permutation = fit.order.lightScope.field;
     auto rt = lower(fit);
+    // A user-specified rank tolerance can admit pivots so small that
+    // even a subnormal right-hand side affects the leverage.
+    import std.math: fabs;
+    bool tinyPivot;
+    foreach (j; 0 .. k)
+        if (fabs(rt[j, j]) < T.min_normal / T.epsilon) tinyPivot = true;
     auto row = work[0 .. k];
     auto u = work[k .. 2*k];
     foreach (i; 0 .. n)
@@ -296,9 +302,35 @@ RegressionStatus intervalsInto(Measure what, M, X, T)(scope ref const M fit,
             if (delta && exponent > peak) peak = exponent;
         }
         if (peak == int.min) peak = 0;
+        int retry = peak;
+        if (tinyPivot)
+        {
+            import std.algorithm.comparison: min;
+            // Leave room for products with subnormal entries of R and
+            // keep each nonzero input normal before division by a pivot.
+            // If no common scale fits, do not solve a different system.
+            retry += T.mant_dig;
+            foreach (a, j; permutation)
+                if (u[a]) retry = min(retry, cast(int) row[j] - T.min_exp);
+            if (peak - retry > T.max_exp) return RegressionStatus.numericalFailure;
+            peak = min(peak - T.mant_dig, retry);
+        }
         foreach (a, j; permutation)
             if (u[a]) u[a] = ldexp(u[a], cast(int) row[j] - peak);
+        if (retry > peak) row[] = u[];
         triangularVectorInPlace!(true, TrianglePolicy.lower)(rt, u.sliced);
+        // The quotient at a tiny pivot may overflow even when the
+        // residual scale makes the final interval small. Retry from the
+        // saved contrast with extra headroom, without rereading input.
+        if (retry > peak)
+            foreach (v; u)
+                if (!isFinite(v))
+                {
+                    foreach (a, value; row) u[a] = ldexp(value, peak - retry);
+                    peak = retry;
+                    triangularVectorInPlace!(true, TrianglePolicy.lower)(rt, u.sliced);
+                    break;
+                }
         ScaledSquares!(F, true) ss;
         static if (what == Measure.prediction) ss.put(restoreScale(F(1), -peak));
         foreach (v; u) ss.put(v);
