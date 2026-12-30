@@ -14,7 +14,58 @@ import std.math: frexp, isFinite, sqrt;
 
 package(mir.stat.regression):
 
-enum Measure { covariance, errors }
+enum Measure { covariance, errors, t, probability, confidence }
+
+bool validLevel(real level) @safe pure nothrow @nogc
+{
+    return level > 0 && level < 1;
+}
+
+// Use the lower tail so that a level close to one does not round the
+// requested quantile to one. Evaluate only once per interval batch.
+F criticalValue(F)(real level, size_t df, out int shift) @safe pure nothrow @nogc
+{
+    import mir.stat.distribution.students_t: studentsTInvCDF;
+    if (level < 0.5L)
+    {
+        // Invert the central mass directly instead of subtracting two
+        // nearly equal probabilities for a narrow interval.
+        import mir.stat.distribution.beta: betaInvCDF;
+        import mir.math.internal.log_beta: logBeta;
+        import std.math: exp;
+        const nu = F(df);
+        if (level < sqrt(F.epsilon) / 2)
+            return cast(F) frexp(level, shift) * (sqrt(nu) * exp(logBeta(F(0.5), nu / 2)) / 2);
+        const z = betaInvCDF(cast(F) level, F(0.5), nu / 2);
+        return sqrt(nu) * sqrt(z / (1 - z));
+    }
+    return -studentsTInvCDF(cast(F)((1 - level) / 2), F(df));
+}
+
+// Combine center and width before converting either to the output
+// scale. Both may round to subnormals, or one may overflow on its own.
+void bounds(T, F)(F center, int base, F width, int shift, out T lo, out T hi)
+    @safe pure nothrow @nogc
+{
+    import std.math: ldexp;
+    int a, b;
+    const x = frexp(center, a);
+    const w = frexp(width, b);
+    a += base;
+    b += shift;
+    const common = !w || (x && a > b) ? a : b;
+    const left = x ? ldexp(x, a - common) : F(0);
+    const right = w ? ldexp(w, b - common) : F(0);
+    lo = cast(T) restoreScale(left - right, common);
+    hi = cast(T) restoreScale(left + right, common);
+}
+
+private F statistic(F)(F estimate, F se, int scale) @safe pure nothrow @nogc
+{
+    if (!se) return estimate ? (estimate < 0 ? -F.infinity : F.infinity) : F.nan;
+    int exponent;
+    return restoreScale(frexp(estimate, exponent) / se, exponent - scale);
+}
 
 // Predictor divisors are powers of two. Apply them after solving so a
 // small divisor cannot overflow a right-hand side before cancellation.
@@ -36,7 +87,7 @@ private auto lower(M)(return scope ref const M model)
 }
 
 RegressionStatus coefficientsInto(Measure what, M, T)(scope ref const M model,
-    scope T[] result, scope T[] work)
+    scope T[] result, scope T[] work, real level = 0)
 {
     import mir.ndslice.dynamic: transposed;
     import mir.ndslice.topology: universal;
@@ -54,6 +105,11 @@ RegressionStatus coefficientsInto(Measure what, M, T)(scope ref const M model,
 
     auto residual = model.state.residual;
     const sigma = F(residual.fraction) / sqrt(F(df));
+    static if (what == Measure.confidence)
+    {
+        int criticalShift;
+        const critical = criticalValue!F(level, df, criticalShift);
+    }
     auto data = model.values.lightScope.field;
     auto permutation = model.order.lightScope.field;
     auto rt = lower(model);
@@ -99,7 +155,48 @@ RegressionStatus coefficientsInto(Measure what, M, T)(scope ref const M model,
                 result[i*k+j] = result[j*k+i] = cast(T) restoreScale(fraction, shift);
             }
         }
-        else result[i] = cast(T) restoreScale(se, e + extra);
+        else static if (what == Measure.errors)
+            result[i] = cast(T) restoreScale(se, e + extra);
+        else
+        {
+            // Use the coefficient before conversion back to its original
+            // units. A subnormal estimate can still give an accurate test.
+            const base = power(model.state.responseUnit) - power(data[3*k+i]);
+            F estimate = data[k+i];
+            if (model.hasIntercept && !i)
+            {
+                // Undo predictor shifts in the same order as the solver.
+                import mir.math.sum: Summator, Summation;
+                Summator!(F, Summation.kbn) constant;
+                constant.put(F(model.state.responseOrigin) / model.state.responseUnit);
+                constant.put(estimate);
+                foreach (j; 1 .. k)
+                    constant.put(-(F(data[2*k+j]) / data[3*k+j]) * data[k+j]);
+                estimate = constant.sum;
+            }
+            static if (what == Measure.confidence)
+                bounds(estimate, base, critical * se, e + extra + criticalShift,
+                    result[i], result[k+i]);
+            else
+            {
+                const scale = e + extra - base;
+                const t = statistic(estimate, se, scale);
+                static if (what == Measure.t) result[i] = cast(T) t;
+                else
+                {
+                    import mir.stat.distribution.students_t: studentsTCCDF;
+                    import std.math: fabs, PI;
+                    if (df == 1 && fabs(t) == F.infinity && se)
+                    {
+                        // A Cauchy tail can survive overflow of t.
+                        int exp;
+                        const f = frexp(fabs(estimate), exp);
+                        result[i] = cast(T) restoreScale((2 / F(PI)) * se / f, scale - exp);
+                    }
+                    else result[i] = cast(T)(2 * studentsTCCDF(fabs(t), F(df)));
+                }
+            }
+        }
     }
     return RegressionStatus.success;
 }

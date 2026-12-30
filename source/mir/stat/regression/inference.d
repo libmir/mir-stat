@@ -6,6 +6,13 @@ including a compact fit. All coefficient results follow the original
 predictor order with the optional intercept first. Estimating the error
 variance requires positive residual degrees of freedom. With none, the
 fit remains valid and the corresponding statistics are NaN.
+For an exact zero residual norm, a nonzero estimate has an infinite
+t-statistic and zero p-value. A zero estimate then gives NaN for both.
+Coefficient intervals collapse to their estimates in this case.
+
+Specify a confidence level strictly between zero and one after the other
+arguments. Confidence intervals have two rows. Row zero contains the
+lower bounds and row one the upper bounds.
 
 The ordinary functions return GC-owned results. The `rc` variants share
 ownership through reference counting. Pass a custom allocator after the
@@ -32,7 +39,7 @@ import mir.stat.internal.linearAlgebra.allocation: Allocation, AllocatedSlice;
 import mir.stat.regression.errors: RegressionResult, RegressionStatus;
 import mir.stat.regression.coefficients: regressionBuffer;
 import mir.stat.regression.fit: OlsFit;
-import mir.stat.regression.internal.inference: Measure, coefficientsInto;
+import mir.stat.regression.internal.inference: Measure, coefficientsInto, validLevel;
 import mir.stat.regression.internal.ols: validateResult;
 import std.traits: isInstanceOf, Unqual;
 
@@ -41,41 +48,45 @@ private alias Scalar(M) = Unqual!(typeof(M.init.coefficients[0]));
 
 private template CoefficientAPI(Measure what)
 {
-    enum matrix = what == Measure.covariance;
+    import std.meta: AliasSeq;
+    enum intervals = what == Measure.confidence;
+    enum matrix = what == Measure.covariance || intervals;
+    static if (intervals) alias Level = AliasSeq!real;
+    else alias Level = AliasSeq!();
 
-    auto get(M)(scope auto ref const M fit) if (isFit!M)
+    auto get(M)(scope auto ref const M fit, Level level) if (isFit!M)
     {
-        return checked(fit).orThrow();
+        return checked(fit, level).orThrow();
     }
 
-    auto checked(M)(scope auto ref const M fit) if (isFit!M)
-    {
-        int unused;
-        return allocateResult!(Allocation.gc)(fit, unused);
-    }
-
-    auto rc(M)(scope auto ref const M fit) if (isFit!M)
-    {
-        return checkedRc(fit).orThrow();
-    }
-
-    auto checkedRc(M)(scope auto ref const M fit) if (isFit!M)
+    auto checked(M)(scope auto ref const M fit, Level level) if (isFit!M)
     {
         int unused;
-        return allocateResult!(Allocation.rc)(fit, unused);
+        return allocateResult!(Allocation.gc)(fit, unused, level);
     }
 
-    auto make(M, A)(scope auto ref const M fit, auto ref A allocator) if (isFit!M)
+    auto rc(M)(scope auto ref const M fit, Level level) if (isFit!M)
     {
-        return checkedMake(fit, allocator).orThrow();
+        return checkedRc(fit, level).orThrow();
     }
 
-    auto checkedMake(M, A)(scope auto ref const M fit, auto ref A allocator) if (isFit!M)
+    auto checkedRc(M)(scope auto ref const M fit, Level level) if (isFit!M)
     {
-        return allocateResult!(Allocation.custom)(fit, allocator);
+        int unused;
+        return allocateResult!(Allocation.rc)(fit, unused, level);
     }
 
-    private auto allocateResult(Allocation policy, M, A)(scope ref const M model, ref A allocator)
+    auto make(M, A)(scope auto ref const M fit, auto ref A allocator, Level level) if (isFit!M)
+    {
+        return checkedMake(fit, allocator, level).orThrow();
+    }
+
+    auto checkedMake(M, A)(scope auto ref const M fit, auto ref A allocator, Level level) if (isFit!M)
+    {
+        return allocateResult!(Allocation.custom)(fit, allocator, level);
+    }
+
+    private auto allocateResult(Allocation policy, M, A)(scope ref const M model, ref A allocator, Level level)
     {
         static if (policy == Allocation.custom) import std.experimental.allocator: dispose;
         alias T = Scalar!M;
@@ -84,7 +95,10 @@ private template CoefficientAPI(Measure what)
         scope auto fit = model;
         const k = fit.rank;
         if (!k) return Result(RegressionStatus.uninitialized);
-        const count = matrix ? k*k : k;
+        static if (intervals)
+            if (!validLevel(level[0])) return Result(RegressionStatus.invalidConfidenceLevel);
+        const rows = intervals ? 2 : matrix ? k : 1;
+        const count = rows*k;
         auto status = RegressionStatus.success;
         auto output = regressionBuffer!(policy, T)(allocator, count,
             RegressionStatus.insufficientStorage, status);
@@ -102,13 +116,13 @@ private template CoefficientAPI(Measure what)
                 output.field, work.field);
             if (status != RegressionStatus.success) return Result(status);
         }
-        status = coefficientsInto!what(fit, output.lightScope.field, work.lightScope.field);
+        status = coefficientsInto!what(fit, output.lightScope.field, work.lightScope.field, level);
         if (status != RegressionStatus.success) return Result(status);
         static if (matrix)
         {
             import mir.ndslice.topology: reshape;
             int error;
-            auto value = output.reshape([cast(ptrdiff_t) k, cast(ptrdiff_t) k], error);
+            auto value = output.reshape([cast(ptrdiff_t) rows, cast(ptrdiff_t) k], error);
             assert(!error);
         }
         else alias value = output;
@@ -116,25 +130,28 @@ private template CoefficientAPI(Measure what)
         return Result(status, value);
     }
 
-    void workspace(M, T)(scope auto ref const M fit, scope T[] output, scope T[] work)
+    void workspace(M, T)(scope auto ref const M fit, scope T[] output, scope T[] work, Level level)
         if (isFit!M && is(T == Scalar!M))
     {
-        checkedWorkspace(fit, output, work).orThrow();
+        checkedWorkspace(fit, output, work, level).orThrow();
     }
 
-    RegressionStatus checkedWorkspace(M, T)(scope auto ref const M fit, scope T[] output, scope T[] work)
+    RegressionStatus checkedWorkspace(M, T)(scope auto ref const M fit, scope T[] output, scope T[] work, Level level)
         if (isFit!M && is(T == Scalar!M))
     {
         const k = fit.rank;
         if (!k) return RegressionStatus.uninitialized;
-        const count = matrix ? k*k : k;
+        static if (intervals)
+            if (!validLevel(level[0])) return RegressionStatus.invalidConfidenceLevel;
+        const rows = intervals ? 2 : matrix ? k : 1;
+        const count = rows*k;
         if (output.length != count) return RegressionStatus.invalidStorage;
         if (work.length < count + k) return RegressionStatus.insufficientWorkspace;
         auto status = validateResult(fit.values.lightScope.field, fit.order.lightScope.field,
             output, work[0 .. count+k]);
         if (status != RegressionStatus.success) return status;
         auto staged = work[0 .. count];
-        status = coefficientsInto!what(fit, staged, work[count .. count+k]);
+        status = coefficientsInto!what(fit, staged, work[count .. count+k], level);
         if (status == RegressionStatus.success) output[] = staged[];
         return status;
     }
@@ -173,6 +190,57 @@ alias tryMakeStandardErrors = CoefficientAPI!(Measure.errors).checkedMake;
 alias standardErrorsWithWorkspace = CoefficientAPI!(Measure.errors).workspace;
 /// ditto
 alias tryStandardErrorsWithWorkspace = CoefficientAPI!(Measure.errors).checkedWorkspace;
+
+/// Signed t-statistics testing each coefficient against zero.
+alias tStatistics = CoefficientAPI!(Measure.t).get;
+/// ditto
+alias tryTStatistics = CoefficientAPI!(Measure.t).checked;
+/// ditto
+alias rcTStatistics = CoefficientAPI!(Measure.t).rc;
+/// ditto
+alias tryRcTStatistics = CoefficientAPI!(Measure.t).checkedRc;
+/// ditto
+alias makeTStatistics = CoefficientAPI!(Measure.t).make;
+/// ditto
+alias tryMakeTStatistics = CoefficientAPI!(Measure.t).checkedMake;
+/// ditto
+alias tStatisticsWithWorkspace = CoefficientAPI!(Measure.t).workspace;
+/// ditto
+alias tryTStatisticsWithWorkspace = CoefficientAPI!(Measure.t).checkedWorkspace;
+
+/// Two-sided Student t probabilities for the coefficient tests.
+alias pValues = CoefficientAPI!(Measure.probability).get;
+/// ditto
+alias tryPValues = CoefficientAPI!(Measure.probability).checked;
+/// ditto
+alias rcPValues = CoefficientAPI!(Measure.probability).rc;
+/// ditto
+alias tryRcPValues = CoefficientAPI!(Measure.probability).checkedRc;
+/// ditto
+alias makePValues = CoefficientAPI!(Measure.probability).make;
+/// ditto
+alias tryMakePValues = CoefficientAPI!(Measure.probability).checkedMake;
+/// ditto
+alias pValuesWithWorkspace = CoefficientAPI!(Measure.probability).workspace;
+/// ditto
+alias tryPValuesWithWorkspace = CoefficientAPI!(Measure.probability).checkedWorkspace;
+
+/// Pointwise confidence intervals. Pass the confidence level last. Rows are lower and upper bounds.
+alias confidenceIntervals = CoefficientAPI!(Measure.confidence).get;
+/// ditto
+alias tryConfidenceIntervals = CoefficientAPI!(Measure.confidence).checked;
+/// ditto
+alias rcConfidenceIntervals = CoefficientAPI!(Measure.confidence).rc;
+/// ditto
+alias tryRcConfidenceIntervals = CoefficientAPI!(Measure.confidence).checkedRc;
+/// ditto
+alias makeConfidenceIntervals = CoefficientAPI!(Measure.confidence).make;
+/// ditto
+alias tryMakeConfidenceIntervals = CoefficientAPI!(Measure.confidence).checkedMake;
+/// ditto
+alias confidenceIntervalsWithWorkspace = CoefficientAPI!(Measure.confidence).workspace;
+/// ditto
+alias tryConfidenceIntervalsWithWorkspace = CoefficientAPI!(Measure.confidence).checkedWorkspace;
 
 /// Infer coefficients from a compact fit.
 version(mir_stat_test_regression)
@@ -334,4 +402,205 @@ version(mir_stat_test_regression)
     assert(stack.live == 1 && cov == fit.covarianceMatrix);
     stack.dispose(cov.field);
     assert(!stack.live);
+}
+
+/// Overall test of the joint null hypothesis that all slopes are zero.
+struct OlsFTest(T)
+{
+    /// Observed ratio of regression and residual mean squares.
+    T statistic;
+    /// Upper-tail probability.
+    T pValue;
+    /// Tested slopes, excluding an optional intercept.
+    size_t numeratorDegreesOfFreedom;
+    /// Observations minus rank.
+    size_t denominatorDegreesOfFreedom;
+}
+
+/++
+Compare the fitted model with a constant mean, or with zero if the
+intercept was excluded. A model with no slopes or no residual degrees
+of freedom has an undefined test. Zero residual variation gives infinity
+and p = 0 if explained variation is positive, otherwise both are NaN.
++/
+auto fTest(M)(scope auto ref const M fit) if (isFit!M)
+{
+    return tryFTest(fit).orThrow();
+}
+
+/// Checked overall F-test. No allocation or additional factorization is needed.
+auto tryFTest(M)(scope auto ref const M fit) if (isFit!M)
+{
+    import mir.stat.distribution.f: fCCDF;
+    import mir.stat.regression.internal.ols: restoreScale;
+    alias T = Scalar!M;
+    static if (is(T == float)) alias F = double;
+    else alias F = T;
+    alias Result = RegressionResult!(OlsFTest!T);
+    if (!fit.rank) return Result(RegressionStatus.uninitialized);
+    OlsFTest!T test;
+    const p = test.numeratorDegreesOfFreedom = fit.predictors;
+    const df = test.denominatorDegreesOfFreedom = fit.residualDegreesOfFreedom;
+    const model = fit.state.explained;
+    const error = fit.state.residual;
+    if (p && df && (model.fraction || error.fraction))
+    {
+        if (!error.fraction)
+        {
+            test.statistic = T.infinity;
+            test.pValue = 0;
+        }
+        else
+        {
+            const ratio = F(model.fraction) / error.fraction;
+            const shift = model.exponent - error.exponent;
+            const value = restoreScale(ratio * ratio * df / p, 2 * shift);
+            test.statistic = cast(T) value;
+            if (value == F.infinity && df <= 2)
+            {
+                // F overflow need not zero the tail. For these two degrees
+                // of freedom the leading incomplete-beta term suffices
+                // since the relative correction is of order 1/F.
+                import mir.math.internal.log_beta: logBeta;
+                import std.math: exp;
+                test.pValue = cast(T)(df == 1 ?
+                    restoreScale(2 * exp(-logBeta(F(0.5), F(p)/2)) / ratio, -shift) :
+                    restoreScale(F(p) / (2 * ratio * ratio), -2 * shift));
+            }
+            else test.pValue = cast(T) fCCDF(value, F(p), F(df));
+        }
+    }
+    return Result(RegressionStatus.success, test);
+}
+
+/// Coefficient tests and pointwise intervals for a line.
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import std.math: fabs, sqrt;
+    // The residual has one degree of freedom. The 50% Cauchy critical
+    // value is one, and the single-slope F statistic is t squared.
+    double[3] x = [-1, 0, 1], y = [2, 1, 6];
+    const fit = ols(x[], y[]);
+    auto t = fit.tStatistics;
+    auto p = fit.pValues;
+    auto ci = fit.confidenceIntervals(0.5);
+    auto test = fit.fTest;
+    assert(fabs(t[1] - 2/sqrt(3.0)) < 1e-13);
+    assert(fabs(ci[0, 1] - (2-sqrt(3.0))) < 1e-13);
+    assert(fabs(ci[1, 1] - (2+sqrt(3.0))) < 1e-13);
+    assert(test.numeratorDegreesOfFreedom == 1 && test.denominatorDegreesOfFreedom == 1);
+    assert(fabs(test.statistic - 4.0/3) < 1e-13 && fabs(test.pValue - p[1]) < 1e-13);
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import std.math: fabs, isNaN, PI, tan;
+    import std.meta: AliasSeq;
+    import std.exception: assertThrown;
+    alias S = RegressionStatus;
+    OlsFit!double empty;
+    assert(empty.tryFTest.status == S.uninitialized);
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        // With one residual degree of freedom t follows a Cauchy law.
+        T[2] x = [1, 0], y = [-1, 1];
+        auto fit = ols!"~ . - 1"(x[], y[]);
+        assert(fit.tStatistics[0] == -1);
+        assert(fabs(fit.pValues[0] - 0.5) < 2e-6);
+        assert(fabs(fit.fTest.pValue - 0.5) < 2e-6);
+        assert(fit.fTest.statistic == 1);
+        auto ci = fit.rcConfidenceIntervals(0.95);
+        assert(ci.length!0 == 2 && ci.length!1 == 1);
+        assert(fabs(ci[1, 0] + 1 - tan(0.475L * PI)) < 2e-6);
+        y[0] = 0;
+        auto zero = ols!"~ . - 1"(x[], y[]);
+        foreach (level; [0.25L, 1e-20L])
+        {
+            auto bounds = zero.confidenceIntervals(level);
+            assert(fabs(bounds[1, 0] / tan(level * PI / 2) - 1) < 2e-6);
+        }
+        assert(zero.fTest.statistic == 0 && zero.fTest.pValue == 1);
+        auto saturated = ols(x[], y[]);
+        assert(isNaN(saturated.pValues[0]) && isNaN(saturated.fTest.statistic));
+        assert(isNaN(saturated.confidenceIntervals(0.95)[0, 1]));
+        assert(isNaN(ols!"~ 1"(x[], y[]).fTest.pValue));
+        y[] = 0;
+        auto flat = ols!"~ . - 1"(x[], y[]);
+        assert(isNaN(flat.fTest.pValue) && isNaN(flat.tStatistics[0]) && isNaN(flat.pValues[0]));
+        y[0] = -3;
+        auto exact = ols!"~ . - 1"(x[], y[]);
+        assert(exact.tStatistics[0] == -T.infinity && exact.pValues[0] == 0);
+        assert(exact.fTest.statistic == T.infinity && exact.fTest.pValue == 0);
+        assert(exact.confidenceIntervals(0.95).field == [T(-3), T(-3)]);
+        foreach (level; [0.0, 1.0, -1.0, double.infinity, double.nan])
+            assert(exact.tryConfidenceIntervals(level).status == S.invalidConfidenceLevel);
+        assertThrown!RegressionException(exact.confidenceIntervals(1));
+    }}
+}
+
+version(mir_stat_test_regression)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.regression;
+    import std.math: fabs;
+    alias S = RegressionStatus;
+    enum size = olsWorkspaceSize!(double, "~ . - 1")(1, 2);
+    double[2] x = [1, 0], y = [1, 1], result = 42;
+    double[size.result] data;
+    double[size.work] work;
+    size_t[size.order] order;
+    auto model = tryOlsWithWorkspace!"~ . - 1"(x[], y[], data[], work[], order[]);
+    assert(model.status == S.success);
+    assert(model.value.tryConfidenceIntervalsWithWorkspace(result[], work[], 1) == S.invalidConfidenceLevel);
+    assert(result[0] == 42 && result[1] == 42);
+    assert(model.value.tryConfidenceIntervalsWithWorkspace(result[], work[], 0.5) == S.success);
+    assert(fabs(result[0]) < 1e-14 && fabs(result[1] - 2) < 1e-14);
+    assert(model.value.tryPValuesWithWorkspace(result[0 .. 1], work[]) == S.success);
+    assert(fabs(result[0] - 0.5) < 1e-14);
+    assert(model.value.tryFTest.status == S.success);
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import std.math: ldexp, fabs, PI, isFinite;
+    double[3] x = [1, 0, 0], y = [1, ldexp(1.0, -512), 0];
+    auto two = ols!"~ . - 1"(x[], y[]);
+    assert(two.fTest.statistic == double.infinity);
+    assert(two.fTest.pValue == double.min_normal / 8);
+    y[1] = double.min_normal / 8;
+    auto one = ols!"~ . - 1"(x[0 .. 2], y[0 .. 2]);
+    assert(one.fTest.statistic == double.infinity && one.tStatistics[0] == double.infinity);
+    assert(fabs(one.fTest.pValue / y[1] - 2/PI) < 1e-13);
+    assert(fabs(one.pValues[0] / y[1] - 2/PI) < 1e-13);
+    y[0] = double.max / 2;
+    y[1] = double.max / 8;
+    auto wide = ols!"~ . - 1"(x[0 .. 2], y[0 .. 2]).confidenceIntervals(0.93);
+    assert(isFinite(wide[0, 0]) && wide[1, 0] == double.infinity);
+
+    // The fitted slope rounds to one subnormal unit and its standard
+    // error to zero. Their ratio is three in the coordinates of the solve.
+    x[0] = ldexp(1.0, 1022);
+    y[0] = ldexp(3.0, -54);
+    y[1] = ldexp(1.0, -54);
+    auto tiny = ols!"~ . - 1"(x[0 .. 2], y[0 .. 2]);
+    assert(tiny.tStatistics[0] == 3 && tiny.fTest.statistic == 9);
+    assert(fabs(tiny.pValues[0] - tiny.fTest.pValue) < 1e-14);
+    y[1] *= 2;
+    auto ci = ols!"~ . - 1"(x[0 .. 2], y[0 .. 2]).confidenceIntervals(0.5);
+    assert(ci[0, 0] == 0 && ci[1, 0] == double.min_normal * double.epsilon);
+    static if (real.min_exp < double.min_exp)
+    {
+        x[0] = 1;
+        y[0] = 0;
+        y[1] = ldexp(1.0, 1000);
+        const level = ldexp(1.0L, -1100);
+        auto narrow = ols!"~ . - 1"(x[0 .. 2], y[0 .. 2]).confidenceIntervals(level);
+        assert(fabs(ldexp(narrow[1, 0], 100) - PI/2) < 1e-14);
+    }
 }
