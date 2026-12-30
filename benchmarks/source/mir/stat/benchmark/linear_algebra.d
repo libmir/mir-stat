@@ -27,7 +27,7 @@ string[] algebraAlgorithms(string name)
     case "qr": return ["copy", "unpivoted", "pivoted", "into", "gc"];
     case "ols": return ["copy", "workspace", "gc", "rc", "custom",
         "compact", "standard", "comprehensive", "fitWorkspace", "predict",
-        "standardErrors", "covarianceMatrix", "predictionIntervals"];
+        "standardErrors", "covarianceMatrix", "predictionIntervals", "summary", "individual", "formatSummary"];
     case "crossprod", "tcrossprod": return ["general", "specialized", "triangleOnly"];
     case "covarianceMatrix", "correlationMatrix":
         return ["defaultGC", "defaultInto", "fastGC", "fastInto", "workspace"];
