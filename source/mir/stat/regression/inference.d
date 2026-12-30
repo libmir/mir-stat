@@ -18,21 +18,22 @@ arguments. Each column corresponds to one new observation. The mean
 interval estimates the conditional mean. The prediction interval also
 includes the variance of one independent new error.
 
-The ordinary functions return GC-owned results. The `rc` variants share
+The ordinary array functions return GC-owned results. The `rc` variants share
 ownership through reference counting. Pass a custom allocator after the
-fit to a `make` variant and dispose the entire result field once after
-its last use. Allocators must supply disjoint, aligned blocks of the
-requested sizes and support nonthrowing disposal. Allocator exceptions
-propagate. The `try` variants return a checked result or status.
+fit to a `make` variant and dispose the entire field of a nonempty result
+once after its last use. Allocators must supply disjoint, aligned blocks
+of the requested sizes and support nonthrowing disposal. The `try` variants
+return a checked result or status. Exceptions from allocators and computed
+inputs propagate even on checked calls.
 
 Workspace calls accept flat output and scratch arrays, in that order.
-Matrices use row-major storage. Supply exactly the result length and at
-least that many scratch elements plus the coefficient count, or twice
-the coefficient count for intervals at new points. Empty predictions
-require no scratch. Both used buffers must be disjoint from one
-another, the fit and the predictors, including any storage hidden
-behind a computed input. On failure only
-scratch may change. Ordinary array workspace calls allocate no memory.
+Matrices use row-major storage. Let k be the coefficient count and m
+the exact output length in elements. Supply at least $(D m + k) scratch
+elements for coefficient statistics and $(D m + 2*k) for intervals at
+new points. Empty predictions require no scratch. Both used buffers must
+be disjoint from one another, the fit and the predictors, including any
+storage hidden behind a computed input. On failure only scratch may
+change. Ordinary array workspace calls allocate no memory.
 
 License: $(HTTP www.apache.org/licenses/LICENSE-2.0, Apache-2.0)
 Copyright: 2026 Mir Stat Authors.
@@ -55,53 +56,48 @@ private alias Scalar(M) = Unqual!(typeof(M.init.coefficients[0]));
 
 private template CoefficientAPI(Measure what)
 {
-    import std.meta: AliasSeq;
-    enum intervals = what == Measure.confidence;
-    static if (intervals) alias Level = AliasSeq!real;
-    else alias Level = AliasSeq!();
-
-    auto get(M)(scope auto ref const M fit, Level level) if (isFit!M)
+    auto get(M)(scope auto ref const M fit) if (isFit!M)
     {
-        return checked(fit, level).orThrow();
+        return checked(fit).orThrow();
     }
 
-    auto checked(M)(scope auto ref const M fit, Level level) if (isFit!M)
+    auto checked(M)(scope auto ref const M fit) if (isFit!M)
     {
         int unused;
-        return Buffers!what.allocateResult!(Allocation.gc)(fit, unused, null, level);
+        return Buffers!what.allocateResult!(Allocation.gc)(fit, unused, null);
     }
 
-    auto rc(M)(scope auto ref const M fit, Level level) if (isFit!M)
+    auto rc(M)(scope auto ref const M fit) if (isFit!M)
     {
-        return checkedRc(fit, level).orThrow();
+        return checkedRc(fit).orThrow();
     }
 
-    auto checkedRc(M)(scope auto ref const M fit, Level level) if (isFit!M)
+    auto checkedRc(M)(scope auto ref const M fit) if (isFit!M)
     {
         int unused;
-        return Buffers!what.allocateResult!(Allocation.rc)(fit, unused, null, level);
+        return Buffers!what.allocateResult!(Allocation.rc)(fit, unused, null);
     }
 
-    auto make(M, A)(scope auto ref const M fit, auto ref A allocator, Level level) if (isFit!M)
+    auto make(M, A)(scope auto ref const M fit, auto ref A allocator) if (isFit!M)
     {
-        return checkedMake(fit, allocator, level).orThrow();
+        return checkedMake(fit, allocator).orThrow();
     }
 
-    auto checkedMake(M, A)(scope auto ref const M fit, auto ref A allocator, Level level) if (isFit!M)
+    auto checkedMake(M, A)(scope auto ref const M fit, auto ref A allocator) if (isFit!M)
     {
-        return Buffers!what.allocateResult!(Allocation.custom)(fit, allocator, null, level);
+        return Buffers!what.allocateResult!(Allocation.custom)(fit, allocator, null);
     }
 
-    void workspace(M, T)(scope auto ref const M fit, scope T[] output, scope T[] work, Level level)
+    void workspace(M, T)(scope auto ref const M fit, scope T[] output, scope T[] work)
         if (isFit!M && is(T == Scalar!M))
     {
-        checkedWorkspace(fit, output, work, level).orThrow();
+        checkedWorkspace(fit, output, work).orThrow();
     }
 
-    RegressionStatus checkedWorkspace(M, T)(scope auto ref const M fit, scope T[] output, scope T[] work, Level level)
+    RegressionStatus checkedWorkspace(M, T)(scope auto ref const M fit, scope T[] output, scope T[] work)
         if (isFit!M && is(T == Scalar!M))
     {
-        return Buffers!what.into(fit, null, output, work, level);
+        return Buffers!what.into(fit, null, output, work);
     }
 }
 
@@ -354,21 +350,64 @@ alias pValuesWithWorkspace = CoefficientAPI!(Measure.probability).workspace;
 alias tryPValuesWithWorkspace = CoefficientAPI!(Measure.probability).checkedWorkspace;
 
 /// Pointwise confidence intervals. Pass the confidence level last. Rows are lower and upper bounds.
-alias confidenceIntervals = CoefficientAPI!(Measure.confidence).get;
+auto confidenceIntervals(M)(scope auto ref const M fit, real level)
+    if (isFit!M)
+{
+    return tryConfidenceIntervals(fit, level).orThrow();
+}
+
 /// ditto
-alias tryConfidenceIntervals = CoefficientAPI!(Measure.confidence).checked;
+auto tryConfidenceIntervals(M)(scope auto ref const M fit, real level)
+    if (isFit!M)
+{
+    int unused;
+    return Buffers!(Measure.confidence).allocateResult!(Allocation.gc)(fit, unused, null, level);
+}
+
 /// ditto
-alias rcConfidenceIntervals = CoefficientAPI!(Measure.confidence).rc;
+auto rcConfidenceIntervals(M)(scope auto ref const M fit, real level)
+    if (isFit!M)
+{
+    return tryRcConfidenceIntervals(fit, level).orThrow();
+}
+
 /// ditto
-alias tryRcConfidenceIntervals = CoefficientAPI!(Measure.confidence).checkedRc;
+auto tryRcConfidenceIntervals(M)(scope auto ref const M fit, real level)
+    if (isFit!M)
+{
+    int unused;
+    return Buffers!(Measure.confidence).allocateResult!(Allocation.rc)(fit, unused, null, level);
+}
+
 /// ditto
-alias makeConfidenceIntervals = CoefficientAPI!(Measure.confidence).make;
+auto makeConfidenceIntervals(M, A)(scope auto ref const M fit, auto ref A allocator, real level)
+    if (isFit!M)
+{
+    return tryMakeConfidenceIntervals(fit, allocator, level).orThrow();
+}
+
 /// ditto
-alias tryMakeConfidenceIntervals = CoefficientAPI!(Measure.confidence).checkedMake;
+auto tryMakeConfidenceIntervals(M, A)(scope auto ref const M fit, auto ref A allocator, real level)
+    if (isFit!M)
+{
+    return Buffers!(Measure.confidence).allocateResult!(Allocation.custom)(fit, allocator, null, level);
+}
+
 /// ditto
-alias confidenceIntervalsWithWorkspace = CoefficientAPI!(Measure.confidence).workspace;
+void confidenceIntervalsWithWorkspace(M, T)(scope auto ref const M fit,
+    scope T[] output, scope T[] work, real level)
+    if (isFit!M && is(T == Scalar!M))
+{
+    tryConfidenceIntervalsWithWorkspace(fit, output, work, level).orThrow();
+}
+
 /// ditto
-alias tryConfidenceIntervalsWithWorkspace = CoefficientAPI!(Measure.confidence).checkedWorkspace;
+RegressionStatus tryConfidenceIntervalsWithWorkspace(M, T)(scope auto ref const M fit,
+    scope T[] output, scope T[] work, real level)
+    if (isFit!M && is(T == Scalar!M))
+{
+    return Buffers!(Measure.confidence).into(fit, null, output, work, level);
+}
 
 /// Pointwise confidence intervals for the conditional mean. Pass new predictors, then the level.
 alias meanConfidenceIntervals = PredictionAPI!(Measure.mean).get;
@@ -574,6 +613,11 @@ version(mir_stat_test_regression)
     auto cov = fit.makeCovarianceMatrix(stack);
     assert(stack.live == 1 && cov == fit.covarianceMatrix);
     stack.dispose(cov.field);
+    auto bounds = fit.makeConfidenceIntervals(stack, 0.95);
+    assert(stack.live == 1 && bounds == fit.confidenceIntervals(0.95));
+    stack.dispose(bounds.field);
+    auto none = fit.makePredictionIntervals(stack, x[0 .. 0], 0.95);
+    assert(!none.length!1 && !stack.live);
     import mir.ndslice.slice: sliced;
     import mir.ndslice.topology: map;
     auto interval = fit.makePredictionIntervals(stack, x[], 0.95);
@@ -746,6 +790,10 @@ version(mir_stat_test_regression)
     assert(result[0] == 42 && result[1] == 42);
     assert(model.value.tryConfidenceIntervalsWithWorkspace(result[], work[], 0.5) == S.success);
     assert(fabs(result[0]) < 1e-14 && fabs(result[1] - 2) < 1e-14);
+    static assert(!__traits(compiles, model.value.standardErrors(0.95)));
+    static assert(!__traits(compiles, model.value.confidenceIntervals()));
+    assert(model.value.tryTStatisticsWithWorkspace(result[0 .. 1], work[]) == S.success);
+    assert(result[0] == 1);
     assert(model.value.tryPValuesWithWorkspace(result[0 .. 1], work[]) == S.success);
     assert(fabs(result[0] - 0.5) < 1e-14);
     assert(model.value.tryFTest.status == S.success);
