@@ -180,7 +180,7 @@ and per-round CSV output follow the existing scheduler.
 | Function | Algorithms |
 | --- | --- |
 | `qr` | `copy`, `unpivoted`, `pivoted`, `into`, `gc` |
-| `ols` | `copy`, `workspace`, `gc`, `rc`, `custom`, `compact`, `standard`, `comprehensive`, `fitWorkspace`, `predict` |
+| `ols` | `copy`, `workspace`, `gc`, `rc`, `custom`, `compact`, `standard`, `comprehensive`, `fitWorkspace`, `predict`, `standardErrors`, `covarianceMatrix`, `predictionIntervals` |
 | `triangularLeft` | `dense`, `triangular`, `packed` |
 | `triangularRight` | `dense`, `triangular`, `packed` |
 | `quadratic` | `composed`, `general`, `symmetric`, `singleTriangle`, `generalFast`, `symmetricFast`, `packedSymmetric`, `packedFast` |
@@ -445,6 +445,15 @@ cost of retaining fitted values, residuals and model statistics.
 The `predict` case fits one compact model outside the timer and reuses it
 with preallocated output and scratch. It checks every prediction and
 reports the mean first prediction.
+
+The `standardErrors`, `covarianceMatrix` and `predictionIntervals` cases
+reuse a compact model trained once with alternating response offsets of
+±0.25 to give nonzero residuals. They time the caller-buffer APIs and
+report the first standard error, first variance or first lower 95% bound.
+Outside timing, they compare coefficient results with the allocating
+APIs and check each interval against its point prediction. Use at least
+`p + 2` observations. The default set skips these three cases for a
+saturated fit (`n = p + 1`).
 
 Each iteration generates a seeded normal design with intercept 0.5 and
 slope `1 / j` for predictor `j` starting at 1. Estimation cases verify every
