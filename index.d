@@ -22,6 +22,7 @@ $(BOOKTABLE ,
     $(TR $(TDNW $(MREF mir,stat,regression)) $(TD Regression models and coefficient estimation ))
     $(TR $(TDNW $(MREF mir,stat,regression,coefficients)) $(TD Ordinary least squares coefficients ))
     $(TR $(TDNW $(MREF mir,stat,regression,fit)) $(TD Fitted ordinary least squares models ))
+    $(TR $(TDNW $(MREF mir,stat,regression,inference)) $(TD Classical ordinary least squares inference ))
     $(LEADINGROW Other Statistical Modules)
     $(TR $(TDNW $(MREF mir,stat,summation)) $(TD Accumulators for transformed values and paired products ))
     $(TR $(TDNW $(MREF mir,stat,transform)) $(TD Algorithms for transforming data ))

@@ -63,9 +63,9 @@ struct OlsFit(T, OlsStorage retention = OlsStorage.standard, Allocation allocati
     enum storage = retention;
     private enum vectors = retention != OlsStorage.compact;
     private enum full = retention == OlsStorage.comprehensive;
-    private FitState!(T, vectors, full) state;
-    private AllocatedSlice!(allocation, T, 1) values;
-    private AllocatedSlice!(allocation, size_t, 1) order;
+    package(mir.stat.regression) FitState!(T, vectors, full) state;
+    package(mir.stat.regression) AllocatedSlice!(allocation, T, 1) values;
+    package(mir.stat.regression) AllocatedSlice!(allocation, size_t, 1) order;
 
     /// Number of observations used for estimation.
     @property size_t observations() const { return state.layout.dims.observations; }

@@ -124,8 +124,8 @@ private bool overlapsInput(A, size_t N)(scope ref A input, ByteRange[N] buffers)
     return false;
 }
 
-// Empty predictions return before constructing any byte ranges.
-RegressionStatus validatePrediction(X, T)(scope ref X x, scope const(T)[] values,
+// Empty outputs return before constructing any byte ranges.
+RegressionStatus validateResult(T)(scope const(T)[] values,
     scope const(size_t)[] order, scope T[] output, scope T[] scratch = null)
 {
     const data = bytes(values);
@@ -135,11 +135,20 @@ RegressionStatus validatePrediction(X, T)(scope ref X x, scope const(T)[] values
     if (scratch.length)
     {
         auto work = bytes(scratch);
-        if (work.overlaps(result) || work.overlaps(data) || work.overlaps(indices) ||
-            overlapsInput(x, [result, work])) return RegressionStatus.invalidStorage;
+        if (work.overlaps(result) || work.overlaps(data) || work.overlaps(indices))
+            return RegressionStatus.invalidStorage;
     }
-    else if (overlapsInput(x, [result])) return RegressionStatus.invalidStorage;
     return RegressionStatus.success;
+}
+
+RegressionStatus validatePrediction(X, T)(scope ref X x, scope const(T)[] values,
+    scope const(size_t)[] order, scope T[] output, scope T[] scratch = null)
+{
+    auto status = validateResult(values, order, output, scratch);
+    if (status != RegressionStatus.success) return status;
+    const overlap = scratch.length ? overlapsInput(x, [bytes(output), bytes(scratch)])
+                                  : overlapsInput(x, [bytes(output)]);
+    return overlap ? RegressionStatus.invalidStorage : RegressionStatus.success;
 }
 
 RegressionStatus validateStorage(X, Y, T)(scope ref X x, scope ref Y y,
