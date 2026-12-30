@@ -46,13 +46,13 @@ RegressionStatus dimensions(bool intercept, T)(size_t p, size_t n,
     return RegressionStatus.success;
 }
 
-RegressionStatus validate(bool intercept, X, Y, T)(scope auto ref X predictors,
+RegressionStatus validate(bool intercept, bool only = false, X, Y, T)(scope auto ref X predictors,
     scope auto ref Y response, real tolerance, out OlsDimensions dims, out T threshold)
 {
     static if (vector!X)
-        auto status = dimensions!(intercept, T)(1, predictors.length, response.length, dims);
+        auto status = dimensions!(intercept, T)(only ? 0 : 1, predictors.length, response.length, dims);
     else
-        auto status = dimensions!(intercept, T)(predictors.length!0, predictors.length!1,
+        auto status = dimensions!(intercept, T)(only ? 0 : predictors.length!0, predictors.length!1,
             response.length, dims);
     if (status != RegressionStatus.success) return status;
     if (tolerance == -1) tolerance = dims.coefficients * T.epsilon;
@@ -83,7 +83,7 @@ private ByteRange bytes(T)(scope T[] buffer) @safe pure nothrow @nogc
 // A negative stride puts the lowest address at the last logical index.
 // For disjoint spans the check takes constant time. Resolve any ambiguous
 // overlap element by element so padding between rows is usable as storage.
-private bool overlapsInput(A)(scope ref A input, ByteRange[3] buffers)
+private bool overlapsInput(A, size_t N)(scope ref A input, ByteRange[N] buffers)
 {
     import std.traits: isPointer;
     auto view = input.lightScope;
@@ -124,14 +124,38 @@ private bool overlapsInput(A)(scope ref A input, ByteRange[3] buffers)
     return false;
 }
 
+// Empty predictions return before constructing any byte ranges.
+RegressionStatus validatePrediction(X, T)(scope ref X x, scope const(T)[] values,
+    scope const(size_t)[] order, scope T[] output, scope T[] scratch = null)
+{
+    const data = bytes(values);
+    const indices = bytes(order);
+    auto result = bytes(output);
+    if (result.overlaps(data) || result.overlaps(indices)) return RegressionStatus.invalidStorage;
+    if (scratch.length)
+    {
+        auto work = bytes(scratch);
+        if (work.overlaps(result) || work.overlaps(data) || work.overlaps(indices) ||
+            overlapsInput(x, [result, work])) return RegressionStatus.invalidStorage;
+    }
+    else if (overlapsInput(x, [result])) return RegressionStatus.invalidStorage;
+    return RegressionStatus.success;
+}
+
 RegressionStatus validateStorage(X, Y, T)(scope ref X x, scope ref Y y,
     OlsDimensions dims, scope T[] output, scope T[] work, scope size_t[] order)
 {
-    if (output.length != dims.coefficients) return RegressionStatus.invalidStorage;
-    if (work.length < dims.workspace || order.length < dims.coefficients)
+    return validateBuffers(x, y, output, work, order, dims.coefficients, dims.workspace, dims.coefficients);
+}
+
+RegressionStatus validateBuffers(X, Y, T)(scope ref X x, scope ref Y y,
+    scope T[] output, scope T[] work, scope size_t[] order,
+    size_t retained, size_t scratch, size_t indices)
+{
+    if (output.length != retained) return RegressionStatus.invalidStorage;
+    if (work.length < scratch || order.length < indices)
         return RegressionStatus.insufficientWorkspace;
-    ByteRange[3] buffers = [bytes(output), bytes(work[0 .. dims.workspace]),
-        bytes(order[0 .. dims.coefficients])];
+    ByteRange[3] buffers = [bytes(output), bytes(work[0 .. scratch]), bytes(order[0 .. indices])];
     if (buffers[0].overlaps(buffers[1]) || buffers[0].overlaps(buffers[2]) ||
         buffers[1].overlaps(buffers[2]) || overlapsInput(x, buffers) || overlapsInput(y, buffers))
         return RegressionStatus.invalidStorage;
@@ -143,7 +167,7 @@ RegressionStatus validateStorage(X, Y, T)(scope ref X x, scope ref Y y,
 // subtraction is exact. Shifting is valid only for models with an intercept.
 // A power-of-two divisor puts columns in comparable units for rank testing.
 private RegressionStatus prepare(bool intercept, bool response, V, T)(scope V input, scope T[] dest,
-    out T origin, out T unit)
+    out T origin, out T unit, scope T[] original = null)
 {
     import std.algorithm.comparison: min, max;
     T lo = T.infinity, hi = -T.infinity;
@@ -157,6 +181,7 @@ private RegressionStatus prepare(bool intercept, bool response, V, T)(scope V in
         hi = max(hi, value);
         static if (response) if (value) smallest = min(smallest, fabs(value));
     }
+    if (original.length) original[] = dest[];
     origin = 0;
     static if (intercept)
     {
@@ -192,6 +217,17 @@ private RegressionStatus prepare(bool intercept, bool response, V, T)(scope V in
     return RegressionStatus.success;
 }
 
+// Preserve exact zero and avoid runtimes that truncate ldexp underflow.
+// Let a final multiplication round the subnormal result instead.
+T restoreScale(T)(T value, int shift) @safe pure nothrow @nogc
+{
+    if (!value) return value;
+    const result = ldexp(value, shift);
+    if (shift < 0 && fabs(result) <= T.min_normal)
+        return ldexp(value, shift - (T.min_exp - 1)) * T.min_normal;
+    return result;
+}
+
 private int exponentOf(T)(T unit)
 {
     int e;
@@ -201,9 +237,10 @@ private int exponentOf(T)(T unit)
 
 // The first column, when present, is fixed during pivoting. The QR solve
 // restores predictor order before we undo the changes of units.
-RegressionStatus solve(bool intercept, X, Y, T)(scope auto ref X predictors,
+RegressionStatus solve(bool intercept, X, Y, T, Capture = typeof(null))(scope auto ref X predictors,
     scope auto ref Y response, OlsDimensions dims, T tolerance,
-    scope T[] output, scope T[] work, scope size_t[] permutation)
+    scope T[] output, scope T[] work, scope size_t[] permutation,
+    scope auto ref Capture fit = Capture.init)
 {
     import mir.math.sum: Summator, Summation;
     import mir.ndslice.dynamic: transposed;
@@ -221,24 +258,44 @@ RegressionStatus solve(bool intercept, X, Y, T)(scope auto ref X predictors,
     auto units = tail[2*k .. 3*k];
     auto scratch = tail[3*k .. 5*k];
     auto x = predictors.asView;
-    static if (intercept) columns[0][] = 1;
+    enum fitting = !is(Capture == typeof(null));
+    static if (intercept)
+    {
+        columns[0][] = 1;
+        static if (fitting)
+        {
+            origins[0] = 0;
+            units[0] = 1;
+        }
+    }
     foreach (j; size_t(intercept) .. k)
     {
         static if (vector!X) auto row = x;
         else auto row = x[j - intercept];
-        auto status = prepare!(intercept, false)(row, columns[j].field, origins[j], units[j]);
+        static if (fitting && Capture.full)
+            auto raw = fit.original(work, output, j - intercept);
+        else enum raw = null;
+        auto status = prepare!(intercept, false)(row, columns[j].field, origins[j], units[j], raw);
         if (status != RegressionStatus.success) return status;
     }
     T yOrigin, yUnit;
-    auto responseStatus = prepare!(intercept, true)(response.asView, rhs, yOrigin, yUnit);
+    static if (fitting && Capture.full)
+        auto rawResponse = fit.original(work, output, k - intercept);
+    else static if (fitting && Capture.retainVectors)
+        auto rawResponse = n == k ? work[dims.workspace + n .. dims.workspace + 2*n] : null;
+    else enum rawResponse = null;
+    auto responseStatus = prepare!(intercept, true)(response.asView, rhs, yOrigin, yUnit, rawResponse);
     if (responseStatus != RegressionStatus.success) return responseStatus;
 
     auto factor = qrStorage(columns.universal.transposed, tau.sliced, permutation[0 .. k].sliced);
     if (tryQrDecomposeInPlace(factor, intercept)) return RegressionStatus.numericalFailure;
     if (qrRank(factor, tolerance, scratch) != k) return RegressionStatus.rankDeficient;
     auto beta = scratch[0 .. k];
-    if (!tryQrSolveInto(factor, rhs.sliced, beta.sliced))
+    static if (fitting) auto projected = work[dims.workspace .. dims.workspace + k];
+    else enum projected = null;
+    if (!tryQrSolveInto(factor, rhs.sliced, beta.sliced, projected))
         return RegressionStatus.numericalFailure;
+    static if (fitting) scratch[k .. $] = beta[];
 
     const yExponent = exponentOf(yUnit);
     static if (intercept)
@@ -256,17 +313,22 @@ RegressionStatus solve(bool intercept, X, Y, T)(scope auto ref X predictors,
         // Avoid ldexp(0, largeExponent) on affected LDC runtimes.
         if (!beta[j]) continue;
         static if (intercept) constant.put(-(F(origins[j]) / units[j]) * beta[j]);
-        const slope = ldexp(beta[j], yExponent - exponentOf(units[j]));
+        const slope = restoreScale(beta[j], yExponent - exponentOf(units[j]));
         if (!isFinite(slope) || !slope) return RegressionStatus.numericalFailure;
         beta[j] = slope;
     }
     static if (intercept)
     {
-        const offset = constant.sum;
-        beta[0] = cast(T)(offset ? ldexp(offset, yExponent) : offset);
+        beta[0] = cast(T) restoreScale(constant.sum, yExponent);
         if (!isFinite(beta[0])) return RegressionStatus.numericalFailure;
     }
-    output[] = beta[];
+    static if (fitting)
+    {
+        if (!fit.finish!intercept(factor, work, output, rhs, origins, units, scratch[k .. $],
+            yOrigin, yUnit))
+            return RegressionStatus.numericalFailure;
+    }
+    output[0 .. k] = beta[];
     return RegressionStatus.success;
 }
 

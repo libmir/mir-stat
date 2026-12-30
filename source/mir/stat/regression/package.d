@@ -1,9 +1,14 @@
 /++
 Regression models and coefficient estimation.
 
+Import `mir.stat.regression` for both `olsCoefficients` and `ols`.
+Code importing the former `mir.stat.regression.ols` module directly
+can use `mir.stat.regression.coefficients` for coefficient estimation.
+
 $(BOOKTABLE ,
     $(TR $(TH Modules) $(TH Description))
-    $(TR $(TDNW $(MREF mir,stat,regression,ols)) $(TD Ordinary least squares coefficients))
+    $(TR $(TDNW $(MREF mir,stat,regression,coefficients)) $(TD Ordinary least squares coefficients))
+    $(TR $(TDNW $(MREF mir,stat,regression,fit)) $(TD Fitted ordinary least squares models))
     $(TR $(TDNW $(MREF mir,stat,regression,errors)) $(TD Checked results, status codes and exceptions))
 )
 
@@ -15,4 +20,6 @@ module mir.stat.regression;
 ///
 public import mir.stat.regression.errors;
 ///
-public import mir.stat.regression.ols;
+public import mir.stat.regression.coefficients;
+///
+public import mir.stat.regression.fit;

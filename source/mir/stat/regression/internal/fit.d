@@ -1,0 +1,296 @@
+/++
+Numerical state retained by ordinary least squares fits.
+License: $(HTTP www.apache.org/licenses/LICENSE-2.0, Apache-2.0)
+Copyright: 2026 Mir Stat Authors.
++/
+module mir.stat.regression.internal.fit;
+
+import mir.stat.regression.internal.ols: OlsDimensions, restoreScale;
+import mir.stat.regression.errors: RegressionStatus;
+import std.math: fabs, frexp, isFinite, ldexp, sqrt;
+
+package(mir.stat.regression):
+
+// Keep a normalized norm, even when its square would overflow or underflow.
+// Both fitted and residual coordinates are still in scaled response units.
+struct OlsNorm(T)
+{
+    T fraction = 0;
+    int exponent;
+
+    static OlsNorm from(scope const(T)[] values, T unit) @safe pure nothrow @nogc
+    {
+        import mir.stat.internal.linearAlgebra.norms: ScaledSquares;
+        static if (is(T == float)) alias F = double;
+        else alias F = T;
+        ScaledSquares!(F, true) squares;
+        foreach (v; values) squares.put(v);
+        F norm = squares.norm;
+        if (!norm) return OlsNorm.init;
+        int extra;
+        if (!isFinite(norm))
+        {
+            // Divide by a power of two greater than sqrt(length).
+            extra = 1;
+            for (size_t n = values.length; n > 1; n >>= 2) ++extra;
+            squares = typeof(squares).init;
+            foreach (v; values) squares.put(ldexp(F(v), -extra));
+            norm = squares.norm;
+        }
+        int e, u;
+        const f = frexp(norm, e);
+        frexp(unit, u);
+        return OlsNorm(cast(T) f, e + u - 1 + extra);
+    }
+
+    T squared() const @safe pure nothrow @nogc
+    {
+        return restoreScale(fraction * fraction, 2 * exponent);
+    }
+
+    T residualScale(size_t df, bool variance) const @safe pure nothrow @nogc
+    {
+        if (!df) return T.nan;
+        if (!fraction) return 0;
+        return variance ? restoreScale(fraction * fraction / df, 2 * exponent)
+                        : restoreScale(fraction / sqrt(T(df)), exponent);
+    }
+
+    // Add in common units before rounding either square to a subnormal.
+    T combined(OlsNorm other, bool ratio) const @safe pure nothrow @nogc
+    {
+        if (!fraction) return ratio ? (other.fraction ? 0 : T.nan) : other.squared;
+        if (!other.fraction) return ratio ? 1 : squared;
+        const e = exponent > other.exponent ? exponent : other.exponent;
+        const a = ldexp(fraction, exponent - e);
+        const b = ldexp(other.fraction, other.exponent - e);
+        const sum = a * a + b * b;
+        return ratio ? restoreScale(fraction * fraction / sum, 2 * (exponent - e))
+                     : restoreScale(sum, 2 * e);
+    }
+}
+
+// Dot product in transformed response units. The usual path is a
+// compensated sum. Split extreme products into fraction and exponent
+// before multiplying, keeping enough headroom for a size_t count of terms.
+struct PredictionSum(F)
+{
+    import mir.math.sum: Summator, Summation;
+    // A difference times a coefficient divided by a power of two spans
+    // about three times the exponent range of F. Keep the usual terms
+    // at scale one, even when other terms would overflow that scale.
+    private enum int step = F.max_exp + F.max_exp / 2;
+    private alias Sum = Summator!(F, Summation.kbn);
+    private Sum[5] sums;
+    private bool extended;
+
+    void put(F x, F origin, F divisor, F coefficient) @safe pure nothrow @nogc
+    {
+        if (!coefficient || x == origin) return;
+        // Nearby values of the same sign subtract exactly (Sterbenz).
+        // Otherwise sum the products separately: subtracting first can
+        // erase a small extrapolation point or overflow the difference.
+        if (origin && x && ((x < 0) != (origin < 0) ||
+            fabs(x) < fabs(origin) / 2 || fabs(origin) < fabs(x) / 2))
+        {
+            addProduct(-origin, divisor, coefficient);
+            addProduct(x, divisor, coefficient);
+        }
+        else addProduct(x - origin, divisor, coefficient);
+    }
+
+    private void addProduct(F x, F divisor, F coefficient) @safe pure nothrow @nogc
+    {
+        const normalized = x / divisor;
+        const term = normalized * coefficient;
+        enum F limit = 2.0L ^^ (step / 2);
+        if (fabs(normalized) >= F.min_normal &&
+            fabs(term) >= 1 / limit && fabs(term) < limit)
+        {
+            sums[2].put(term);
+            return;
+        }
+
+        int a, b, c, d;
+        const product = frexp(x, a) * frexp(coefficient, b);
+        frexp(divisor, c);
+        const fraction = frexp(product, d);
+        const power = a + b - c + d; // floor(log2(abs(term)))
+        const index = (power + 2 * step + step / 2) / step;
+        sums[index].put(ldexp(fraction, power + 1 - (index - 2) * step));
+        extended = true;
+    }
+
+    F value(F unit) @safe pure nothrow @nogc
+    {
+        int exponent;
+        frexp(unit, exponent);
+        if (!extended) return restoreScale(sums[2].sum, exponent - 1);
+
+        // Carry the rounded sum and its correction into the next smaller
+        // scale before rounding that scale. Adjacent scales can cancel.
+        auto total = sums[$ - 1];
+        foreach_reverse (i; 1 .. 5)
+        {
+            Sum carry;
+            carry.put(total.s);
+            carry.put(total.c);
+            // At this magnitude even a size_t count of smaller terms
+            // cannot affect the result. Avoid overflow on rescaling.
+            enum F cutoff = 2.0L ^^ (F.max_exp - step - 1);
+            if (fabs(carry.s) >= cutoff)
+                return restoreScale(carry.s, (i - 2) * step + exponent - 1);
+            total = sums[i - 1];
+            if (carry.s) total.put(ldexp(carry.s, step));
+            if (carry.c) total.put(ldexp(carry.c, step));
+        }
+        return restoreScale(total.sum, exponent - 1 - 2 * step);
+    }
+}
+
+// Floating storage starts with coefficients, scaled coefficients, offsets
+// and divisors. R (or compact QR) follows, by columns, then optional vectors,
+// reflector weights and original observations. The pivot order is separate.
+struct FitLayout
+{
+    OlsDimensions dims;
+    size_t vectors;
+    size_t weights;
+    size_t data;
+    size_t result;
+    size_t work;
+    bool staged;
+}
+
+RegressionStatus layout(T, bool vectors, bool full)(OlsDimensions dims, bool intercept,
+    out FitLayout l, bool stage = false) @safe pure nothrow @nogc
+{
+    enum limit = size_t.max / T.sizeof;
+    const n = dims.observations;
+    const k = dims.coefficients;
+    // dimensions already checked n + k*(n+5).
+    l.dims = dims;
+    l.vectors = 4*k + k*(full ? n : k);
+    const projection = vectors ? n : k;
+    if (projection > limit - dims.workspace) return RegressionStatus.invalidDimensions;
+    l.work = dims.workspace + projection;
+    static if (vectors)
+        if (n > (limit - l.vectors) / 2) return RegressionStatus.invalidDimensions;
+    l.weights = l.vectors + (vectors ? 2*n : 0);
+    l.data = l.weights;
+    static if (full)
+    {
+        if (k > limit - l.weights) return RegressionStatus.invalidDimensions;
+        l.data += k;
+        const raw = n * (k - intercept + 1);
+        if (raw > limit - l.data || (stage && raw > limit - l.work))
+            return RegressionStatus.invalidDimensions;
+        // Fresh allocations can receive the original inputs directly.
+        // Stage them only for the caller-owned, commit-on-success path.
+        l.staged = stage;
+        if (stage) l.work += raw;
+        l.result = l.data + raw;
+    }
+    else
+    {
+        l.result = l.data;
+        static if (vectors) if (n == k)
+        {
+            if (n > limit - l.work) return RegressionStatus.invalidDimensions;
+            l.work += n;
+        }
+    }
+    return RegressionStatus.success;
+}
+
+struct FitState(T, bool vectors, bool keepData)
+{
+    enum full = keepData;
+    enum retainVectors = vectors;
+    FitLayout layout;
+    bool hasIntercept;
+    T responseOrigin;
+    T responseUnit;
+    OlsNorm!T residual;
+    OlsNorm!T explained;
+
+    static if (full)
+    {
+        T[] original(return scope T[] work, return scope T[] result, size_t row) const scope
+        {
+            const n = layout.dims.observations;
+            if (!layout.staged)
+                return result[layout.data + row*n .. layout.data + (row+1)*n];
+            const start = layout.dims.workspace + n + row*n;
+            return work[start .. start + n];
+        }
+    }
+
+    bool finish(bool intercept, Factor)(scope ref Factor factor, scope T[] work,
+        scope T[] result, scope T[] rhs, scope T[] origins, scope T[] units,
+        scope T[] normalized, T origin, T unit)
+    {
+        import mir.ndslice.slice: sliced;
+        import mir.stat.internal.linearAlgebra.qr: tryQrApplyInPlace;
+        const n = layout.dims.observations;
+        const k = layout.dims.coefficients;
+        const start = layout.dims.workspace;
+        auto projected = work[start .. start + (vectors ? n : k)];
+        hasIntercept = intercept;
+        responseOrigin = origin;
+        responseUnit = unit;
+        // The fixed first column is the constant direction. Omit its
+        // projection for centered TSS. With no constant use all coordinates.
+        explained = OlsNorm!T.from(projected[size_t(intercept) .. k], unit);
+        residual = OlsNorm!T.from(rhs[k .. $], unit);
+        static if (vectors)
+        {
+            rhs[0 .. k] = 0;
+            if (n == k)
+            {
+                // The projection is the identity. Reapplying Q could lose
+                // small responses even though every residual is zero.
+                static if (full) projected[] = original(work, result, k - intercept)[];
+                else projected[] = work[start + n .. start + 2*n];
+            }
+            else
+            {
+                projected[k .. $] = 0;
+                if (!tryQrApplyInPlace!false(factor, rhs.sliced) ||
+                    !tryQrApplyInPlace!false(factor, projected.sliced))
+                    return false;
+                foreach (i; 0 .. n)
+                {
+                    rhs[i] *= unit;
+                    projected[i] = origin + projected[i] * unit;
+                    if (!isFinite(rhs[i]) || !isFinite(projected[i])) return false;
+                }
+            }
+        }
+
+        // Nothing below this point can fail. Keep caller results untouched
+        // until the last numerical check succeeds.
+        result[k .. 2*k] = normalized[];
+        result[2*k .. 3*k] = origins[];
+        result[3*k .. 4*k] = units[];
+        static if (full)
+        {
+            result[4*k .. layout.vectors] = work[0 .. n*k];
+            result[layout.weights .. layout.data] = factor.tau.field[];
+            if (layout.staged)
+                result[layout.data .. layout.result] = work[start + n .. layout.work];
+        }
+        else foreach (j; 0 .. k)
+        {
+            auto column = result[4*k + j*k .. 4*k + (j+1)*k];
+            column[0 .. j+1] = work[j*n .. j*n + j+1];
+            column[j+1 .. $] = 0;
+        }
+        static if (vectors)
+        {
+            result[layout.vectors .. layout.vectors + n] = rhs[];
+            result[layout.vectors + n .. layout.weights] = projected[];
+        }
+        return true;
+    }
+}

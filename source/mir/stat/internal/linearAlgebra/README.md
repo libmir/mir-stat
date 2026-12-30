@@ -566,7 +566,10 @@ their inputs. Solves check the entire RHS for finiteness before applying Q
 transpose. `qrSolve` requires m >= n and full column rank. Check rank
 separately before solving. The `Into` solve leaves the solution in factor
 order at the top of the RHS and orthogonal residual coordinates below it.
-The separate output is in original column order. Checked application and
+The separate output is in original column order. For vector solves,
+`tryQrSolveInto` can also save the leading transformed response in
+disjoint scratch before substitution, avoiding a second application of Q'.
+Checked application and
 solve return false for an unrepresentable update or solution. A zero
 diagonal also fails a solve. RHS storage may change on failure, but the
 solve publishes output only after checking the solution. Ordinary forms
