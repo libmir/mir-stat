@@ -22,7 +22,8 @@ else
     {
         uninitialized, success, invalidDimensions, insufficientObservations,
         invalidTolerance, nonfiniteInput, rankDeficient, numericalFailure,
-        invalidStorage, insufficientWorkspace, insufficientStorage, invalidConfidenceLevel
+        invalidStorage, insufficientWorkspace, insufficientStorage, invalidConfidenceLevel,
+        invalidPredictorNames, invalidPrecision
     }
 
     private Code code;
@@ -44,6 +45,10 @@ else
     enum invalidTolerance = RegressionStatus(Code.invalidTolerance);
     /// Confidence level must be strictly between zero and one.
     enum invalidConfidenceLevel = RegressionStatus(Code.invalidConfidenceLevel);
+    /// Supply one nonempty, single-line UTF-8 name per predictor or omit the names.
+    enum invalidPredictorNames = RegressionStatus(Code.invalidPredictorNames);
+    /// Summary precision must be between 1 and 36 significant digits.
+    enum invalidPrecision = RegressionStatus(Code.invalidPrecision);
     /// A predictor or response is NaN or infinite.
     enum nonfiniteInput = RegressionStatus(Code.nonfiniteInput);
     /// The numerical rank is smaller than the number of coefficients.
@@ -73,7 +78,7 @@ else
     R value;
 
     /// Return the value or throw a RegressionException carrying the same status.
-    R orThrow()
+    R orThrow() return scope
     {
         status.orThrow();
         return value;
@@ -130,6 +135,10 @@ package void checkRegressionStatus()(RegressionStatus status) @safe pure
             throw new RegressionException(status, "Invalid relative rank tolerance");
         case RegressionStatus.Code.invalidConfidenceLevel:
             throw new RegressionException(status, "Confidence level must be strictly between zero and one");
+        case RegressionStatus.Code.invalidPredictorNames:
+            throw new RegressionException(status, "Expected one nonempty UTF-8 name without ASCII controls or line breaks per predictor");
+        case RegressionStatus.Code.invalidPrecision:
+            throw new RegressionException(status, "Expected 1 to 36 significant digits");
         case RegressionStatus.Code.nonfiniteInput:
             throw new RegressionException(status, "Nonfinite regression input");
         case RegressionStatus.Code.rankDeficient:

@@ -180,7 +180,7 @@ and per-round CSV output follow the existing scheduler.
 | Function | Algorithms |
 | --- | --- |
 | `qr` | `copy`, `unpivoted`, `pivoted`, `into`, `gc` |
-| `ols` | `copy`, `workspace`, `gc`, `rc`, `custom`, `compact`, `standard`, `comprehensive`, `fitWorkspace`, `predict`, `standardErrors`, `covarianceMatrix`, `predictionIntervals` |
+| `ols` | `copy`, `workspace`, `gc`, `rc`, `custom`, `compact`, `standard`, `comprehensive`, `fitWorkspace`, `predict`, `standardErrors`, `covarianceMatrix`, `predictionIntervals`, `summary`, `individual`, `formatSummary` |
 | `triangularLeft` | `dense`, `triangular`, `packed` |
 | `triangularRight` | `dense`, `triangular`, `packed` |
 | `quadratic` | `composed`, `general`, `symmetric`, `singleTriangle`, `generalFast`, `symmetricFast`, `packedSymmetric`, `packedFast` |
@@ -451,9 +451,18 @@ reuse a compact model trained once with alternating response offsets of
 ±0.25 to give nonzero residuals. They time the caller-buffer APIs and
 report the first standard error, first variance or first lower 95% bound.
 Outside timing, they compare coefficient results with the allocating
-APIs and check each interval against its point prediction. Use at least
-`p + 2` observations. The default set skips these three cases for a
-saturated fit (`n = p + 1`).
+APIs and check each interval against its point prediction.
+
+Compare `summary` with `individual` to measure the cost of computing
+standard errors, t-statistics and p-values together or separately.
+Both reuse the same noisy fit and caller buffers, copy the coefficients
+and report the overall F-statistic. Each column is checked against the
+allocating summary outside timing. The `formatSummary` case writes a
+precomputed summary to a reusable character buffer, reports the byte
+count and checks every byte against `std.format.format`.
+
+Use at least `p + 2` observations for these six inference and summary
+cases. The default set skips them for a saturated fit (`n = p + 1`).
 
 Each iteration generates a seeded normal design with intercept 0.5 and
 slope `1 / j` for predictor `j` starting at 1. Estimation cases verify every

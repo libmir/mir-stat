@@ -1,5 +1,5 @@
 /++
-Rectangular ordinary least squares estimation, inference and prediction benchmarks.
+Rectangular ordinary least squares estimation, inference, prediction and summary benchmarks.
 License: $(HTTP www.apache.org/licenses/LICENSE-2.0, Apache-2.0)
 Copyright: 2026 Mir Stat Authors.
 +/
@@ -29,7 +29,7 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
     auto size = tryOlsCoefficientsWorkspaceSize!double(p, n);
     enforce(size.status == RegressionStatus.success, "Invalid OLS dimensions including intercept");
     auto labels = algebraAlgorithms("ols");
-    bool[13] enabled;
+    bool[16] enabled;
     foreach (i, label; labels) enabled[i] = !selected.length || selected.canFind(label);
     const k = p + 1;
     if (n == k)
@@ -65,6 +65,11 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
     auto inferenceWork = new double[enabled[10] || enabled[11] ? k + (enabled[11] ? k*k : k) : 0];
     auto intervalWork = new double[enabled[12] ? 2*n + 2*k : 0];
     double[] referenceErrors, referenceCovariance;
+    OlsSummary!double referenceReport;
+    auto reportData = new double[enabled[13] || enabled[14] ? 4*k : 0];
+    auto reportWork = new double[reportData.length];
+    string referenceText;
+    char[] rendered;
     auto rng = Mt19937_64(seed);
     auto normal = NormalVariable!double(0, 1);
 
@@ -96,6 +101,13 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
             noisyFit = ols!(OlsStorage.compact)(x, noisy);
             if (enabled[10]) referenceErrors = noisyFit.standardErrors.field;
             if (enabled[11]) referenceCovariance = noisyFit.covarianceMatrix.field;
+            if (enabled[13 .. $].canFind(true)) referenceReport = noisyFit.summary;
+            if (enabled[15])
+            {
+                import std.format: format;
+                referenceText = format("%s", referenceReport);
+                rendered = new char[referenceText.length];
+            }
         }
     }
 
@@ -151,6 +163,25 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
         noisyFit.predictionIntervalsWithWorkspace(x, intervals, intervalWork, 0.95);
         return intervals[0];
     }
+    double summarized()
+    {
+        auto report = noisyFit.summaryWithWorkspace(reportData, reportWork);
+        return report.fTest.statistic;
+    }
+    double individual()
+    {
+        reportData[0 .. k] = noisyFit.coefficients.field[];
+        noisyFit.standardErrorsWithWorkspace(reportData[k .. 2*k], reportWork);
+        noisyFit.tStatisticsWithWorkspace(reportData[2*k .. 3*k], reportWork);
+        noisyFit.pValuesWithWorkspace(reportData[3*k .. 4*k], reportWork);
+        return noisyFit.fTest.statistic;
+    }
+    double formatSummary()
+    {
+        auto writer = rendered;
+        referenceReport.toString(writer);
+        return rendered.length - writer.length;
+    }
 
     void check(size_t index, double value)
     {
@@ -183,6 +214,24 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
             }
             return;
         }
+        if (index == 13 || index == 14)
+        {
+            enforce(value == referenceReport.fTest.statistic &&
+                reportData[0 .. k] == referenceReport.coefficients.field &&
+                reportData[k .. 2*k] == referenceReport.standardErrors.field &&
+                reportData[2*k .. 3*k] == referenceReport.tStatistics.field &&
+                reportData[3*k .. 4*k] == referenceReport.pValues.field,
+                "Incorrect OLS summary");
+            // Both cases reuse this block within a single iteration.
+            reportData[] = double.nan;
+            return;
+        }
+        if (index == 15)
+        {
+            enforce(value == referenceText.length && rendered == referenceText,
+                "Incorrect OLS summary formatting");
+            return;
+        }
         scope(exit)
         {
             if (index == 4) Mallocator.instance.dispose(allocated.field);
@@ -199,7 +248,7 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
 
     alias functions = AliasSeq!(copy, workspace, gc, rc, custom, fitted!(OlsStorage.compact),
         fitted!(OlsStorage.standard), fitted!(OlsStorage.comprehensive), fitWorkspace, predict,
-        coefficientErrors, coefficientCovariance, predictionBounds);
+        coefficientErrors, coefficientCovariance, predictionBounds, summarized, individual, formatSummary);
     static assert(functions.length == enabled.length);
     const id = "ols_" ~ n.to!string ~ (transpose ? "_transposed" : "_rowMajor");
     Result[] results;
@@ -228,12 +277,14 @@ unittest
         assertThrown!Exception(runAlgebra("ols", 1, 3, 5489, [], 1, 0, false, n));
     auto a = runAlgebra("ols", 2, 3, 5489, [], 5, 1, false, 8);
     auto b = runAlgebra("ols", 2, 3, 5489, [], 5, 1, true, 8);
-    assert(a.length == 65 && b.length == 65);
+    assert(a.length == 80 && b.length == 80);
     foreach (i, row; a) assert(row.value == b[i].value);
     auto limited = runAlgebra("ols", 3, 3, 5489, ["fitWorkspace", "predict"], 2, 1, false, 8);
     assert(limited.length == 4);
     auto inference = runAlgebra("ols", 2, 3, 5489, ["predictionIntervals"], 2, 0, true, 8);
     assert(inference.length == 2);
+    auto reports = runAlgebra("ols", 2, 3, 5489, ["summary", "individual", "formatSummary"], 1, 0, false, 8);
+    assert(reports.length == 3 && reports[0].value == reports[1].value && reports[2].value > 100);
     auto saturated = runAlgebra("ols", 1, 3, 5489, [], 1, 0, false, 4);
     assert(saturated.length == 10);
     assertThrown!Exception(runAlgebra("ols", 1, 3, 5489, ["standardErrors"], 1, 0, false, 4));
