@@ -663,6 +663,7 @@ auto fTest(M)(scope auto ref const M fit) if (isFit!M)
 auto tryFTest(M)(scope auto ref const M fit) if (isFit!M)
 {
     import mir.stat.distribution.f: fCCDF;
+    import mir.stat.regression.internal.inference: centralTestPValue;
     import mir.stat.regression.internal.ols: restoreScale;
     alias T = Scalar!M;
     static if (is(T == float)) alias F = double;
@@ -687,7 +688,9 @@ auto tryFTest(M)(scope auto ref const M fit) if (isFit!M)
             const shift = model.exponent - error.exponent;
             const value = restoreScale(ratio * ratio * df / p, 2 * shift);
             test.statistic = cast(T) value;
-            if (value == F.infinity && df <= 2)
+            if (p == 1 && value < F(0.25))
+                test.pValue = cast(T) centralTestPValue(value, df);
+            else if (value == F.infinity && df <= 2)
             {
                 // F overflow need not zero the tail. For these two degrees
                 // of freedom the leading incomplete-beta term suffices
@@ -986,6 +989,29 @@ version(mir_stat_test_regression)
     assert(exact.standardErrors[0] == 0 && exact.covarianceMatrix[1, 1] == 0);
     assert(exact.tStatistics[0] == double.infinity && isNaN(exact.pValues[1]));
     assert(exact.confidenceIntervals(0.95).field == [1.0, 0, 1, 0]);
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import std.math: fabs, sqrt;
+
+    // One slope, unit standard error and 9999 residual degrees of
+    // freedom. At |t| = 1e-8 the central probability is 2|t| times
+    // the t density at zero to within O(|t|^3). The density follows
+    // from the half-integer gamma recurrence.
+    enum n = 10_000;
+    auto x = new double[n];
+    auto y = new double[n];
+    x[] = y[] = 0;
+    x[0] = 1;
+    y[0] = -1e-8;
+    y[1] = sqrt(double(n - 1));
+    auto model = ols!("~ . - 1", OlsStorage.compact)(x, y);
+    enum expected = 0.9999999920213539;
+    assert(fabs(model.pValues[0] - expected) <= double.epsilon);
+    assert(fabs(model.fTest.pValue - expected) <= double.epsilon);
 }
 
 version(mir_stat_test_regression)

@@ -67,6 +67,16 @@ private F statistic(F)(F estimate, F se, int scale) @safe pure nothrow @nogc
     return restoreScale(frexp(estimate, exponent) / se, exponent - scale);
 }
 
+// For |t| < 1/2 the central mass is less than half, so subtracting
+// it is safe. Phobos can round 1 - x to one inside the complementary
+// beta function when x = t² / (df + t²) is tiny. Use t² ~ F(1, df)
+// to evaluate the small mass directly for both one-parameter tests.
+F centralTestPValue(F)(F square, size_t df) @safe pure nothrow @nogc
+{
+    import mir.stat.distribution.f: fCDF;
+    return 1 - fCDF(square, F(1), F(df));
+}
+
 // Predictor divisors are powers of two. Apply them after solving so a
 // small divisor cannot overflow a right-hand side before cancellation.
 private int power(T)(T unit) @safe pure nothrow @nogc
@@ -209,7 +219,9 @@ RegressionStatus coefficientsInto(Measure what, M, T)(scope ref const M model,
                 {
                     import mir.stat.distribution.students_t: studentsTCCDF;
                     import std.math: fabs, PI;
-                    if (df == 1 && fabs(t) > 1 / sqrt(F.epsilon) && se)
+                    if (fabs(t) < F(0.5))
+                        result[i] = cast(T) centralTestPValue(t*t, df);
+                    else if (df == 1 && fabs(t) > 1 / sqrt(F.epsilon) && se)
                     {
                         // A Cauchy tail can survive overflow of t.
                         int exp;
