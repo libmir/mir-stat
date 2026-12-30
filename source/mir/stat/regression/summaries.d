@@ -1,0 +1,383 @@
+/++
+Numerical summaries of ordinary least squares fits.
+
+Import `mir.stat.regression` and call `fit.summary` on any storage policy.
+Each coefficient uses one triangular solve for its standard error, t-statistic
+and two-sided probability. The summary copies the estimates and scalar
+statistics and retains neither the fitted model nor its factorization.
+The conventions for undefined statistics match $(MREF mir,stat,regression,inference).
+
+License: $(HTTP www.apache.org/licenses/LICENSE-2.0, Apache-2.0)
+Copyright: 2026 Mir Stat Authors.
++/
+module mir.stat.regression.summaries;
+
+version(mir_stat_test) version = mir_stat_test_regression;
+version(mir_stat_test_blas) version = mir_stat_test_regression;
+
+import mir.stat.internal.linearAlgebra.allocation: Allocation, AllocatedSlice;
+import mir.stat.regression.coefficients: regressionBuffer;
+import mir.stat.regression.errors: RegressionResult, RegressionStatus;
+import mir.stat.regression.inference: OlsFTest, tryFTest, isFit, Scalar;
+import mir.stat.regression.internal.inference: Measure, coefficientsInto;
+import mir.stat.regression.internal.ols: validateResult;
+
+/++
+Classical OLS results in original coefficient order. The four read-only
+vectors share one allocation. GC and reference-counted results can outlive
+the fit. Copies and views of an RC result retain its storage. Custom and
+caller-owned results require the backing storage to remain alive and unchanged.
++/
+struct OlsSummary(T, Allocation allocation = Allocation.gc, bool callerOwned = false)
+{
+    /// Whether this summary borrows the output of summaryWithWorkspace.
+    enum borrowed = callerOwned;
+
+    private AllocatedSlice!(allocation, T, 1) values;
+    private size_t n;
+    private bool intercept;
+    private T error, r2, adjusted;
+    private OlsFTest!T test;
+
+    /// Number of observations used for estimation.
+    @property size_t observations() const { return n; }
+    /// Number of explanatory variables, excluding the optional constant.
+    @property size_t predictors() const { return rank - hasIntercept; }
+    /// Numerical rank of the full-rank fit.
+    @property size_t rank() const { return values.length / 4; }
+    /// Whether the model includes a constant.
+    @property bool hasIntercept() const { return intercept; }
+    /// Observations minus rank.
+    @property size_t residualDegreesOfFreedom() const { return n - rank; }
+    /// Estimates, with the intercept first when included.
+    @property auto coefficients() const { return values.lightConst[0 .. rank]; }
+    /// Classical coefficient standard errors.
+    @property auto standardErrors() const { return values.lightConst[rank .. 2*rank]; }
+    /// Signed t-statistics testing each coefficient against zero.
+    @property auto tStatistics() const { return values.lightConst[2*rank .. 3*rank]; }
+    /// Two-sided Student t probabilities.
+    @property auto pValues() const { return values.lightConst[3*rank .. 4*rank]; }
+    /// Estimated residual standard deviation.
+    @property T residualStandardError() const { return error; }
+    /// Explained fraction of centered or uncentered variation.
+    @property T rSquared() const { return r2; }
+    /// R-squared adjusted for the residual degrees of freedom.
+    @property T adjustedRSquared() const { return adjusted; }
+    /// Joint test of all slopes against zero.
+    @property OlsFTest!T fTest() const { return test; }
+
+    private void capture(M)(scope ref const M fit) scope
+    {
+        n = fit.observations;
+        intercept = fit.hasIntercept;
+        error = fit.residualStandardError;
+        r2 = fit.rSquared;
+        adjusted = fit.adjustedRSquared;
+        test = tryFTest(fit).value;
+    }
+}
+
+// Use the estimates row as the solve vector, then overwrite it with
+// the original coefficients. A fit already stores at least 4*k values.
+private RegressionStatus collect(M, T)(scope ref const M fit, scope T[] block)
+{
+    const k = fit.rank;
+    auto status = coefficientsInto!(Measure.report)(fit, block[k .. $], block[0 .. k]);
+    if (status == RegressionStatus.success) block[0 .. k] = fit.values.lightScope.field[0 .. k];
+    return status;
+}
+
+/// Compute a GC-owned summary. Throws RegressionException on failure.
+auto summary(M)(scope auto ref const M fit) if (isFit!M)
+{
+    return trySummary(fit).orThrow();
+}
+
+/// Checked GC-owned summary.
+auto trySummary(M)(scope auto ref const M fit) if (isFit!M)
+{
+    int unused;
+    return allocateSummary!(Allocation.gc)(fit, unused);
+}
+
+/// Compute a reference-counted summary.
+auto rcSummary(M)(scope auto ref const M fit) if (isFit!M)
+{
+    return tryRcSummary(fit).orThrow();
+}
+
+/// Checked reference-counted summary.
+auto tryRcSummary(M)(scope auto ref const M fit) if (isFit!M)
+{
+    int unused;
+    return allocateSummary!(Allocation.rc)(fit, unused);
+}
+
+/++
+Compute a custom-allocated summary. Call `disposeSummary` once after
+the last use of all copies and views. The allocator must supply a
+disjoint aligned block of the requested size and nonthrowing disposal.
++/
+auto makeSummary(M, A)(scope auto ref const M fit, auto ref A allocator) if (isFit!M)
+{
+    return tryMakeSummary(fit, allocator).orThrow();
+}
+
+/// Checked custom summary. Exceptions from the allocator propagate.
+auto tryMakeSummary(M, A)(scope auto ref const M fit, auto ref A allocator) if (isFit!M)
+{
+    return allocateSummary!(Allocation.custom)(fit, allocator);
+}
+
+/// Release a custom summary and reset its descriptor.
+void disposeSummary(A, T)(auto ref A allocator, ref OlsSummary!(T, Allocation.custom) report)
+{
+    import std.experimental.allocator: dispose;
+    if (!report.rank) return;
+    allocator.dispose(report.values.field);
+    report = typeof(report).init;
+}
+
+private auto allocateSummary(Allocation policy, M, A)(scope ref const M model, ref A allocator)
+{
+    alias T = Scalar!M;
+    alias Summary = OlsSummary!(T, policy);
+    alias Result = RegressionResult!Summary;
+    // The allocator may replace the caller's RC fit.
+    scope auto fit = model;
+    if (!fit.rank) return Result(RegressionStatus.uninitialized);
+    Summary report;
+    auto status = RegressionStatus.success;
+    report.values = regressionBuffer!(policy, T)(allocator, 4*fit.rank,
+        RegressionStatus.insufficientStorage, status);
+    if (status != RegressionStatus.success) return Result(status);
+    static if (policy == Allocation.custom) bool transferred;
+    scope(exit) static if (policy == Allocation.custom)
+        if (!transferred) disposeSummary(allocator, report);
+    static if (policy == Allocation.custom)
+    {
+        status = validateResult(fit.values.lightScope.field, fit.order.lightScope.field, report.values.field);
+        if (status != RegressionStatus.success) return Result(status);
+    }
+    status = collect(fit, report.values.lightScope.field);
+    if (status != RegressionStatus.success) return Result(status);
+    report.capture(fit);
+    static if (policy == Allocation.custom) transferred = true;
+    return Result(status, report);
+}
+
+/++
+Compute a summary using caller storage. For k = fit.rank, supply exactly
+4*k output elements and at least 4*k scratch elements. The used buffers
+must be disjoint from each other and the fit. Only scratch may change
+on failure. Successful reuse of the output invalidates any previous
+summary or view borrowing it. The scratch can be reused immediately.
++/
+auto summaryWithWorkspace(M, T)(scope auto ref const M fit,
+    return scope T[] output, scope T[] work) if (isFit!M && is(T == Scalar!M))
+{
+    return trySummaryWithWorkspace(fit, output, work).orThrow();
+}
+
+/// Checked caller-owned summary. The native D path allocates no memory.
+auto trySummaryWithWorkspace(M, T)(scope auto ref const M fit,
+    return scope T[] output, scope T[] work) if (isFit!M && is(T == Scalar!M))
+{
+    import mir.ndslice.slice: sliced;
+    alias Summary = OlsSummary!(T, Allocation.gc, true);
+    alias Result = RegressionResult!Summary;
+    if (!fit.rank) return Result(RegressionStatus.uninitialized);
+    const count = 4*fit.rank;
+    if (output.length != count) return Result(RegressionStatus.invalidStorage);
+    if (work.length < count) return Result(RegressionStatus.insufficientWorkspace);
+    auto block = work[0 .. count];
+    auto status = validateResult(fit.values.lightScope.field, fit.order.lightScope.field, output, block);
+    if (status != RegressionStatus.success) return Result(status);
+    status = collect(fit, block);
+    if (status != RegressionStatus.success) return Result(status);
+    Summary report;
+    report.capture(fit);
+    output[] = block[];
+    report.values = output.sliced;
+    return Result(status, report);
+}
+
+/// Compute all coefficient statistics from a compact fit.
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import std.math: fabs, sqrt;
+    double[3] x = [-1, 0, 1], y = [2, 1, 6];
+    auto fit = ols!(OlsStorage.compact)(x[], y[]);
+    auto report = fit.summary;
+    assert(report.observations == 3 && report.rank == 2);
+    assert(report.hasIntercept && report.predictors == 1);
+    assert(report.residualDegreesOfFreedom == 1);
+    assert(fabs(report.coefficients[1] - 2) < 1e-14);
+    assert(fabs(report.standardErrors[1] - sqrt(3.0)) < 1e-14);
+    assert(fabs(report.tStatistics[1] - 2/sqrt(3.0)) < 1e-14);
+    assert(fabs(report.fTest.pValue - report.pValues[1]) < 1e-14);
+    assert(report.rSquared == fit.rSquared);
+    assert(report.adjustedRSquared == fit.adjustedRSquared);
+    assert(report.residualStandardError == fit.residualStandardError);
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    import std.math: isNaN, ldexp;
+    import std.meta: AliasSeq;
+    import std.exception: assertThrown;
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        T[8] x = [10, 12, 10, 10, 0, 1, 1, 0];
+        T[4] y = [0, 5, 3, 2];
+        const fit = rcOls!(OlsStorage.comprehensive)(x[].sliced(2, 4), y[]);
+        assert(fit.permutation[1] == 2);
+        auto report = fit.rcSummary;
+        assert(report.coefficients == fit.coefficients);
+        assert(report.standardErrors == fit.standardErrors);
+        assert(report.tStatistics == fit.tStatistics);
+        assert(report.pValues == fit.pValues);
+        assert(report.fTest == fit.fTest);
+        static assert(!__traits(compiles, { report.coefficients[0] = 2; }));
+        auto copy = report;
+        auto view = copy.pValues;
+        report = typeof(report).init;
+        assert(copy.coefficients == fit.coefficients);
+        copy = typeof(copy).init;
+        assert(view == fit.pValues);
+
+        auto saturated = ols(y[0 .. 2], y[0 .. 2]).summary;
+        assert(!saturated.residualDegreesOfFreedom && isNaN(saturated.standardErrors[0]));
+        assert(isNaN(saturated.tStatistics[1]) && isNaN(saturated.pValues[0]));
+        assert(isNaN(saturated.fTest.statistic) && isNaN(saturated.adjustedRSquared));
+        auto constant = ols!"~ 1"(x[0 .. 4], y[]).summary;
+        assert(constant.rank == 1 && !constant.predictors && isNaN(constant.fTest.pValue));
+        auto exact = ols!"~ . - 1"(y[], y[]).summary;
+        assert(!exact.hasIntercept && exact.predictors == 1 && exact.rSquared == 1);
+    }}
+    // Neither the rounded estimate nor its standard error can recover t.
+    double[2] axis = [ldexp(1.0, 1022), 0];
+    double[2] y = [ldexp(3.0, -54), ldexp(1.0, -54)];
+    auto tiny = ols!"~ . - 1"(axis[], y[]).summary;
+    assert(tiny.standardErrors[0] == 0 && tiny.tStatistics[0] == 3);
+
+    OlsFit!double empty;
+    assert(empty.trySummary.status == RegressionStatus.uninitialized);
+    assertThrown!RegressionException(empty.summary);
+}
+
+version(mir_stat_test_regression)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.regression;
+    alias S = RegressionStatus;
+    enum sizes = olsWorkspaceSize!double(1, 3);
+    double[sizes.result] data;
+    double[sizes.work] scratch;
+    size_t[sizes.order] order;
+    double[3] x = [-1, 0, 1], y = [2, 1, 6];
+    auto model = tryOlsWithWorkspace(x[], y[], data[], scratch[], order[]);
+    assert(model.status == S.success);
+    auto fit = model.value;
+    double[8] output = 42;
+    double[9] work = 17;
+    assert(typeof(fit).init.trySummaryWithWorkspace(output[], work[]).status == S.uninitialized);
+    assert(fit.trySummaryWithWorkspace(output[1 .. $], work[]).status == S.invalidStorage);
+    assert(fit.trySummaryWithWorkspace(output[], work[0 .. 7]).status == S.insufficientWorkspace);
+    assert(fit.trySummaryWithWorkspace(output[], output[]).status == S.invalidStorage);
+    assert(fit.trySummaryWithWorkspace(data[0 .. 8], work[]).status == S.invalidStorage);
+    assert(fit.trySummaryWithWorkspace(output[], data[]).status == S.invalidStorage);
+    foreach (v; output) assert(v == 42);
+    auto checked = fit.trySummaryWithWorkspace(output[], work[]);
+    assert(checked.status == S.success && work[$-1] == 17);
+    auto report = checked.value;
+    static assert(report.borrowed);
+    assert(report.coefficients.field is output[0 .. 2]);
+    auto owner = fit.tryRcSummary;
+    assert(owner.status == S.success);
+    work[] = 0;
+    data[] = 0;
+    assert(report.standardErrors == owner.value.standardErrors);
+    assert(report.tStatistics == owner.value.tStatistics);
+    assert(report.pValues == owner.value.pValues);
+    assert(report.coefficients[1] != 0 && report.rSquared == owner.value.rSquared);
+
+    version(mir_stat_test_lifetime) static assert(!__traits(compiles, {
+        auto escape(OlsFit!double fit) @safe
+        {
+            double[8] result, work;
+            return fit.trySummaryWithWorkspace(result[], work[]);
+        }
+    }));
+}
+
+version(mir_stat_test_regression)
+@system unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    import std.experimental.allocator.mallocator: Mallocator;
+    import std.math: ldexp;
+    alias S = RegressionStatus;
+    static struct Allocator
+    {
+        size_t live;
+        bool enabled;
+        Exception failure;
+        void delegate() callback;
+        void[] allocate(size_t bytes)
+        {
+            if (failure !is null) throw failure;
+            if (!enabled) return null;
+            if (callback !is null) callback();
+            assert(!live);
+            live = bytes;
+            return Mallocator.instance.allocate(bytes);
+        }
+        bool deallocate(void[] block) nothrow
+        {
+            assert(live == block.length);
+            live = 0;
+            return Mallocator.instance.deallocate(block);
+        }
+    }
+    Allocator allocator;
+    double[3] x = [-1, 0, 1], y = [2, 1, 6];
+    auto fit = rcOls(x[], y[]);
+    auto expected = fit.summary;
+    assert(fit.tryMakeSummary(allocator).status == S.insufficientStorage);
+    allocator.failure = new Exception("summary allocation");
+    try
+    {
+        cast(void) fit.tryMakeSummary(allocator);
+        assert(0);
+    }
+    catch (Exception e) assert(e is allocator.failure && !allocator.live);
+    allocator.failure = null;
+    allocator.enabled = true;
+    allocator.callback = () { fit = typeof(fit).init; };
+    auto custom = fit.makeSummary(allocator);
+    assert(!fit.rank && allocator.live == 8 * double.sizeof);
+    assert(custom.coefficients == expected.coefficients && custom.fTest == expected.fTest);
+    assert(custom.pValues == expected.pValues);
+    disposeSummary(allocator, custom);
+    assert(!allocator.live && !custom.rank);
+    disposeSummary(allocator, custom);
+    static assert(!__traits(compiles, disposeSummary(allocator, expected)));
+    allocator.callback = null;
+
+    double[6] a = [1, 0, 0, 1, ldexp(1.0, -1070), 0];
+    double[3] b = [0, 0, ldexp(1.0, -600)];
+    auto ill = ols!"~ . - 1"(a[].sliced(2, 3), b[], 0);
+    assert(ill.tryMakeSummary(allocator).status == S.numericalFailure && !allocator.live);
+    double[8] output = 42, work;
+    assert(ill.trySummaryWithWorkspace(output[], work[]).status == S.numericalFailure);
+    foreach (v; output) assert(v == 42);
+    auto borrowed = ols(x[], y[]).summaryWithWorkspace(output[], work[]);
+    assert(borrowed.coefficients == expected.coefficients);
+}

@@ -14,7 +14,7 @@ import std.math: frexp, isFinite, sqrt;
 
 package(mir.stat.regression):
 
-enum Measure { covariance, errors, t, probability, confidence, mean, prediction }
+enum Measure { covariance, errors, t, probability, confidence, mean, prediction, report }
 
 bool validLevel(real level) @safe pure nothrow @nogc
 {
@@ -192,6 +192,9 @@ RegressionStatus coefficientsInto(Measure what, M, T)(scope ref const M model,
             result[i] = cast(T) restoreScale(se, e + extra);
         else
         {
+            // A summary reuses this solve for all three inference rows.
+            static if (what == Measure.report)
+                result[i] = cast(T) restoreScale(se, e + extra);
             // Use the coefficient before conversion back to its original
             // units. A subnormal estimate can still give an accurate test.
             const base = power(model.state.responseUnit) - power(data[3*k+i]);
@@ -217,23 +220,29 @@ RegressionStatus coefficientsInto(Measure what, M, T)(scope ref const M model,
                 static if (what == Measure.t) result[i] = cast(T) t;
                 else
                 {
+                    static if (what == Measure.report)
+                    {
+                        result[k+i] = cast(T) t;
+                        const index = 2*k + i;
+                    }
+                    else alias index = i;
                     import mir.stat.distribution.students_t: studentsTCCDF;
                     import std.math: fabs, PI;
                     if (fabs(t) < F(0.5))
-                        result[i] = cast(T) centralTestPValue(t*t, df);
+                        result[index] = cast(T) centralTestPValue(t*t, df);
                     else if (df == 1 && fabs(t) > 1 / sqrt(F.epsilon) && se)
                     {
                         // A Cauchy tail can survive overflow of t.
                         int exp;
                         const f = frexp(fabs(estimate), exp);
-                        result[i] = cast(T) restoreScale((2 / F(PI)) * se / f, scale - exp);
+                        result[index] = cast(T) restoreScale((2 / F(PI)) * se / f, scale - exp);
                     }
                     else if (df == 2 && fabs(t) > 1 / sqrt(F.min_normal))
                     {
                         // The two-sided tail is 1/t² to working precision.
                         // Squaring t first would overflow.
                         const inverse = 1 / t;
-                        result[i] = cast(T)(inverse * inverse);
+                        result[index] = cast(T)(inverse * inverse);
                     }
                     else
                     {
@@ -241,7 +250,7 @@ RegressionStatus coefficientsInto(Measure what, M, T)(scope ref const M model,
                         // Recover the final bit when the one-sided tail
                         // rounded to a subnormal before doubling.
                         import mir.stat.distribution.f: fCCDF;
-                        result[i] = cast(T)(probability < F.min_normal && df > 2 ?
+                        result[index] = cast(T)(probability < F.min_normal && df > 2 ?
                             fCCDF(t*t, F(1), F(df)) : probability);
                     }
                 }

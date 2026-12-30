@@ -51,8 +51,8 @@ import mir.stat.regression.internal.inference: Measure, coefficientsInto, validL
 import mir.stat.regression.internal.ols: validateResult;
 import std.traits: isInstanceOf, Unqual;
 
-private enum isFit(M) = isInstanceOf!(OlsFit, Unqual!M);
-private alias Scalar(M) = Unqual!(typeof(M.init.coefficients[0]));
+package(mir.stat.regression) enum isFit(M) = isInstanceOf!(OlsFit, Unqual!M);
+package(mir.stat.regression) alias Scalar(M) = Unqual!(typeof(M.init.coefficients[0]));
 
 private template CoefficientAPI(Measure what)
 {

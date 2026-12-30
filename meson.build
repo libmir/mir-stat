@@ -146,6 +146,7 @@ sources_list = [
     'mir/stat/regression/internal/ols',
     'mir/stat/regression/internal/ols_reference',
     'mir/stat/regression/package',
+    'mir/stat/regression/summaries',
     'mir/stat/summation',
     'mir/stat/transform',
     'mir/stat/package',
