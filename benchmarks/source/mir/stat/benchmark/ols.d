@@ -29,14 +29,15 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
     auto size = tryOlsCoefficientsWorkspaceSize!double(p, n);
     enforce(size.status == RegressionStatus.success, "Invalid OLS dimensions including intercept");
     auto labels = algebraAlgorithms("ols");
-    bool[18] enabled;
+    bool[24] enabled;
     foreach (i, label; labels) enabled[i] = !selected.length || selected.canFind(label);
     const k = p + 1;
     if (n == k)
     {
-        enforce(!selected.length || !enabled[10 .. 16].canFind(true),
+        enforce(!selected.length || (!enabled[10 .. 16].canFind(true) && !enabled[20 .. $].canFind(true)),
             "OLS inference requires at least one residual degree of freedom");
         enabled[10 .. 16] = false;
+        enabled[20 .. $] = false;
     }
     const active = enabled[].count(true);
     static if (transpose) auto x = uninitSlice!double(n, p).universal.transposed;
@@ -82,6 +83,17 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
     auto reportWork = new double[reportData.length];
     string referenceText;
     char[] rendered;
+    // The other cases generate a new design on every iteration. Retain
+    // the actual training rows, preserving the requested physical layout.
+    const diagnostics = enabled[18 .. $].canFind(true);
+    static if (transpose)
+        auto training = uninitSlice!double(diagnostics ? n : 0, p).universal.transposed;
+    else auto training = uninitSlice!double(diagnostics ? p : 0, n);
+    OlsFit!double standard;
+    OlsFit!(double, OlsStorage.comprehensive) comprehensive;
+    OlsDiagnostics!double referenceDiagnostics, allocatedDiagnostics;
+    double[] diagnosticData, diagnosticWork;
+    double[] referenceLeverage;
     auto rng = Mt19937_64(seed);
     auto normal = NormalVariable!double(0, 1);
 
@@ -120,6 +132,25 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
         // the timer, then predict on subsequent independently drawn rows.
         if (enabled[9] && !trained.rank)
             trained = ols!(OlsStorage.compact)(x, y);
+        if (diagnostics && !standard.rank)
+        {
+            training[] = x;
+            auto noisy = y.field.dup;
+            foreach (i, ref v; noisy) v += i % 2 ? 0.25 : -0.25;
+            standard = ols(training, noisy);
+            if (enabled[19]) comprehensive = ols!(OlsStorage.comprehensive)(training, noisy);
+            const all = enabled[20 .. $].canFind(true);
+            if (all)
+            {
+                referenceDiagnostics = standard.olsDiagnostics(training);
+                referenceLeverage = referenceDiagnostics.leverage.field.dup;
+            }
+            else referenceLeverage = standard.leverage(training).field;
+            diagnosticData = new double[all ? 3*n : n];
+            import std.algorithm: max;
+            diagnosticWork = new double[max(all ? standard.olsDiagnosticsWorkspaceSize
+                : standard.leverageWorkspaceSize, enabled[19] ? comprehensive.leverageWorkspaceSize : 0)];
+        }
         if (!noisyFit.rank && enabled[10 .. 16].canFind(true))
         {
             auto noisy = y.field.dup;
@@ -221,8 +252,67 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
         return rendered.length - writer.length;
     }
 
+    double leverageSolve()
+    {
+        standard.leverageWithWorkspace(training, diagnosticData[0 .. n], diagnosticWork);
+        return diagnosticData[0];
+    }
+    double leverageReflectors()
+    {
+        comprehensive.leverageWithWorkspace(diagnosticData[0 .. n], diagnosticWork);
+        return diagnosticData[0];
+    }
+    double together()
+    {
+        return standard.olsDiagnosticsWithWorkspace(training, diagnosticData, diagnosticWork).press;
+    }
+    double togetherGC()
+    {
+        allocatedDiagnostics = standard.olsDiagnostics(training);
+        return allocatedDiagnostics.press;
+    }
+    double separate()
+    {
+        standard.leverageWithWorkspace(training, diagnosticData[0 .. n], diagnosticWork);
+        standard.standardizedResidualsWithWorkspace(training, diagnosticData[n .. 2*n], diagnosticWork);
+        standard.deletedResidualsWithWorkspace(training, diagnosticData[2*n .. $], diagnosticWork);
+        return standard.pressWithWorkspace(training, diagnosticWork);
+    }
+    double score()
+    {
+        return standard.pressWithWorkspace(training, diagnosticWork);
+    }
+
     void check(size_t index, double value)
     {
+        if (index >= 18)
+        {
+            if (index >= 20)
+                enforce(value == referenceDiagnostics.press, "Incorrect PRESS");
+            if (index == 23) return;
+            if (index == 21)
+            {
+                enforce(allocatedDiagnostics.leverage == referenceDiagnostics.leverage &&
+                    allocatedDiagnostics.standardizedResiduals == referenceDiagnostics.standardizedResiduals &&
+                    allocatedDiagnostics.deletedResiduals == referenceDiagnostics.deletedResiduals,
+                    "Incorrect allocated diagnostics");
+                allocatedDiagnostics = typeof(allocatedDiagnostics).init;
+                return;
+            }
+            double trace = 0;
+            foreach (i, h; diagnosticData[0 .. n])
+            {
+                enforce(fabs(h - referenceLeverage[i]) <= 1e-9 * k, "Incorrect leverage");
+                trace += h;
+            }
+            enforce(fabs(trace - k) <= 1e-9 * k, "Incorrect leverage sum");
+            if (index >= 20)
+                enforce(diagnosticData[n .. 2*n] == referenceDiagnostics.standardizedResiduals.field &&
+                    diagnosticData[2*n .. $] == referenceDiagnostics.deletedResiduals.field,
+                    "Incorrect residual diagnostics");
+            diagnosticData[] = double.nan;
+            return;
+        }
         if (index == 0)
         {
             enforce(copied == x && copiedY == y, "OLS copy failed");
@@ -296,7 +386,7 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
     alias functions = AliasSeq!(copy, workspace, gc, rc, custom, fitted!(OlsStorage.compact),
         fitted!(OlsStorage.standard), fitted!(OlsStorage.comprehensive), fitWorkspace, predict,
         coefficientErrors, coefficientCovariance, predictionBounds, summarized, individual, formatSummary,
-        aliasedFit, aliasedPredict);
+        aliasedFit, aliasedPredict, leverageSolve, leverageReflectors, together, togetherGC, separate, score);
     static assert(functions.length == enabled.length);
     const id = "ols_" ~ n.to!string ~ (transpose ? "_transposed" : "_rowMajor");
     Result[] results;
@@ -325,7 +415,7 @@ unittest
         assertThrown!Exception(runAlgebra("ols", 1, 3, 5489, [], 1, 0, false, n));
     auto a = runAlgebra("ols", 2, 3, 5489, [], 5, 1, false, 8);
     auto b = runAlgebra("ols", 2, 3, 5489, [], 5, 1, true, 8);
-    assert(a.length == 90 && b.length == 90);
+    assert(a.length == 120 && b.length == 120);
     foreach (i, row; a) assert(row.value == b[i].value);
     auto limited = runAlgebra("ols", 3, 3, 5489, ["fitWorkspace", "predict"], 2, 1, false, 8);
     assert(limited.length == 4);
@@ -334,7 +424,10 @@ unittest
     auto reports = runAlgebra("ols", 2, 3, 5489, ["summary", "individual", "formatSummary"], 1, 0, false, 8);
     assert(reports.length == 3 && reports[0].value == reports[1].value && reports[2].value > 100);
     auto saturated = runAlgebra("ols", 1, 3, 5489, [], 1, 0, false, 4);
-    assert(saturated.length == 12);
+    assert(saturated.length == 14);
+    foreach (name; ["leverage", "reflectorLeverage", "diagnostics", "diagnosticsGC", "separateDiagnostics", "press"])
+        assert(runAlgebra("ols", 2, 1, 5489, [name], 2, 1, true, 6).length == 2);
+    assertThrown!Exception(runAlgebra("ols", 1, 3, 5489, ["press"], 1, 0, false, 4));
     foreach (name; ["aliasedFit", "aliasedPredict"])
         assert(runAlgebra("ols", 2, 1, 5489, [name], 2, 0, true, 3).length == 2);
     assertThrown!Exception(runAlgebra("ols", 1, 3, 5489, ["standardErrors"], 1, 0, false, 4));
