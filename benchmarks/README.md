@@ -180,7 +180,7 @@ and per-round CSV output follow the existing scheduler.
 | Function | Algorithms |
 | --- | --- |
 | `qr` | `copy`, `unpivoted`, `pivoted`, `into`, `gc`, `fixedFirst` |
-| `ols` | `copy`, `workspace`, `gc`, `rc`, `custom`, `compact`, `standard`, `comprehensive`, `fitWorkspace`, `predict`, `standardErrors`, `covarianceMatrix`, `predictionIntervals`, `summary`, `individual`, `formatSummary` |
+| `ols` | `copy`, `workspace`, `gc`, `rc`, `custom`, `compact`, `standard`, `comprehensive`, `fitWorkspace`, `predict`, `standardErrors`, `covarianceMatrix`, `predictionIntervals`, `summary`, `individual`, `formatSummary`, `aliasedFit`, `aliasedPredict` |
 | `triangularLeft` | `dense`, `triangular`, `packed` |
 | `triangularRight` | `dense`, `triangular`, `packed` |
 | `quadratic` | `composed`, `general`, `symmetric`, `singleTriangle`, `generalFast`, `symmetricFast`, `packedSymmetric`, `packedFast` |
@@ -445,6 +445,14 @@ cost of retaining fitted values, residuals and model statistics.
 The `predict` case fits one compact model outside the timer and reuses it
 with preallocated output and scratch. It checks every prediction and
 reports the mean first prediction.
+
+Compare `fitWorkspace` and `predict` with `aliasedFit` and `aliasedPredict`
+to measure fitting and checking estimability with one dependent column.
+The latter cases replace the last predictor with a copy of the first
+(or a constant for one predictor) and omit the last slope from the
+response. Preparation, training the compact prediction model and checking
+all fitted or predicted values happen outside the timer. Both cases
+reuse caller storage.
 
 The `standardErrors`, `covarianceMatrix` and `predictionIntervals` cases
 reuse a compact model trained once with alternating response offsets of
