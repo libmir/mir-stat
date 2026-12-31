@@ -231,9 +231,21 @@ package(mir.stat.regression) bool tinyPivot(R)(scope R rt, size_t r)
     return false;
 }
 
+// Consume each solved row R' u = z before reusing the vector. A sink
+// that only needs scores can omit leverage except for the single-direction
+// recovery of a residual that rounded to zero.
+package(mir.stat.regression) RegressionStatus visitScores(bool complement, M, X, T, Sink, Args...)(
+    scope ref const M fit, scope ref X input, scope T[] scratch,
+    scope ref Sink sink, scope ref Args args)
+{
+    auto row = scratch[0 .. fit.rank];
+    return visitLeverage!(true, complement)(fit, input, T[].init, scratch, sink, row, args);
+}
+
 // Forward any recovery inputs by scoped reference. This keeps the
 // traversal independent of their types and avoids copying owning views.
-package(mir.stat.regression) RegressionStatus visitLeverage(M, X, T, Sink, Args...)(
+package(mir.stat.regression) RegressionStatus visitLeverage(bool scores = false,
+    bool complement = true, M, X, T, Sink, Args...)(
     scope ref const M fit, scope ref X input, scope T[] accumulator,
     scope T[] scratch, scope ref Sink sink, scope ref Args args)
 {
@@ -255,12 +267,21 @@ package(mir.stat.regression) RegressionStatus visitLeverage(M, X, T, Sink, Args.
             if (status != RegressionStatus.success) return status;
             if (!r || r == n || (fit.hasIntercept && r == 1))
             {
+                static if (scores)
+                    if (!solveContrast(rt, u, tiny)) return RegressionStatus.numericalFailure;
                 const value = F(r) / n;
                 status = sink.put(i, cast(T) value, sqrt(1 - value), sqrt(value), args);
                 if (status != RegressionStatus.success) return status;
                 continue;
             }
             if (!solveContrast(rt, u, tiny)) return RegressionStatus.numericalFailure;
+            static if (!complement)
+                if (r != 1)
+                {
+                    status = sink.put(i, T.nan, F.nan, F.nan, args);
+                    if (status != RegressionStatus.success) return status;
+                    continue;
+                }
             Summator!(F, Summation.kbn) sum;
             foreach (v; u) sum.put(F(v) * v);
             const h = sum.sum;
@@ -284,6 +305,13 @@ package(mir.stat.regression) RegressionStatus visitLeverage(M, X, T, Sink, Args.
                 }
                 status = offDiagonal(fit, input, i, rt, u, scratch[r .. 2*r], tiny, h, root);
                 if (status != RegressionStatus.success) return status;
+                // offDiagonal can reuse u when its first solve succeeds.
+                static if (scores)
+                {
+                    status = readRow(fit, input, i, u);
+                    if (status != RegressionStatus.success) return status;
+                    if (!solveContrast(rt, u, tiny)) return RegressionStatus.numericalFailure;
+                }
             }
             status = emit!T(sink, i, tolerance, h, root, args);
             if (status != RegressionStatus.success) return status;
@@ -389,5 +417,36 @@ version(mir_stat_test_regression)
         assert(visitLeverage(fit, none, buffer[], work[], a) == S.numericalFailure);
         assert(visitLeverage(fit, input, buffer[], work[], b) == S.numericalFailure);
         assert(a.calls == 2 && b.calls == 2);
+    }
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    struct Rows
+    {
+        size_t count;
+        RegressionStatus put(size_t i, double h, double root, double weight, scope ref double[] row)
+        {
+            double norm = 0;
+            foreach (v; row) norm += v*v;
+            if (h == h) assert(fabs(norm - h) < 16 * double.epsilon);
+            assert(count++ == i);
+            return RegressionStatus.success;
+        }
+    }
+    double[4] x = [1, 0, 0, 0], y = [2, 5, 7, 8], work;
+    auto input = x[].sliced;
+    foreach (constant; [false, true])
+    {
+        if (constant) x[] = 1;
+        auto fit = ols(input, y[]);
+        static foreach (complement; [true, false])
+        {{
+            Rows sink;
+            assert(visitScores!complement(fit, input, work[], sink) == RegressionStatus.success);
+            assert(sink.count == x.length);
+        }}
     }
 }
