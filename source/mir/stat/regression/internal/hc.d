@@ -71,7 +71,17 @@ private struct Scores(C method, bool matrix, T)
 
         static if (method == C.hc2 || method == C.hc3)
             if (!root) unavailable = true;
-        if (unavailable || !e) return S.success;
+        if (unavailable) return S.success;
+        // For a rank-one residual projector, e_i^2 = RSS * (1-h_i).
+        // The retained norm still carries the response scale when
+        // every individual residual would round to zero.
+        if (fit.residualDegreesOfFreedom == 1 && root > 0)
+        {
+            int shift;
+            e = fit.state.residual.fraction * frexp(root, shift);
+            exponent = fit.state.residual.exponent + shift;
+        }
+        if (!e) return S.success;
         if (!isFinite(e)) return S.numericalFailure;
         int a;
         F w = frexp(e, a);
@@ -187,6 +197,19 @@ package(mir.stat.regression) S hcInto(C method, Measure what, M, X, T)(
     {
         result[] = T.nan;
         return S.success;
+    }
+    // With several residual directions the norm alone cannot recover
+    // individual weights lost on conversion back to response units.
+    // Only recheck when even a size_t count of subnormal entries can
+    // matter. Allow for roundoff in reapplying the fitted projection.
+    const norm = fit.state.residual;
+    if (df > 1 && norm.fraction && norm.exponent < T.min_exp + 4 * int(size_t.sizeof))
+    {
+        import mir.stat.internal.linearAlgebra.norms: ScaledSquares;
+        ScaledSquares!(F, true) observed;
+        foreach (v; sink.residuals) observed.put(restoreScale(F(v), -norm.exponent));
+        if (fabs(observed.norm / norm.fraction - 1) > sqrt(T.epsilon))
+            return S.numericalFailure;
     }
     static if (method == C.hc1) const factor = F(fit.observations) / df;
     else enum F factor = 1;
@@ -308,4 +331,32 @@ version(mir_stat_test_regression)
         assert(hcInto!(C.hc3, Measure.errors)(f, z, v[0 .. 1], scratch[]) == S.success);
         assert(d ? fabs(v[0]*d - 1) < 8 * double.epsilon : isNaN(v[0]));
     }
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import std.math: ldexp, sqrt;
+    // The residual at x=1 vanishes by symmetry. Dividing the stored
+    // roundoff by 1-h can overwhelm both genuine score contributions.
+    enum d = 0x1p-30;
+    double[4] x = [0, 1, d, 0], y = [2, 1, 1, 0];
+    auto fit = ols(x[], y[]);
+    auto se = fit.standardErrors!(C.hc3)(x[]);
+    const expected = sqrt(2.0)*(1+d)/(2*(1-d+d*d));
+    assert(fabs(se[1] / expected - 1) < 1e-12);
+
+    // One residual degree of freedom determines every squared residual
+    // even when the stored residuals themselves round to zero.
+    const m = ldexp(1.0, -1074);
+    double[4] a = [m, m, m, m], b = [m, 0, m, 0];
+    auto single = ols!(Intercept.exclude)(a[0 .. 2], b[0 .. 2]);
+    assert(fabs(single.standardErrors!(C.hc1)(a[0 .. 2])[0] - 0.5) < 1e-14);
+    assert(fabs(single.tStatistics!(C.hc3)(a[0 .. 2])[0] - sqrt(0.5)) < 1e-14);
+    auto multiple = ols!(Intercept.exclude)(a[], b[]);
+    double[1] result = [42];
+    double[6] work;
+    assert(multiple.tryStandardErrorsWithWorkspace!(C.hc1)(a[], result[], work[]) == S.numericalFailure);
+    assert(result[0] == 42);
 }

@@ -1,8 +1,8 @@
 /++
 Classical and heteroskedasticity-consistent ordinary least squares inference.
 
-Import `mir.stat.regression` to call these functions on any fitted model,
-including a compact fit. All coefficient results follow the original
+Import `mir.stat.regression` for inference on fitted models. Classical
+inference supports all storage policies. Coefficients follow the original
 predictor order with the optional intercept first. Aliased coefficients
 have NaN statistics, including both interval endpoints and their entire
 covariance rows and columns. Inference for the remaining coefficients
@@ -14,12 +14,14 @@ t-statistic and zero p-value. A zero estimate then gives NaN for both.
 Coefficient intervals collapse to their estimates in this case.
 
 Coefficient inference defaults to classical standard errors.
-Select CovarianceEstimator.hc0 through hc3 explicitly for independent
+Select $(D CovarianceEstimator.hc0) through $(D CovarianceEstimator.hc3) for independent
 errors with unequal variance. HC0 weights each observation by its squared
 residual. HC1 multiplies HC0 by n/(n-rank). HC2 and HC3 divide the HC0
 weights by 1-h and (1-h) squared, respectively, using training leverage h.
 If any complement is zero or unresolved, all HC2 and HC3 entries are NaN.
 
+For example, use $(D fit.standardErrors!(CovarianceEstimator.hc3)(x))
+or $(D fit.confidenceIntervals!(CovarianceEstimator.hc3)(x, 0.95)).
 Robust coefficient tests and intervals use an approximate Student t
 reference with n-rank degrees of freedom. This choice does not change
 the fitted values, classical overall F-test or prediction intervals.
@@ -28,8 +30,15 @@ For robust inference a standard fit requires the original predictors in training
 aliased predictors and excluding the implicit intercept. A comprehensive
 fit can omit the predictors. Compact fits lack residuals and support only
 classical inference. The supplied design must be repeatable because near-unit
-leverage may require additional passes. Shape and finiteness are checked,
-but the caller is responsible for the identity and order of the data.
+leverage may require additional passes. Shape and finiteness are checked
+for predictors used by the model. For an intercept-only formula, only
+the observation count matters. The caller is responsible for the identity
+and order of the data.
+
+With one residual degree of freedom, squared residuals can be recovered
+from the residual norm and leverage. With more degrees of freedom, if
+subnormal residuals lose enough precision that their stored norm disagrees
+materially with the fit, robust inference reports numericalFailure.
 
 Specify a confidence level strictly between zero and one after the other
 arguments. Confidence intervals have two rows. Row zero contains the

@@ -193,9 +193,9 @@ package(mir.stat.regression) RegressionStatus readRow(M, X, T)(scope ref const M
 // column i of H. Since H is a projector, sum(j != i, Hji²) = h(1-h).
 // Solve R v = u_i once, then Hji = z_j' v. At a tiny pivot or if v
 // loses range, use Hji = u_j' u_i with bounded coordinates instead.
-private RegressionStatus offDiagonal(M, X, R, T, F)(scope ref const M fit,
+private RegressionStatus offDiagonal(bool recover, M, X, R, T, F)(scope ref const M fit,
     scope ref X input, size_t i, scope R rt, scope T[] u, scope T[] other,
-    bool tiny, F h, out F root)
+    bool tiny, F h, out F root, out F residual, out int exponent)
 {
     import mir.math.sum: Summator, Summation;
     import mir.stat.internal.linearAlgebra.qr: scaledBackSubstitution;
@@ -206,6 +206,12 @@ private RegressionStatus offDiagonal(M, X, R, T, F)(scope ref const M fit,
     // The successful solve releases u for each row of the design.
     auto row = direct ? u : other;
     auto weights = direct ? other : u;
+    static if (recover)
+    {
+        import mir.stat.regression.internal.fit: PredictionSum;
+        PredictionSum!F dot;
+        auto errors = fit.residuals.lightScope;
+    }
     ScaledSquares!(F, true) squares;
     foreach (j; 0 .. fit.observations)
     {
@@ -215,8 +221,15 @@ private RegressionStatus offDiagonal(M, X, R, T, F)(scope ref const M fit,
         if (!direct && !solveContrast(rt, row, tiny)) return RegressionStatus.numericalFailure;
         Summator!(F, Summation.kbn) sum;
         foreach (a, value; weights) sum.put(F(value) * row[a]);
-        squares.put(sum.sum);
+        const value = sum.sum;
+        if (!isFinite(value)) return RegressionStatus.numericalFailure;
+        squares.put(value);
+        static if (recover) dot.put(value, 0, 1, errors[j]);
     }
+    // From H e = 0, recover the residual before the score divides it
+    // by a tiny complement. The ordinary residual may contain only
+    // absolute rounding error from applying the reflectors.
+    static if (recover) residual = -dot.scaledValue(1, exponent) / h;
     root = squares.norm / sqrt(h);
     if (!(root <= 1)) return RegressionStatus.numericalFailure;
     return RegressionStatus.success;
@@ -276,7 +289,7 @@ package(mir.stat.regression) RegressionStatus visitLeverage(bool scores = false,
             }
             if (!solveContrast(rt, u, tiny)) return RegressionStatus.numericalFailure;
             static if (!complement)
-                if (r != 1)
+                if (r != 1 && fit.residualDegreesOfFreedom != 1)
                 {
                     status = sink.put(i, T.nan, F.nan, F.nan, args);
                     if (status != RegressionStatus.success) return status;
@@ -303,7 +316,11 @@ package(mir.stat.regression) RegressionStatus visitLeverage(bool scores = false,
                     if (status != RegressionStatus.success) return status;
                     continue;
                 }
-                status = offDiagonal(fit, input, i, rt, u, scratch[r .. 2*r], tiny, h, root);
+                enum recover = scores && __traits(hasMember, Sink, "putScaled");
+                F residual;
+                int exponent;
+                status = offDiagonal!recover(fit, input, i, rt, u, scratch[r .. 2*r], tiny,
+                    h, root, residual, exponent);
                 if (status != RegressionStatus.success) return status;
                 // offDiagonal can reuse u when its first solve succeeds.
                 static if (scores)
@@ -311,6 +328,14 @@ package(mir.stat.regression) RegressionStatus visitLeverage(bool scores = false,
                     status = readRow(fit, input, i, u);
                     if (status != RegressionStatus.success) return status;
                     if (!solveContrast(rt, u, tiny)) return RegressionStatus.numericalFailure;
+                    static if (recover)
+                        if (root > tolerance)
+                        {
+                            const value = cast(T)(1 - root*root);
+                            status = sink.putScaled(i, value, root, sqrt(F(value)), residual, exponent, args);
+                            if (status != RegressionStatus.success) return status;
+                            continue;
+                        }
                 }
             }
             status = emit!T(sink, i, tolerance, h, root, args);
