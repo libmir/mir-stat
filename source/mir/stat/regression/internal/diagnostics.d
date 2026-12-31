@@ -35,12 +35,12 @@ private auto uncertainty(T, R)(scope R rt, size_t rank)
     return min(F(0.125), 8 * T.epsilon * rank * ratio);
 }
 
-private void emit(T, Sink, F)(ref Sink sink, size_t i, F tolerance, F h, F root)
+private RegressionStatus emit(T, Sink, F)(ref Sink sink, size_t i, F tolerance, F h, F root)
 {
     // Preserve the measured leverage even if the uncertainty in the
     // fitted directions makes division by its complement unreliable.
     const value = cast(T) (root < 0.5 ? 1 - root * root : h);
-    sink.put(i, value, root <= tolerance ? F(0) : root);
+    return sink.put(i, value, root <= tolerance ? F(0) : root);
 }
 
 // Stream the first r columns of Q through a single vector. Later
@@ -56,7 +56,11 @@ private RegressionStatus reflectors(M, T, Sink)(scope ref const M fit,
     if (!r || r == n || (fit.hasIntercept && r == 1))
     {
         const value = F(r) / n;
-        foreach (i; 0 .. n) sink.put(i, cast(T) value, sqrt(1 - value));
+        foreach (i; 0 .. n)
+        {
+            auto status = sink.put(i, cast(T) value, sqrt(1 - value));
+            if (status != RegressionStatus.success) return status;
+        }
         return RegressionStatus.success;
     }
     auto factor = qrView(fit.factorStorage.lightScope, fit.reflectorWeights.lightScope);
@@ -93,7 +97,8 @@ private RegressionStatus reflectors(M, T, Sink)(scope ref const M fit,
             foreach (x; v[r .. $]) tail.put(x);
             root = tail.norm;
         }
-        emit!T(sink, i, tolerance, F(value), root);
+        auto status = emit!T(sink, i, tolerance, F(value), root);
+        if (status != RegressionStatus.success) return status;
     }
     return RegressionStatus.success;
 }
@@ -137,13 +142,12 @@ private RegressionStatus singleDirection(M, X, Sink)(scope ref const M fit,
         if (!isFinite(dominant)) return RegressionStatus.nonfiniteInput;
         int exponent;
         const fraction = -dot.scaledValue(1, exponent) / (F(dominant) / unit);
-        sink.putScaled(i, h, root, fraction, exponent);
+        return sink.putScaled(i, h, root, fraction, exponent);
     }
-    else sink.put(i, h, root);
-    return RegressionStatus.success;
+    else return sink.put(i, h, root);
 }
 
-private RegressionStatus readRow(M, X, T)(scope ref const M fit, scope ref X input,
+package(mir.stat.regression) RegressionStatus readRow(M, X, T)(scope ref const M fit, scope ref X input,
     size_t i, scope T[] u)
 {
     const k = fit.coefficientCount;
@@ -215,7 +219,8 @@ package(mir.stat.regression) RegressionStatus visitLeverage(M, X, T, Sink)(
             if (!r || r == n || (fit.hasIntercept && r == 1))
             {
                 const value = F(r) / n;
-                sink.put(i, cast(T) value, sqrt(1 - value));
+                status = sink.put(i, cast(T) value, sqrt(1 - value));
+                if (status != RegressionStatus.success) return status;
                 continue;
             }
             if (!solveContrast(rt, u, tiny)) return RegressionStatus.numericalFailure;
@@ -237,7 +242,8 @@ package(mir.stat.regression) RegressionStatus visitLeverage(M, X, T, Sink)(
                 status = offDiagonal(fit, input, i, rt, u, scratch[r .. 2*r], tiny, h, root);
                 if (status != RegressionStatus.success) return status;
             }
-            emit!T(sink, i, tolerance, h, root);
+            status = emit!T(sink, i, tolerance, h, root);
+            if (status != RegressionStatus.success) return status;
         }
         return RegressionStatus.success;
     }
@@ -258,10 +264,11 @@ version(mir_stat_test_regression)
         struct Capture
         {
             T[3] h, root;
-            void put(size_t i, T value, Accumulator!T complement)
+            RegressionStatus put(size_t i, T value, Accumulator!T complement)
             {
                 h[i] = value;
                 root[i] = cast(T) complement;
+                return RegressionStatus.success;
             }
         }
         const d = ldexp(T(1), 3 - T.mant_dig);
@@ -291,7 +298,11 @@ version(mir_stat_test_regression)
     struct Capture
     {
         double[4] root;
-        void put(size_t i, double h, double complement) { root[i] = complement; }
+        RegressionStatus put(size_t i, double h, double complement)
+        {
+            root[i] = complement;
+            return RegressionStatus.success;
+        }
     }
     double[4] y = [0, 0, 1, 1], work, buffer;
     foreach (e; [-10, -24, -1024])
@@ -307,5 +318,33 @@ version(mir_stat_test_regression)
         assert(visitLeverage(full, input, buffer[], work[], b) == RegressionStatus.success);
         assert(a.root[0] == 0 && b.root[0] == 0);
         if (e == -1024) assert(a.root[1] == 0 && b.root[1] == 0);
+    }
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    alias S = RegressionStatus;
+    struct Stop
+    {
+        size_t calls;
+        RegressionStatus put(size_t i, double h, double root)
+        {
+            ++calls;
+            return i == 1 ? S.numericalFailure : S.success;
+        }
+    }
+    double[4] x = [1, 2, 3, 4], y = [2, 5, 7, 8], work, buffer;
+    auto input = x[].sliced;
+    typeof(null) none;
+    foreach (constant; [false, true])
+    {
+        if (constant) x[] = 1;
+        auto fit = ols!(OlsStorage.comprehensive)(input, y[]);
+        Stop a, b;
+        assert(visitLeverage(fit, none, buffer[], work[], a) == S.numericalFailure);
+        assert(visitLeverage(fit, input, buffer[], work[], b) == S.numericalFailure);
+        assert(a.calls == 2 && b.calls == 2);
     }
 }

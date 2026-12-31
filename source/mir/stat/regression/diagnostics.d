@@ -113,20 +113,24 @@ private struct Collector(Diagnostic what, T)
     }
     static if (press) ScaledSquares!(Wide, true) squares;
 
-    void put(F)(size_t i, T h, F root)
+    RegressionStatus put(F)(size_t i, T h, F root)
     {
-        static if (what == Diagnostic.leverage) output[i] = h;
+        static if (what == Diagnostic.leverage)
+        {
+            output[i] = h;
+            return RegressionStatus.success;
+        }
         else
         {
             int a;
             const e = frexp(Wide(residuals[i]), a);
-            putScaled(i, h, root, e, a);
+            return putScaled(i, h, root, e, a);
         }
     }
 
     static if (what != Diagnostic.leverage)
     {
-        void putScaled(size_t i, T h, Wide root, Wide e, int a)
+        RegressionStatus putScaled(size_t i, T h, Wide root, Wide e, int a)
         {
             static if (all) output[i] = h;
             // Divide significands before restoring exponents. The squared
@@ -143,6 +147,7 @@ private struct Collector(Diagnostic what, T)
                 static if (what != Diagnostic.press)
                     output[all ? 2*residuals.length + i : i] = cast(T) d;
             }
+            return RegressionStatus.success;
         }
     }
 }
