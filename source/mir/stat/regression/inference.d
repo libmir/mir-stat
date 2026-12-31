@@ -1036,7 +1036,8 @@ version(mir_stat_test_regression)
             T[12] x = [1.875, 0, 0, 0, 0, 1.5, 0, 0, ldexp(T(1), e), 0, q, 0];
             T[4] y = [0, 0, 0, 1];
             auto design = x[].sliced(3, 4);
-            assert(tryOls!"~ . - 1"(design, y[]).status == RegressionStatus.rankDeficient);
+            assert(tryOls!("~ . - 1", OlsStorage.standard, RankPolicy.requireFull)(
+                design, y[]).status == RegressionStatus.rankDeficient);
             auto model = ols!"~ . - 1"(design, y[], 0);
             // The point is the sum of the second and third observations.
             // Its leverage is two and the 50% t(1) critical value is one.

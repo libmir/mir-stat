@@ -81,6 +81,15 @@ struct OlsSummary(T, Allocation allocation = Allocation.gc, bool callerOwned = f
     @property size_t coefficientCount() const { return values.length / 4; }
     /// Numerical rank of the fitted design.
     @property size_t rank() const { return numericalRank; }
+    /// Whether any original coefficient was omitted from the solve.
+    @property bool rankDeficient() const { return rank < coefficientCount; }
+    /// Query an original coefficient index, counting the intercept first.
+    bool isAliased(size_t index) const scope
+    {
+        import std.math: isNaN;
+        assert(index < coefficientCount);
+        return isNaN(values.lightScope[index]);
+    }
     /// Whether the model includes a constant.
     @property bool hasIntercept() const { return intercept; }
     /// Observations minus rank.
@@ -300,6 +309,28 @@ auto trySummaryWithWorkspace(M, T)(scope auto ref const M fit,
     output[] = block[];
     report.values = output.sliced;
     return Result(status, report);
+}
+
+/// Aliased rows remain in the original order and display as NA.
+version(mir_stat_test_regression)
+unittest
+{
+    import mir.stat.regression;
+    import mir.format: text;
+    import std.algorithm: canFind;
+    import std.math: isNaN;
+    double[3] x = [0, 0, 0], y = [2, 1, 6];
+    auto report = ols(x[], y[]).summary;
+    assert(report.rankDeficient && report.rank == 1 && report.coefficientCount == 2);
+    assert(!report.isAliased(0) && report.isAliased(1));
+    assert(isNaN(report.coefficients[1]) && isNaN(report.standardErrors[1]));
+    assert(isNaN(report.tStatistics[1]) && isNaN(report.pValues[1]));
+    auto printed = text(report.formatted(["redundant"]));
+    assert(printed.canFind("Rank  1 of 2    Aliased coefficients  1"));
+    assert(printed.canFind("redundant") && printed.canFind("NA"));
+    auto emptyDesign = ols!"~ . - 1"(x[], y[]).summary;
+    assert(emptyDesign.rank == 0 && emptyDesign.isAliased(0));
+    assert(text(emptyDesign).canFind("Rank  0 of 1"));
 }
 
 /// Compute all coefficient statistics from a compact fit.

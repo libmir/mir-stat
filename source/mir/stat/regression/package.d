@@ -2,6 +2,12 @@
 Regression models and coefficient estimation.
 
 Import `mir.stat.regression` for both `olsCoefficients` and `ols`.
+By default, `olsCoefficients` requires full column rank. A statistical
+fit with `ols` instead estimates the independent subset selected by pivoted
+QR and reports NaN for aliased coefficients. Use `RankPolicy.requireFull`
+or `RankPolicy.allowAliased` to choose explicitly. Both entry points
+require at least as many observations as original coefficients.
+
 Code importing the former `mir.stat.regression.ols` module directly
 can use `mir.stat.regression.coefficients` for coefficient estimation.
 
