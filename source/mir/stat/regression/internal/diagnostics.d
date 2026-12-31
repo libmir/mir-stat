@@ -41,7 +41,19 @@ private RegressionStatus emit(T, Sink, F, Args...)(ref Sink sink, size_t i, F to
     // Preserve the measured leverage even if the uncertainty in the
     // fitted directions makes division by its complement unreliable.
     const value = cast(T) (root < 0.5 ? 1 - root * root : h);
-    return sink.put(i, value, root <= tolerance ? F(0) : root, args);
+    return sink.put(i, value, root <= tolerance ? F(0) : root, sqrt(F(value)), args);
+}
+
+// Keep the norm for influence calculations even when its square rounds
+// to zero. Evaluate the complement in accumulator precision.
+private RegressionStatus smallRow(T, Sink, Args...)(ref Sink sink, size_t i,
+    scope T[] row, scope ref Args args)
+{
+    alias F = Accumulator!T;
+    ScaledSquares!(F, true) squares;
+    foreach (v; row) squares.put(v);
+    const weight = squares.norm;
+    return sink.put(i, cast(T) (weight * weight), sqrt(1 - weight * weight), weight, args);
 }
 
 // Stream the first r columns of Q through a single vector. Later
@@ -59,7 +71,7 @@ private RegressionStatus reflectors(M, T, Sink, Args...)(scope ref const M fit,
         const value = F(r) / n;
         foreach (i; 0 .. n)
         {
-            auto status = sink.put(i, cast(T) value, sqrt(1 - value), args);
+            auto status = sink.put(i, cast(T) value, sqrt(1 - value), sqrt(value), args);
             if (status != RegressionStatus.success) return status;
         }
         return RegressionStatus.success;
@@ -78,6 +90,21 @@ private RegressionStatus reflectors(M, T, Sink, Args...)(scope ref const M fit,
     const tolerance = r == 1 ? F(0) : uncertainty!T(lower(fit), r);
     foreach (i, value; h)
     {
+        // Forming Q can subtract nearly equal numbers (e.g. 1 - tau).
+        // Below sqrt(epsilon) in row norm, solve for the row directly
+        // before that absolute error dominates its significant digits.
+        if (value < T.epsilon && !fit.hasIntercept)
+        {
+            auto input = fit.design.lightScope;
+            auto row = v[0 .. r];
+            auto status = readRow(fit, input, i, row);
+            if (status != RegressionStatus.success) return status;
+            auto rt = lower(fit);
+            if (!solveContrast(rt, row, tinyPivot(rt, r))) return RegressionStatus.numericalFailure;
+            status = smallRow(sink, i, row, args);
+            if (status != RegressionStatus.success) return status;
+            continue;
+        }
         F root;
         if (1 - value > sqrt(T.epsilon) + tolerance)
             root = sqrt(1 - F(value));
@@ -143,9 +170,9 @@ private RegressionStatus singleDirection(M, X, Sink, Args...)(scope ref const M 
         if (!isFinite(dominant)) return RegressionStatus.nonfiniteInput;
         int exponent;
         const fraction = -dot.scaledValue(1, exponent) / (F(dominant) / unit);
-        return sink.putScaled(i, h, root, fraction, exponent, args);
+        return sink.putScaled(i, h, root, sqrt(F(h)), fraction, exponent, args);
     }
-    else return sink.put(i, h, root, args);
+    else return sink.put(i, h, root, sqrt(F(h)), args);
 }
 
 package(mir.stat.regression) RegressionStatus readRow(M, X, T)(scope ref const M fit, scope ref X input,
@@ -195,6 +222,15 @@ private RegressionStatus offDiagonal(M, X, R, T, F)(scope ref const M fit,
     return RegressionStatus.success;
 }
 
+package(mir.stat.regression) bool tinyPivot(R)(scope R rt, size_t r)
+{
+    import std.traits: Unqual;
+    alias T = Unqual!(typeof(rt[0, 0]));
+    foreach (a; 0 .. r)
+        if (fabs(rt[a, a]) < T.min_normal / T.epsilon) return true;
+    return false;
+}
+
 // Forward any recovery inputs by scoped reference. This keeps the
 // traversal independent of their types and avoids copying owning views.
 package(mir.stat.regression) RegressionStatus visitLeverage(M, X, T, Sink, Args...)(
@@ -212,9 +248,7 @@ package(mir.stat.regression) RegressionStatus visitLeverage(M, X, T, Sink, Args.
         auto rt = lower(fit);
         const tolerance = r == 1 ? F(0) : uncertainty!T(rt, r);
         auto u = scratch[0 .. r];
-        bool tiny;
-        foreach (a; 0 .. r)
-            if (fabs(rt[a, a]) < T.min_normal / T.epsilon) tiny = true;
+        const tiny = tinyPivot(rt, r);
         foreach (i; 0 .. n)
         {
             auto status = readRow(fit, input, i, u);
@@ -222,7 +256,7 @@ package(mir.stat.regression) RegressionStatus visitLeverage(M, X, T, Sink, Args.
             if (!r || r == n || (fit.hasIntercept && r == 1))
             {
                 const value = F(r) / n;
-                status = sink.put(i, cast(T) value, sqrt(1 - value), args);
+                status = sink.put(i, cast(T) value, sqrt(1 - value), sqrt(value), args);
                 if (status != RegressionStatus.success) return status;
                 continue;
             }
@@ -230,6 +264,12 @@ package(mir.stat.regression) RegressionStatus visitLeverage(M, X, T, Sink, Args.
             Summator!(F, Summation.kbn) sum;
             foreach (v; u) sum.put(F(v) * v);
             const h = sum.sum;
+            if (h < T.min_normal)
+            {
+                status = smallRow(sink, i, u, args);
+                if (status != RegressionStatus.success) return status;
+                continue;
+            }
             if (!(h >= 0 && h <= 1 + sqrt(T.epsilon) + tolerance))
                 return RegressionStatus.numericalFailure;
             F root;
@@ -267,7 +307,7 @@ version(mir_stat_test_regression)
         struct Capture
         {
             T[3] h, root;
-            RegressionStatus put(size_t i, T value, Accumulator!T complement)
+            RegressionStatus put(size_t i, T value, Accumulator!T complement, Accumulator!T weight)
             {
                 h[i] = value;
                 root[i] = cast(T) complement;
@@ -301,7 +341,7 @@ version(mir_stat_test_regression)
     struct Capture
     {
         double[4] root;
-        RegressionStatus put(size_t i, double h, double complement)
+        RegressionStatus put(size_t i, double h, double complement, double weight)
         {
             root[i] = complement;
             return RegressionStatus.success;
@@ -332,7 +372,7 @@ version(mir_stat_test_regression)
     struct Stop
     {
         size_t calls;
-        RegressionStatus put(size_t i, double h, double root)
+        RegressionStatus put(size_t i, double h, double root, double weight)
         {
             ++calls;
             return i == 1 ? S.numericalFailure : S.success;

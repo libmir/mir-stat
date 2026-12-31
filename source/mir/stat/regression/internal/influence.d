@@ -9,7 +9,7 @@ module mir.stat.regression.internal.influence;
 import mir.math.sum: Summator, Summation;
 import mir.stat.internal.linearAlgebra.norms: ScaledSquares;
 import mir.stat.regression.errors: RegressionStatus;
-import mir.stat.regression.internal.diagnostics: readRow;
+import mir.stat.regression.internal.diagnostics: readRow, tinyPivot;
 import mir.stat.regression.internal.fit: OlsNorm;
 import mir.stat.regression.internal.inference: lower, solveContrast;
 import mir.stat.regression.internal.ols: restoreScale;
@@ -150,9 +150,7 @@ private RegressionStatus projected(M, X, Y, T, F)(scope ref const M fit,
     auto ui = work[0 .. r];
     auto u = work[r .. 2*r];
     auto rt = lower(fit);
-    bool tiny;
-    foreach (a; 0 .. r)
-        if (fabs(rt[a, a]) < T.min_normal / T.epsilon) tiny = true;
+    const tiny = tinyPivot(rt, r);
     auto status = coordinates(fit, x, i, rt, ui, tiny);
     if (status != RegressionStatus.success) return status;
     static if (!is(Y == typeof(null)))
@@ -215,26 +213,6 @@ private RegressionStatus projected(M, X, Y, T, F)(scope ref const M fit,
         norm.exponent += fit.state.residual.exponent;
     }
     else norm.exponent += shift;
-    return RegressionStatus.success;
-}
-
-// A squared leverage can underflow even when its square root times
-// the externally studentized residual is of order one.
-package(mir.stat.regression) RegressionStatus leverageRoot(M, X, T, F)(
-    scope ref const M fit, scope ref X x, size_t i, scope T[] work, out F result)
-{
-    static if (is(X == typeof(null))) auto input = fit.design.lightScope;
-    else alias input = x;
-    auto u = work[0 .. fit.rank];
-    auto rt = lower(fit);
-    bool tiny;
-    foreach (a; 0 .. fit.rank)
-        if (fabs(rt[a, a]) < T.min_normal / T.epsilon) tiny = true;
-    auto status = coordinates(fit, input, i, rt, u, tiny);
-    if (status != RegressionStatus.success) return status;
-    ScaledSquares!(F, true) squares;
-    foreach (v; u) squares.put(v);
-    result = squares.norm;
     return RegressionStatus.success;
 }
 

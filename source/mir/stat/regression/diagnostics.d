@@ -176,7 +176,7 @@ private struct Collector(Diagnostic what, T)
         import mir.stat.regression.internal.influence: deletedNorm;
         import mir.stat.regression.internal.fit: OlsNorm;
         import std.math: sqrt;
-        RegressionStatus finish(M, X, Y)(size_t i, T h, Wide root, Wide e, int a,
+        RegressionStatus finish(M, X, Y)(size_t i, Wide weight, Wide root, Wide e, int a,
             scope ref const M model, scope ref X input, scope ref Y response, scope T[] scratch)
         {
             OlsNorm!Wide norm;
@@ -196,13 +196,6 @@ private struct Collector(Diagnostic what, T)
                     output[influence ? 4*residuals.length + i : i] = cast(T) restoreScale(t, shift);
                 static if (influence || what == Diagnostic.dffits)
                 {
-                    import mir.stat.regression.internal.influence: leverageRoot;
-                    Wide weight = sqrt(Wide(h));
-                    if (model.rank && h < T.min_normal)
-                    {
-                        status = leverageRoot(model, input, i, scratch, weight);
-                        if (status != RegressionStatus.success) return status;
-                    }
                     int p;
                     const f = frexp(weight, p);
                     output[influence ? 6*residuals.length + i : i] =
@@ -225,7 +218,7 @@ private struct Collector(Diagnostic what, T)
     }
     static if (press) ScaledSquares!(Wide, true) squares;
 
-    RegressionStatus put(F, Args...)(size_t i, T h, F root, scope ref Args args)
+    RegressionStatus put(F, Args...)(size_t i, T h, F root, F weight, scope ref Args args)
     {
         static if (what == Diagnostic.leverage)
         {
@@ -236,13 +229,14 @@ private struct Collector(Diagnostic what, T)
         {
             int a;
             const e = frexp(Wide(residuals[i]), a);
-            return putScaled(i, h, root, e, a, args);
+            return putScaled(i, h, root, weight, e, a, args);
         }
     }
 
     static if (what != Diagnostic.leverage)
     {
-        RegressionStatus putScaled(Args...)(size_t i, T h, Wide root, Wide e, int a, scope ref Args args)
+        RegressionStatus putScaled(Args...)(size_t i, T h, Wide root, Wide weight, Wide e, int a,
+            scope ref Args args)
         {
             static if (all) output[i] = h;
             // Divide significands before restoring exponents. The squared
@@ -258,7 +252,7 @@ private struct Collector(Diagnostic what, T)
                 // Square only after dividing by sqrt(rank). Keep both
                 // powers of sqrt(1-h) separate from the exponent.
                 const distance = !rank || !c || !sigma ? Wide.nan :
-                    restoreScale(e * sqrt(Wide(h) / rank) / (sigma * c * c), a - scale - 2*b);
+                    restoreScale(e * weight / (sqrt(Wide(rank)) * sigma * c * c), a - scale - 2*b);
                 output[influence ? 5*residuals.length + i : i] = cast(T) (distance * distance);
             }
             static if (press || what == Diagnostic.deleted)
@@ -268,7 +262,7 @@ private struct Collector(Diagnostic what, T)
                 static if (what != Diagnostic.press)
                     output[all ? 2*residuals.length + i : i] = cast(T) d;
             }
-            static if (needsDeletedScale!what) return finish(i, h, root, e, a, args);
+            static if (needsDeletedScale!what) return finish(i, weight, root, e, a, args);
             else return RegressionStatus.success;
         }
     }
@@ -1533,4 +1527,33 @@ version(mir_stat_test_regression)
             else assert(report.studentizedResiduals[0] == double.infinity);
         }
     }
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import std.math: fabs;
+    // The first entry of the first reflector can lose nearly all its
+    // significant bits in 1 - tau, even when h is a normal number.
+    foreach (d; [1.2e-16, 3e-16, 1e-12])
+    {
+        double[3] x = [d, 1, 0], y = [1, 0, d];
+        auto fit = ols!(Intercept.exclude, OlsStorage.comprehensive)(x[], y[]);
+        auto report = fit.olsInfluence;
+        assert(fabs(report.leverage[0] / (d*d) - 1) < 1e-14);
+        assert(fabs(report.dffits[0] - 1) < 1e-14);
+        assert(fabs(report.cooksDistance[0] / (2*d*d) - 1) < 1e-14);
+        assert(report.dffits == fit.dffits);
+        assert(fabs(fit.dffits(x[], y[])[0] - 1) < 1e-14);
+    }
+
+    // With five residual degrees of freedom, 5 * 2^-152 rounds to
+    // the smallest float even though the published leverage is zero.
+    float[6] x = [1, 0x1p-76f, 0, 0, 0, 0], y = [0, 1, 0, 0, 0, 0];
+    auto fit = ols!(Intercept.exclude, OlsStorage.comprehensive)(x[], y[]);
+    assert(fit.leverage[1] == 0);
+    assert(fit.cooksDistance[1] == 0x1p-149f);
+    assert(fit.cooksDistance(x[])[1] == 0x1p-149f);
+    assert(fit.olsInfluence.cooksDistance[1] == 0x1p-149f);
 }
