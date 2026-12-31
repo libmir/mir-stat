@@ -275,6 +275,14 @@ version(mir_stat_test_regression)
     auto status = tryOlsCoefficientsWithWorkspace!("~ .", allow)(x, y[], beta[], work[], order[]);
     assert(status == RegressionStatus.success && isNaN(beta[1]));
     assert(fabs(beta[0] - 0.7) < 1e-13 && fabs(beta[2] - 1.7 / 3) < 1e-14);
+    // The reduced Q' y overflows before back substitution. Leave
+    // the caller's coefficients untouched even when aliases are allowed.
+    double[6] duplicate = [1, 1, 0, 1, 1, 0];
+    double[3] huge = [double.max, double.max, double.min_normal];
+    beta[] = 42;
+    status = tryOlsCoefficientsWithWorkspace!(Intercept.exclude, allow)(
+        duplicate[].sliced(2, 3), huge[], beta[0 .. 2], work[], order[]);
+    assert(status == RegressionStatus.numericalFailure && beta[0] == 42 && beta[1] == 42);
     data[] = 0;
     status = tryOlsCoefficientsWithWorkspace!(Intercept.exclude, allow)(
         x, y[], beta[0 .. 2], work[], order[]);

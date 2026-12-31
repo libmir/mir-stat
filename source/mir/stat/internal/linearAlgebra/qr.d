@@ -632,7 +632,7 @@ private bool needsScaledSolve(R, X)(scope R r, scope X x)
 // to underflow or overflow before division. Normalize each substitution
 // equation, including products with the already solved entries, by a
 // common power of two. No change to the shared factor is required.
-private bool scaledBackSubstitution(R, X)(scope R r, scope X x)
+package(mir.stat) bool scaledBackSubstitution(R, X)(scope R r, scope X x)
 {
     import std.math: fabs, frexp, ldexp;
     import std.algorithm.comparison: max;

@@ -276,13 +276,14 @@ RegressionStatus coefficientsInto(Measure what, M, T)(scope ref const M model,
 // Use a relative rounding allowance for the triangular solve and dot
 // product, local to each dependency. The discarded column norm bounds
 // its discrepancy at every training observation.
-private bool estimable(F, R, T)(scope R rt, scope T[] u, size_t rank, int peak)
+private bool estimable(F, R, T)(scope R rt, scope T[] u, size_t rank, int peak, scope T[] work)
 {
     import mir.math.sum: Summator, Summation;
     import mir.stat.internal.linearAlgebra.norms: ScaledSquares;
-    import std.algorithm.comparison: max;
+    import std.algorithm.comparison: max, min;
     import std.math: fabs;
     const rounding = F(16) * u.length * T.epsilon;
+    bool weightsReady;
     foreach (j; rank .. u.length)
     {
         Summator!(F, Summation.kbn) sum;
@@ -296,8 +297,37 @@ private bool estimable(F, R, T)(scope R rt, scope T[] u, size_t rank, int peak)
         }
         foreach (a; rank .. j + 1) discarded.put(rt[j, a]);
         const tail = discarded.norm;
+        const error = fabs(sum.sum - u[j]);
         const bound = rounding * max(fabs(F(u[j])), magnitude) + restoreScale(tail, -peak);
-        if (!(fabs(sum.sum - u[j]) <= bound)) return false;
+        if (error <= bound) continue;
+
+        // QR can leave roundoff in an otherwise zero entry of R12.
+        // At a zero coordinate the dot product alone then understates
+        // its uncertainty. Bound that error at the column's scale, using
+        // only participating coordinates of u. Training rows have unit
+        // leverage or less, so cap the allowance there for extrapolation.
+        // Include the earlier coordinates that entered each triangular
+        // equation, even when their contributions cancelled. Reuse the
+        // row buffer only on a mismatch, once per observation.
+        if (!weightsReady)
+        {
+            foreach (a; 0 .. rank)
+            {
+                work[a] = fabs(u[a]);
+                foreach (b; 0 .. a)
+                    if (rt[a, b]) work[a] = max(work[a], work[b]);
+            }
+            weightsReady = true;
+        }
+        F column = 0, weight = 0;
+        foreach (a; 0 .. rank)
+            if (rt[j, a])
+            {
+                column = max(column, fabs(F(rt[j, a])));
+                weight = max(weight, F(work[a]));
+            }
+        const allowance = (rounding * column) * min(weight, restoreScale(F(1), -peak));
+        if (!(error <= bound + allowance)) return false;
     }
     return true;
 }
@@ -392,24 +422,54 @@ RegressionStatus predictionsInto(Measure what, M, X, T)(scope ref const M fit,
         }
         if (peak == int.min) peak = 0;
         int retry = peak;
-        if (tinyPivot)
+        bool subnormal;
+        if (tinyPivot || r < k)
         {
             import std.algorithm.comparison: min;
-            // Leave room for products with subnormal entries of R and
-            // keep each nonzero input normal before division by a pivot.
-            // If no common scale fits, do not solve a different system.
-            retry += T.mant_dig;
+            // Preserve each coordinate of a dependency even beside an
+            // unrelated huge predictor. Also allow for subnormal pivots.
+            if (tinyPivot) retry += T.mant_dig;
             foreach (a, j; permutation)
                 if (u[a]) retry = min(retry, cast(int) row[j] - T.min_exp);
-            if (peak - retry > T.max_exp) return RegressionStatus.numericalFailure;
-            peak = min(peak - T.mant_dig, retry);
+            if (peak - retry > T.max_exp)
+            {
+                // A deficient model needs the contrast even for a point
+                // prediction. Use all available headroom and verify that
+                // any subnormal coordinates survive the scaling exactly.
+                if (r == k) return RegressionStatus.numericalFailure;
+                subnormal = true;
+                retry = peak - T.max_exp;
+            }
+            peak = min(tinyPivot ? peak - T.mant_dig : peak, retry);
         }
-        foreach (a, j; permutation)
+        if (subnormal)
+        {
+            foreach (a, j; permutation)
+            {
+                if (!u[a]) continue;
+                const shift = cast(int) row[j] - peak;
+                const scaled = restoreScale(u[a], shift);
+                if (!scaled || ldexp(scaled, -shift) != u[a])
+                    return RegressionStatus.numericalFailure;
+                u[a] = scaled;
+            }
+        }
+        else foreach (a, j; permutation)
             if (u[a]) u[a] = ldexp(u[a], cast(int) row[j] - peak);
         if (retry > peak) row[] = u[];
         auto block = rt[0 .. r, 0 .. r];
         auto active = u[0 .. r];
-        if (r) triangularVectorInPlace!(true, TrianglePolicy.lower)(block, active.sliced);
+        if (subnormal)
+        {
+            // Reversing both axes turns forward substitution into the
+            // QR solver's checked, per-equation scaled back substitution.
+            import mir.ndslice.dynamic: reversed;
+            import mir.ndslice.topology: universal;
+            import mir.stat.internal.linearAlgebra.qr: scaledBackSubstitution;
+            if (!scaledBackSubstitution(block.universal.reversed!(0, 1), active.sliced.universal.reversed))
+                return RegressionStatus.numericalFailure;
+        }
+        else if (r) triangularVectorInPlace!(true, TrianglePolicy.lower)(block, active.sliced);
         // The quotient at a tiny pivot may overflow even when the
         // residual scale makes the final interval small. Retry from the
         // saved contrast with extra headroom, without rereading input.
@@ -425,7 +485,7 @@ RegressionStatus predictionsInto(Measure what, M, X, T)(scope ref const M fit,
         if (r < k)
         {
             foreach (v; active) if (!isFinite(v)) return RegressionStatus.numericalFailure;
-            if (!estimable!F(rt, u, r, peak))
+            if (!estimable!F(rt, u, r, peak, row))
             {
                 result[i] = T.nan;
                 static if (!point) result[n+i] = T.nan;

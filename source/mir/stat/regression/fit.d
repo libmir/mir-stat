@@ -83,7 +83,7 @@ struct OlsFit(T, OlsStorage retention = OlsStorage.standard, Allocation allocati
     {
         import std.math: isNaN;
         assert(index < coefficientCount);
-        return isNaN(values.lightScope[index]);
+        return isNaN(values.lightScope[0 .. coefficientCount][index]);
     }
     /// Whether the model includes a constant.
     @property bool hasIntercept() const { return state.hasIntercept; }
@@ -877,21 +877,83 @@ version(mir_stat_test_regression)
     double[3] response = 0;
     auto x = data[].sliced(3, 3);
     auto y = response[];
-    auto model() {
-        return ols!(Intercept.exclude)(x, y);
-    }
+    auto model() { return ols!(Intercept.exclude)(x, y); }
     double[3] row = [1e16, 1, 2];
     auto next = row[].sliced(3, 1);
     assert(isNaN(model().predict(next)[0]));
-    data[7] = 0;
-    row[0] = 1e300;
-    row[2] = 1e-200;
+    row[] = [1e300, 1e-200, 2e-200];
     assert(isNaN(model().predict(next)[0]));
+    row[2] = row[1];
+    assert(model().predict(next)[0] == 0);
+    data[7] = 0;
+    assert(isNaN(model().predict(next)[0]));
+    import mir.stat.regression.inference;
+    auto bounds = model().predictionIntervals(next, 0.95);
+    assert(isNaN(bounds[0, 0]) && isNaN(bounds[1, 0]));
+    row[2] = 0;
+    assert(model().meanConfidenceIntervals(next, 0.95)[0, 0] == 0);
     data[6] = 1;
     data[7] = 1e-17;
     data[4] = 0;
     auto near = model();
     assert(near.rank == 1 && near.predict(x)[1] == 0);
+    response[1] = 1;
+    row[] = [0.25, 0, 0.25];
+    auto interval = model().predictionIntervals(next, 0.95);
+    assert(interval[1, 0] > 0 && interval[0, 0] == -interval[1, 0]);
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: byDim, map;
+    import std.math: fabs, isNaN;
+    import std.meta: AliasSeq;
+    import std.exception: assertThrown;
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        // Two dependent predictors, with observations in rows.
+        const T[15] data = [1, 3, 1, 2, 5, 2, 3, 7, 3, 4, 9, 4, 5, 11, 5];
+        const T[5] y = [2, 5, 5, 8, 9];
+        auto x = data[].sliced(5, 3);
+        auto fit = rcOls!(OlsStorage.comprehensive)(x.byDim!0, y[]);
+        assert(fit.rank == 2 && fit.coefficientCount == 4 && fit.residualDegreesOfFreedom == 3);
+        assert(fabs(fit.residualSumOfSquares - T(1.9)) < 128*T.epsilon);
+        auto copy = fit;
+        fit = typeof(fit).init;
+        auto values = copy.rcPredict(x.byDim!0);
+        foreach (i; 0 .. 5) assert(fabs(values[i] - copy.fittedValues[i]) < 128*T.epsilon);
+        auto report = copy.rcSummary;
+        foreach (j; 0 .. 4)
+            assert(copy.isAliased(j) == report.isAliased(j));
+        assertThrown!RegressionException(ols!(RankPolicy.requireFull)(x.byDim!0, y[]));
+
+        T[5] zeros = 0;
+        auto zero = ols!(Intercept.exclude)(zeros[], y[]);
+        assert(zero.rank == 0 && zero.residualDegreesOfFreedom == 5);
+        assert(zero.residuals == y[] && zero.fittedValues == zeros[]);
+        assert(isNaN(zero.covarianceMatrix[0, 0]) && isNaN(zero.fTest.statistic));
+        assert(zero.rSquared == 0 && zero.adjustedRSquared == 0);
+        zeros[1] = 1;
+        auto v = zero.predict(zeros[]);
+        assert(v[0] == 0 && isNaN(v[1]));
+    }}
+    double[3] a = [1, 1, 1], b = [2, 4, 6];
+    auto model = ols(a[], b[]);
+    size_t reads;
+    double read(double v) { ++reads; return v; }
+    auto preds = model.predict(a[].sliced.map!read);
+    assert(reads == 3 && fabs(preds[0] - 4) < 1e-14);
+    auto intervals = model.predictionIntervals(a[].sliced.map!read, 0.95);
+    assert(reads == 6 && intervals[0, 0] < 4 && intervals[1, 0] > 4);
+    // The user-selected tolerance can truncate a small nonzero direction.
+    double[6] data = [1, 0, 0, 1, 1e-8, 0];
+    auto x = data[].sliced(2, 3);
+    auto near = ols!(Intercept.exclude)(x, b[], 1e-7);
+    assert(near.rank == 1 && ols!(Intercept.exclude)(x, b[], 1e-10).rank == 2);
+    foreach (i, v; near.predict(x).field) assert(fabs(v - near.fittedValues[i]) < 1e-13);
 }
 
 /// Use fully qualified names with a static import.
@@ -1130,6 +1192,32 @@ version(mir_stat_test_regression)
     x[] = 1;
     assert(tryMakeOls!(RankPolicy.requireFull)(stack, x[], y[]).status == S.rankDeficient && !stack.live);
     assert(tryRcOls!(RankPolicy.requireFull)(x[], y[]).status == S.rankDeficient);
+    auto deficient = ols(x[], y[]);
+    stack.stop = 1;
+    assert(deficient.tryMakePredict(stack, x[]).status == S.insufficientWorkspace && !stack.live);
+    stack.failure = failure;
+    try
+    {
+        cast(void) deficient.tryMakePredict(stack, x[]);
+        assert(0);
+    }
+    catch (Exception e) assert(e is failure && !stack.live);
+    stack.stop = 3;
+    try
+    {
+        cast(void) deficient.tryMakePredict(stack, x[].sliced.map!fail);
+        assert(0);
+    }
+    catch (Exception e) assert(e is failure && !stack.live);
+    import std.experimental.allocator: dispose;
+    auto predictions = deficient.makePredict(stack, x[]);
+    assert(stack.live == 1 && predictions.length == 3);
+    stack.dispose(predictions.field);
+    x[] = 0;
+    auto zero = makeOls!(Intercept.exclude)(stack, x[], y[]);
+    assert(!zero.rank && zero.isAliased(0) && stack.live == 2);
+    disposeOls(stack, zero);
+    assert(!stack.live && !zero.coefficientCount);
     auto gc = ols!"~1"(x[], y[]);
     auto rc = rcOls!"~1"(x[], y[]);
     static assert(!__traits(compiles, disposeOls(stack, gc)));
@@ -1195,6 +1283,13 @@ version(mir_stat_test_regression)
             S.invalidStorage);
         foreach (v; data) assert(v == 23);
         assert(order[0] == 42 && order[1] == 42);
+        auto deficient = tryOlsWithWorkspace!policy(x[], y[], data[], scratch[], order[]);
+        assert(deficient.status == S.success && deficient.value.rank == 1);
+        scratch[0 .. $-1] = 0;
+        double[3] outY;
+        assert(deficient.value.tryPredictWithWorkspace(x[], outY[], scratch[]) == S.success);
+        assert(outY[1] > 1.99999 && outY[1] < 2.00001);
+        assert(deficient.value.tryPredictWithWorkspace(x[], outY[], data[]) == S.invalidStorage);
         x[] = y[];
         auto checked = tryOlsWithWorkspace!policy(x[], y[], data[], scratch[], order[]);
         assert(checked.status == S.success);

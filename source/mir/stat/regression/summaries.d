@@ -88,7 +88,7 @@ struct OlsSummary(T, Allocation allocation = Allocation.gc, bool callerOwned = f
     {
         import std.math: isNaN;
         assert(index < coefficientCount);
-        return isNaN(values.lightScope[index]);
+        return isNaN(values.lightScope[0 .. coefficientCount][index]);
     }
     /// Whether the model includes a constant.
     @property bool hasIntercept() const { return intercept; }
@@ -501,6 +501,11 @@ version(mir_stat_test_regression)
     disposeSummary(allocator, custom);
     static assert(!__traits(compiles, disposeSummary(allocator, expected)));
     allocator.callback = null;
+    double[3] zeros = 0;
+    auto rankZero = ols!(Intercept.exclude)(zeros[], y[]).makeSummary(allocator);
+    assert(!rankZero.rank && rankZero.coefficientCount == 1 && allocator.live);
+    disposeSummary(allocator, rankZero);
+    assert(!allocator.live && !rankZero.coefficientCount);
 
     double[6] a = [1, 0, 0, 1, ldexp(1.0, -1070), 0];
     double[3] b = [0, 0, ldexp(1.0, -600)];

@@ -1023,6 +1023,77 @@ version(mir_stat_test_regression)
 {
     import mir.ndslice.slice: sliced;
     import mir.stat.regression;
+    import std.math: fabs, isNaN;
+    import std.meta: AliasSeq;
+
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        // A duplicate or a sum can vanish at a training observation.
+        // Roundoff in either triangular block must not reject that row.
+        T[12] duplicate = [0, 1, 0, -1, 0, 0, 0, 1, 0, 1, 0, -1];
+        T[12] sum = [-2, -1, 0, 1, 1, -1, 1, 1, -1, -2, 1, 2];
+        T[4] y = [0, 1, 2, 3];
+        foreach (include; [true, false])
+        {
+            auto design = (include ? duplicate[] : sum[]).sliced(3, 4);
+            auto model = include ? ols(design, y[]) : ols!(Intercept.exclude)(design, y[]);
+            assert(model.rankDeficient);
+            auto points = model.predict(design);
+            auto mean = model.meanConfidenceIntervals(design, 0.95);
+            auto future = model.predictionIntervals(design, 0.95);
+            foreach (i; 0 .. y.length)
+            {
+                const expected = model.fittedValues[i];
+                assert(fabs(points[i] - expected) < 64 * T.epsilon);
+                assert(mean[0, i] <= expected && expected <= mean[1, i]);
+                assert(future[0, i] <= expected && expected <= future[1, i]);
+            }
+            design[2, 2] += 1;
+            assert(isNaN(model.predict(design)[2]));
+        }
+
+        // A huge, independent coordinate leaves only subnormal range
+        // for the duplicate pair. Check both agreement and disagreement
+        // in one batch, including the t(1) half-width of about four.
+        T[9] x = [1, 0, 0, 0, 1, 0, 0, 1, 0];
+        T[3] response = [0, 1, T.min_normal];
+        const lo = T.min_normal / 4;
+        T[9] data = [0, T.max, T.max, 1, lo, lo, 1, lo, 2 * lo];
+        auto train = x[].sliced(3, 3);
+        auto input = data[].sliced(3, 3);
+        auto fit = ols!(Intercept.exclude)(train, response[]);
+        auto predicted = fit.predict(input);
+        assert(predicted[0] == 1 && predicted[1] == lo && isNaN(predicted[2]));
+        auto mean = fit.meanConfidenceIntervals(input, 0.5);
+        auto future = fit.predictionIntervals(input, 0.5);
+        foreach (i; 0 .. 2)
+        {
+            const expected = i ? T(4) : T(-4);
+            assert(fabs(mean[i, 1] - expected) < 512 * T.epsilon && isNaN(mean[i, 2]));
+            assert(fabs(future[i, 1] - expected) < 512 * T.epsilon && isNaN(future[i, 2]));
+        }
+
+        // Fail before publishing results if the common scale or the
+        // triangular solve would lose bits in a tiny coordinate.
+        T[3] output = 42;
+        T[9] scratch;
+        foreach (unit; [T(1.5), T(2)])
+        {
+            x[4] = x[7] = unit;
+            if (unit == 2) data[4] = data[7] = T.min_normal * T.epsilon;
+            auto scaled = ols!(Intercept.exclude)(train, response[]);
+            auto status = scaled.tryPredictWithWorkspace(input, output[], scratch[]);
+            assert(status == RegressionStatus.numericalFailure);
+            foreach (v; output) assert(v == 42);
+        }
+    }}
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.ndslice.slice: sliced;
+    import mir.stat.regression;
     import std.math: fabs, ldexp, sqrt;
     import std.meta: AliasSeq;
 
