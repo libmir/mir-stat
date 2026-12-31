@@ -348,7 +348,7 @@ RegressionStatus solve(bool intercept, X, Y, T, Capture = typeof(null))(scope au
     static if (fitting)
     {
         if (!fit.finish!intercept(factor, work, output, rhs, origins, units, scratch[k .. $],
-            yOrigin, yUnit))
+            yOrigin, yUnit, rank))
             return RegressionStatus.numericalFailure;
     }
     // Keep omitted terms zero during back-transformation and prediction.

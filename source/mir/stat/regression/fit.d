@@ -75,6 +75,15 @@ struct OlsFit(T, OlsStorage retention = OlsStorage.standard, Allocation allocati
     @property size_t coefficientCount() const { return state.layout.dims.coefficients; }
     /// Numerical rank of the fitted design.
     @property size_t rank() const { return state.rank; }
+    /// Whether pivoted QR excluded any coefficients from the solve.
+    @property bool rankDeficient() const { return rank < coefficientCount; }
+    /// Query an original coefficient index, counting the intercept first.
+    bool isAliased(size_t index) const scope
+    {
+        import std.math: isNaN;
+        assert(index < coefficientCount);
+        return isNaN(values.lightScope[index]);
+    }
     /// Whether the model includes a constant.
     @property bool hasIntercept() const { return state.hasIntercept; }
     /// Observations minus numerical rank.
@@ -483,7 +492,7 @@ void disposeOls(A, T, OlsStorage storage)(auto ref A allocator,
 }
 
 private auto estimateFit(Allocation allocation, alias spec, OlsStorage storage, A, X, Y)(
-    ref A allocator, scope ref X x, scope ref Y y, real tolerance)
+    ref A allocator, scope ref X x, scope ref Y y, real tolerance, bool allowAliased = false)
 {
     static if (allocation == Allocation.custom) import std.experimental.allocator: dispose;
     import mir.ndslice.slice: toSlice;
@@ -527,7 +536,7 @@ private auto estimateFit(Allocation allocation, alias spec, OlsStorage storage, 
         if (status != RegressionStatus.success) return Result(status);
     }
     status = solve!constant(predictors, response, dims, threshold, fit.values.lightScope.field,
-        work.lightScope.field, fit.order.lightScope.field, false, fit.state);
+        work.lightScope.field, fit.order.lightScope.field, allowAliased, fit.state);
     if (status != RegressionStatus.success) return Result(status);
     static if (allocation == Allocation.custom) transferred = true;
     return Result(status, fit);
@@ -683,6 +692,45 @@ version(mir_stat_test_regression)
     assert(fabs(fit.residuals[1] + 2) < 1e-14);
     assert(fabs(fit.fittedValues[1] - 3) < 1e-14);
     assert(fabs(fit.rSquared - 4.0 / 7) < 1e-14);
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.ndslice.slice: sliced;
+    import std.math: fabs;
+    import std.meta: AliasSeq;
+    // A square design with one residual degree of freedom. The redundant
+    // constant is shifted to zero and the final column pivots ahead of it.
+    double[6] data = [5, 5, 5, -1, 0, 1];
+    double[3] response = [2, 1, 6];
+    auto x = data[].sliced(2, 3);
+    auto y = response[];
+    int unused;
+    static foreach (storage; AliasSeq!(OlsStorage.compact, OlsStorage.standard,
+        OlsStorage.comprehensive))
+    {{
+        auto fit = estimateFit!(Allocation.gc, Intercept.include, storage)(
+            unused, x, y, -1, true).orThrow();
+        assert(fit.rankDeficient && fit.rank == 2 && fit.coefficientCount == 3);
+        assert(fit.predictors == 2 && fit.residualDegreesOfFreedom == 1);
+        assert(fit.isAliased(1) && !fit.isAliased(0) && !fit.isAliased(2));
+        assert(fabs(fit.coefficients[0] - 3) < 1e-14 && fabs(fit.coefficients[2] - 2) < 1e-14);
+        assert(fabs(fit.residualSumOfSquares - 6) < 1e-13);
+        assert(fabs(fit.explainedSumOfSquares - 8) < 1e-13);
+        assert(fabs(fit.adjustedRSquared - 1.0/7) < 1e-14);
+        assert(fit.triangularFactor.length!0 == 3);
+        static if (storage != OlsStorage.compact)
+        {
+            assert(fabs(fit.fittedValues[1] - 3) < 1e-14);
+            assert(fabs(fit.residuals[1] + 2) < 1e-14);
+        }
+        static if (storage == OlsStorage.comprehensive)
+        {
+            assert(fit.design == x && fit.response == y);
+            assert(fit.factorStorage.length!1 == 3 && fit.reflectorWeights.length == 3);
+        }
+    }}
 }
 
 /// Use fully qualified names with a static import.
