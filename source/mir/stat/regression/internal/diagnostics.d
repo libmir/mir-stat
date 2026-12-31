@@ -37,10 +37,10 @@ private auto uncertainty(T, R)(scope R rt, size_t rank)
 
 private void emit(T, Sink, F)(ref Sink sink, size_t i, F tolerance, F h, F root)
 {
-    // Condition estimates can be arbitrarily large. Never round away a
-    // well-resolved complement merely because another pivot is tiny.
-    if (root <= tolerance && root <= 8 * sqrt(T.epsilon)) root = 0;
-    sink.put(i, cast(T) (root < 0.5 ? 1 - root * root : h), root);
+    // Preserve the measured leverage even if the uncertainty in the
+    // fitted directions makes division by its complement unreliable.
+    const value = cast(T) (root < 0.5 ? 1 - root * root : h);
+    sink.put(i, value, root <= tolerance ? F(0) : root);
 }
 
 // Stream the first r columns of Q through a single vector. Later
@@ -79,8 +79,9 @@ private RegressionStatus reflectors(M, T, Sink)(scope ref const M fit,
         else if (r == 1)
         {
             auto x = fit.design.lightScope;
-            auto status = singleComplement(fit, x, i, root);
+            auto status = singleDirection(fit, x, i, sink);
             if (status != RegressionStatus.success) return status;
+            continue;
         }
         else
         {
@@ -105,9 +106,15 @@ private auto entry(X)(scope ref X x, size_t j, size_t i, bool intercept)
 
 // With one direction and no intercept, the omitted column norm gives
 // the complement without any cancellation or numerical-zero threshold.
-private RegressionStatus singleComplement(M, X, F)(scope ref const M fit,
-    scope ref X input, size_t i, out F root)
+private RegressionStatus singleDirection(M, X, Sink)(scope ref const M fit,
+    scope ref X input, size_t i, scope ref Sink sink)
 {
+    import mir.stat.regression.internal.fit: PredictionSum;
+    import std.traits: Unqual;
+    alias T = Unqual!(typeof(fit.residualSumOfSquares));
+    alias F = Accumulator!T;
+    enum recover = __traits(hasMember, Sink, "residuals");
+    static if (recover) PredictionSum!F dot;
     const c = fit.order.lightScope[0];
     const unit = fit.values.lightScope[3*fit.coefficientCount+c];
     ScaledSquares!(F, true) squares;
@@ -117,8 +124,22 @@ private RegressionStatus singleComplement(M, X, F)(scope ref const M fit,
             const value = entry(input, c, j, false);
             if (!isFinite(value)) return RegressionStatus.nonfiniteInput;
             squares.put(F(value) / unit);
+            static if (recover) dot.put(value, 0, unit, sink.residuals[j]);
         }
-    root = squares.norm / fabs(lower(fit)[0, 0]);
+    const root = squares.norm / fabs(lower(fit)[0, 0]);
+    const h = cast(T) (1 - root * root);
+    static if (recover)
+    {
+        // Reapplying Q can round the high-leverage residual to zero.
+        // Recover it from x' e = 0, keeping the exponent separate until
+        // division by the complement. Both x_j * e_j and e_i may underflow.
+        const dominant = entry(input, c, i, false);
+        if (!isFinite(dominant)) return RegressionStatus.nonfiniteInput;
+        int exponent;
+        const fraction = -dot.scaledValue(1, exponent) / (F(dominant) / unit);
+        sink.putScaled(i, h, root, fraction, exponent);
+    }
+    else sink.put(i, h, root);
     return RegressionStatus.success;
 }
 
@@ -138,22 +159,30 @@ private RegressionStatus readRow(M, X, T)(scope ref const M fit, scope ref X inp
 
 // For h near one recover the complement from the off-diagonal part of
 // column i of H. Since H is a projector, sum(j != i, Hji²) = h(1-h).
-// Form Hji = u_j' u_i from bounded coordinates. Solving R v = u_i
-// instead can overflow at a small pivot admitted by zero rank tolerance.
+// Solve R v = u_i once, then Hji = z_j' v. At a tiny pivot or if v
+// loses range, use Hji = u_j' u_i with bounded coordinates instead.
 private RegressionStatus offDiagonal(M, X, R, T, F)(scope ref const M fit,
     scope ref X input, size_t i, scope R rt, scope T[] u, scope T[] other,
     bool tiny, F h, out F root)
 {
     import mir.math.sum: Summator, Summation;
+    import mir.stat.internal.linearAlgebra.qr: scaledBackSubstitution;
+    const r = u.length;
+    other[] = u[];
+    const direct = !tiny &&
+        scaledBackSubstitution(rt[0 .. r, 0 .. r].universal.transposed, other.sliced);
+    // The successful solve releases u for each row of the design.
+    auto row = direct ? u : other;
+    auto weights = direct ? other : u;
     ScaledSquares!(F, true) squares;
     foreach (j; 0 .. fit.observations)
     {
         if (j == i) continue;
-        auto status = readRow(fit, input, j, other);
+        auto status = readRow(fit, input, j, row);
         if (status != RegressionStatus.success) return status;
-        if (!solveContrast(rt, other, tiny)) return RegressionStatus.numericalFailure;
+        if (!direct && !solveContrast(rt, row, tiny)) return RegressionStatus.numericalFailure;
         Summator!(F, Summation.kbn) sum;
-        foreach (a, value; u) sum.put(F(value) * other[a]);
+        foreach (a, value; weights) sum.put(F(value) * row[a]);
         squares.put(sum.sum);
     }
     root = squares.norm / sqrt(h);
@@ -199,8 +228,13 @@ package(mir.stat.regression) RegressionStatus visitLeverage(M, X, T, Sink)(
             if (1 - h > sqrt(T.epsilon) + tolerance) root = sqrt(1 - h);
             else
             {
-                status = r == 1 ? singleComplement(fit, input, i, root)
-                    : offDiagonal(fit, input, i, rt, u, scratch[r .. 2*r], tiny, h, root);
+                if (r == 1)
+                {
+                    status = singleDirection(fit, input, i, sink);
+                    if (status != RegressionStatus.success) return status;
+                    continue;
+                }
+                status = offDiagonal(fit, input, i, rt, u, scratch[r .. 2*r], tiny, h, root);
                 if (status != RegressionStatus.success) return status;
             }
             emit!T(sink, i, tolerance, h, root);

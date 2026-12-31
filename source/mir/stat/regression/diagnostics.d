@@ -20,14 +20,16 @@ Deletion uses the fitted independent subspace. When deletion removes
 a direction, both residual diagnostics are NaN for that row and PRESS
 is NaN. At zero residual scale, standardized residuals are undefined.
 An unresolved complement at the rounding scale of the factor is treated
-as zero. A public leverage of one can still have a recoverable complement.
+as zero for residual diagnostics. The reported leverage can still round
+to one when its complement is recoverable. A single retained predictor
+without an intercept permits direct recovery from the other observations.
 
 Ordinary results use GC storage. The rc variants share ownership. Pass a
 custom allocator immediately after the fit to a make variant. Dispose an
 individual vector's field once after its final use. Release a combined
 result with disposeOlsDiagnostics. makePress releases its own scratch.
-Allocations must be aligned and
-disjoint and disposal must not throw. Checked variants return a status or
+Allocations must be aligned and disjoint. Disposal must not throw.
+Checked variants return a status or
 RegressionResult. Exceptions from input evaluation or allocation propagate.
 
 Workspace calls use flat output and scratch buffers, in that order. Only
@@ -113,14 +115,24 @@ private struct Collector(Diagnostic what, T)
 
     void put(F)(size_t i, T h, F root)
     {
-        static if (all || what == Diagnostic.leverage) output[i] = h;
-        static if (what != Diagnostic.leverage)
+        static if (what == Diagnostic.leverage) output[i] = h;
+        else
         {
+            int a;
+            const e = frexp(Wide(residuals[i]), a);
+            putScaled(i, h, root, e, a);
+        }
+    }
+
+    static if (what != Diagnostic.leverage)
+    {
+        void putScaled(size_t i, T h, Wide root, Wide e, int a)
+        {
+            static if (all) output[i] = h;
             // Divide significands before restoring exponents. The squared
             // complement, RSS and variance can individually underflow.
-            int a, b;
-            const e = frexp(Wide(residuals[i]), a);
-            const c = frexp(Wide(root), b);
+            int b;
+            const c = frexp(root, b);
             static if (standardized)
                 output[all ? residuals.length + i : i] = !c || !sigma ? T.nan
                     : cast(T) restoreScale(e / (sigma * c), a - scale - b);
@@ -833,4 +845,70 @@ unittest
     output[] = 42;
     assert(model.tryOlsDiagnosticsWithWorkspace(x[], output[], work[]).status == S.numericalFailure);
     foreach (v; output) assert(v == 42);
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import std.math: fabs, ldexp;
+    // Put the dominant row second. The orthogonal reconstruction can
+    // lose its residual entirely, even for a representable deletion.
+    foreach (e; [-55, -100, -700])
+    {
+        const d = ldexp(1.0, e);
+        const scale = e == -700 ? d : 1.0;
+        double[3] x = [d, 1, 0], y = [scale, 0, scale];
+        auto fit = ols!(Intercept.exclude, OlsStorage.comprehensive)(x[], y[]);
+        foreach (report; [fit.olsDiagnostics, fit.olsDiagnostics(x[])])
+        {
+            assert(report.leverage[1] == 1);
+            assert(fabs(report.deletedResiduals[1] / (scale / d) + 1) < 1e-14);
+            assert(fabs(report.standardizedResiduals[1] + 1) < 1e-14);
+        }
+    }
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    import std.math: isNaN, ldexp;
+    // Deleting observation zero leaves identical columns. A small
+    // surviving pivot amplifies roundoff in the projection column.
+    foreach (e; [-30, -32])
+    {
+        double[8] x = [1, 2, 3, 4, 1 + ldexp(1.0, e), 2, 3, 4];
+        double[4] y = [1, 5, 3, 4];
+        auto design = x[].sliced(2, 4);
+        auto fit = ols!(Intercept.exclude, OlsStorage.comprehensive)(design, y[]);
+        assert(fit.rank == 2);
+        foreach (d; [fit.olsDiagnostics, fit.olsDiagnostics(design)])
+        {
+            assert(isNaN(d.deletedResiduals[0]) && isNaN(d.press));
+            assert(!isNaN(d.deletedResiduals[1]));
+        }
+    }
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    import std.math: fabs, ldexp;
+    // A second direction forces projection-column recovery. The retained
+    // coefficient associated with the first observation is pivoted.
+    const d = ldexp(1.0, -20);
+    double[8] data = [1, d, 0, 0, 0, 0, 1, 1];
+    double[4] y = [0, 1, 0, 1];
+    auto x = data[].sliced(2, 4);
+    auto model = ols!(Intercept.exclude, OlsStorage.comprehensive)(x, y[]);
+    assert(model.permutation[0] == 1);
+    foreach (report; [model.olsDiagnostics, model.olsDiagnostics(x)])
+    {
+        assert(fabs(report.deletedResiduals[0] * d + 1) < 1e-9);
+        assert(fabs(report.deletedResiduals[2] + 1) < 1e-12);
+    }
 }
