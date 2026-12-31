@@ -29,7 +29,8 @@ string[] algebraAlgorithms(string name)
         "compact", "standard", "comprehensive", "fitWorkspace", "predict",
         "standardErrors", "covarianceMatrix", "predictionIntervals", "summary", "individual", "formatSummary",
         "aliasedFit", "aliasedPredict", "leverage", "reflectorLeverage", "diagnostics",
-        "diagnosticsGC", "separateDiagnostics", "press"];
+        "diagnosticsGC", "separateDiagnostics", "press",
+        "influence", "influenceGC", "separateInfluence", "influenceQR", "recovery", "recoveryQR"];
     case "crossprod", "tcrossprod": return ["general", "specialized", "triangleOnly"];
     case "covarianceMatrix", "correlationMatrix":
         return ["defaultGC", "defaultInto", "fastGC", "fastInto", "workspace"];
