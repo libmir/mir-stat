@@ -10,16 +10,7 @@ import mir.stat.regression.errors: RegressionStatus;
 import mir.stat.regression.internal.inference: Measure, lower;
 import mir.stat.regression.internal.ols: restoreScale;
 import std.math: fabs, frexp, isFinite, sqrt;
-
-/// Choice of coefficient covariance estimator for an existing fit.
-enum CovarianceEstimator
-{
-    classical, /// Common error variance.
-    hc0,       /// Squared residuals.
-    hc1,       /// HC0 multiplied by n / (n - rank).
-    hc2,       /// Squared residuals divided by 1 - leverage.
-    hc3,       /// Squared deleted residuals.
-}
+import mir.stat.regression.inference: CovarianceEstimator;
 
 private alias C = CovarianceEstimator;
 private alias S = RegressionStatus;
