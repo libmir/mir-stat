@@ -70,15 +70,17 @@ struct OlsFit(T, OlsStorage retention = OlsStorage.standard, Allocation allocati
     /// Number of observations used for estimation.
     @property size_t observations() const { return state.layout.dims.observations; }
     /// Number of predictors, excluding the optional intercept.
-    @property size_t predictors() const { return rank - hasIntercept; }
-    /// Numerical rank. Rank-deficient designs currently fail estimation.
-    @property size_t rank() const { return state.layout.dims.coefficients; }
+    @property size_t predictors() const { return coefficientCount - hasIntercept; }
+    /// Number of original coefficients, including the optional intercept.
+    @property size_t coefficientCount() const { return state.layout.dims.coefficients; }
+    /// Numerical rank of the fitted design.
+    @property size_t rank() const { return state.rank; }
     /// Whether the model includes a constant.
     @property bool hasIntercept() const { return state.hasIntercept; }
     /// Observations minus numerical rank.
     @property size_t residualDegreesOfFreedom() const { return observations - rank; }
     /// Coefficients in original units and predictor order, intercept first if present.
-    @property auto coefficients() const { return values.lightConst[0 .. rank]; }
+    @property auto coefficients() const { return values.lightConst[0 .. coefficientCount]; }
     /// Original coefficient indices in QR pivot order.
     @property auto permutation() const { return order.lightConst; }
 
@@ -102,9 +104,9 @@ struct OlsFit(T, OlsStorage retention = OlsStorage.standard, Allocation allocati
 
     /// Offsets subtracted from predictors before QR, in coefficient order.
     /// The implicit intercept has offset zero and divisor one.
-    @property auto offsets() const { return values.lightConst[2*rank .. 3*rank]; }
+    @property auto offsets() const { return values.lightConst[2*coefficientCount .. 3*coefficientCount]; }
     /// Divisors applied after shifting predictors, in coefficient order.
-    @property auto divisors() const { return values.lightConst[3*rank .. 4*rank]; }
+    @property auto divisors() const { return values.lightConst[3*coefficientCount .. 4*coefficientCount]; }
 
     /// Upper triangular R of the shifted, scaled design in pivot order.
     @property auto triangularFactor() const return scope
@@ -112,8 +114,8 @@ struct OlsFit(T, OlsStorage retention = OlsStorage.standard, Allocation allocati
         import mir.ndslice.dynamic: transposed;
         import mir.ndslice.topology: universal;
         import mir.stat.internal.linearAlgebra.views: triangularView;
-        return triangularView(matrix(4*rank, rank, full ? observations : rank)
-            .universal.transposed[0 .. rank, 0 .. rank]);
+        return triangularView(matrix(4*coefficientCount, coefficientCount, full ? observations : coefficientCount)
+            .universal.transposed[0 .. coefficientCount, 0 .. coefficientCount]);
     }
 
     static if (vectors)
@@ -138,7 +140,7 @@ struct OlsFit(T, OlsStorage retention = OlsStorage.standard, Allocation allocati
         {
             import mir.ndslice.dynamic: transposed;
             import mir.ndslice.topology: universal;
-            return matrix(4*rank, rank, observations).universal.transposed;
+            return matrix(4*coefficientCount, coefficientCount, observations).universal.transposed;
         }
         /// One Householder weight per coefficient.
         @property auto reflectorWeights() const
@@ -281,7 +283,7 @@ struct OlsFit(T, OlsStorage retention = OlsStorage.standard, Allocation allocati
 
     package(mir.stat.regression) RegressionStatus predictionShape(X)(scope ref X x, out size_t n) const scope
     {
-        if (!rank) return RegressionStatus.uninitialized;
+        if (!coefficientCount) return RegressionStatus.uninitialized;
         static if (X.N == 1)
         {
             n = x.length;
@@ -323,7 +325,7 @@ struct OlsFit(T, OlsStorage retention = OlsStorage.standard, Allocation allocati
     {
         import mir.stat.regression.internal.fit: PredictionSum;
         import std.math: isFinite;
-        const k = rank;
+        const k = coefficientCount;
         auto data = values.lightScope.field;
         // Work around the training origin to avoid cancellation between
         // the original intercept and a large common predictor offset.
@@ -474,7 +476,7 @@ void disposeOls(A, T, OlsStorage storage)(auto ref A allocator,
     ref OlsFit!(T, storage, Allocation.custom) fit)
 {
     import std.experimental.allocator: dispose;
-    if (!fit.rank) return;
+    if (!fit.coefficientCount) return;
     allocator.dispose(fit.order.field);
     allocator.dispose(fit.values.field);
     fit = typeof(fit).init;
@@ -705,7 +707,7 @@ version(mir_stat_test_regression)
     static assert(!__traits(compiles, compact.design));
     static assert(!__traits(compiles, { compact.coefficients[0] = 1; }));
     auto full = ols!("~ .", OlsStorage.comprehensive)(x[], y[]);
-    assert(full.rank == 2 && full.observations == 3 && full.predictors == 1);
+    assert(full.coefficientCount == 2 && full.rank == 2 && full.observations == 3 && full.predictors == 1);
     assert(full.hasIntercept && full.residualDegreesOfFreedom == 1);
     assert(full.coefficients == compact.coefficients);
     assert(full.permutation[0] == 0);

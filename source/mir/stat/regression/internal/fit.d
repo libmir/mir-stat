@@ -201,6 +201,7 @@ struct FitState(T, bool vectors, bool keepData)
     enum full = keepData;
     enum retainVectors = vectors;
     FitLayout layout;
+    size_t rank;
     bool hasIntercept;
     T responseOrigin;
     T responseUnit;
@@ -229,6 +230,7 @@ struct FitState(T, bool vectors, bool keepData)
         const k = layout.dims.coefficients;
         const start = layout.dims.workspace;
         auto projected = work[start .. start + (vectors ? n : k)];
+        rank = k;
         hasIntercept = intercept;
         responseOrigin = origin;
         responseUnit = unit;

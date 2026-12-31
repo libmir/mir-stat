@@ -215,7 +215,7 @@ private void count(W)(ref W writer, size_t value)
 package(mir.stat.regression) void writeSummary(W, S)(ref W writer, scope const S report,
     scope const(string)[] names, SummaryFormat options)
 {
-    if (!report.rank)
+    if (!report.coefficientCount)
     {
         put(writer, "Uninitialized OLS summary");
         return;

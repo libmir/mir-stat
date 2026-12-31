@@ -90,7 +90,7 @@ private int power(T)(T unit) @safe pure nothrow @nogc
 // R transpose. In comprehensive fits the unused entries hold reflectors.
 private auto lower(M)(return scope ref const M model)
 {
-    const k = model.rank;
+    const k = model.coefficientCount;
     const stride = (model.state.layout.vectors - 4*k) / k;
     return model.values.lightScope.field[4*k .. model.state.layout.vectors]
         .sliced(k, stride)[0 .. k, 0 .. k];
@@ -105,7 +105,7 @@ RegressionStatus coefficientsInto(Measure what, M, T)(scope ref const M model,
     static if (is(T == float)) alias F = double;
     else alias F = T;
 
-    const k = model.rank;
+    const k = model.coefficientCount;
     const df = model.residualDegreesOfFreedom;
     if (!df)
     {
@@ -271,7 +271,7 @@ RegressionStatus intervalsInto(Measure what, M, X, T)(scope ref const M fit,
     else alias F = T;
 
     const n = result.length / 2;
-    const k = fit.rank;
+    const k = fit.coefficientCount;
     const df = fit.residualDegreesOfFreedom;
     const residual = fit.state.residual;
     int criticalShift;

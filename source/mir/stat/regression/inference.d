@@ -171,7 +171,7 @@ private template Buffers(Measure what)
     private RegressionStatus shape(M, X)(scope ref const M fit, scope ref X input,
         real level, out size_t columns)
     {
-        if (!fit.rank) return RegressionStatus.uninitialized;
+        if (!fit.coefficientCount) return RegressionStatus.uninitialized;
         static if (intervals)
             if (!validLevel(level)) return RegressionStatus.invalidConfidenceLevel;
         static if (predict)
@@ -181,7 +181,7 @@ private template Buffers(Measure what)
             if (columns > size_t.max / Scalar!M.sizeof / 2)
                 return RegressionStatus.invalidDimensions;
         }
-        else columns = fit.rank;
+        else columns = fit.coefficientCount;
         return RegressionStatus.success;
     }
 
@@ -200,11 +200,11 @@ private template Buffers(Measure what)
         size_t columns;
         auto status = shape(fit, input, level, columns);
         if (status != RegressionStatus.success) return Result(status);
-        const rows = intervals ? 2 : matrix ? fit.rank : 1;
+        const rows = intervals ? 2 : matrix ? fit.coefficientCount : 1;
         const count = rows * columns;
         static if (predict)
             if (!count) return Result(status, Slice([size_t(2), 0], typeof(Slice.init._iterator).init));
-        const scratch = (predict ? 2 : 1) * fit.rank;
+        const scratch = (predict ? 2 : 1) * fit.coefficientCount;
         auto output = regressionBuffer!(policy, T)(allocator, count,
             RegressionStatus.insufficientStorage, status);
         if (status != RegressionStatus.success) return Result(status);
@@ -251,10 +251,10 @@ private template Buffers(Measure what)
         size_t columns;
         auto status = shape(fit, input, level, columns);
         if (status != RegressionStatus.success) return status;
-        const count = (intervals ? 2 : matrix ? fit.rank : 1) * columns;
+        const count = (intervals ? 2 : matrix ? fit.coefficientCount : 1) * columns;
         if (output.length != count) return RegressionStatus.invalidStorage;
         static if (predict) if (!count) return RegressionStatus.success;
-        const used = count + (predict ? 2 : 1) * fit.rank;
+        const used = count + (predict ? 2 : 1) * fit.coefficientCount;
         if (work.length < used) return RegressionStatus.insufficientWorkspace;
         status = check(fit, input, output, work[0 .. used]);
         if (status != RegressionStatus.success) return status;
@@ -669,9 +669,9 @@ auto tryFTest(M)(scope auto ref const M fit) if (isFit!M)
     static if (is(T == float)) alias F = double;
     else alias F = T;
     alias Result = RegressionResult!(OlsFTest!T);
-    if (!fit.rank) return Result(RegressionStatus.uninitialized);
+    if (!fit.coefficientCount) return Result(RegressionStatus.uninitialized);
     OlsFTest!T test;
-    const p = test.numeratorDegreesOfFreedom = fit.predictors;
+    const p = test.numeratorDegreesOfFreedom = fit.rank - fit.hasIntercept;
     const df = test.denominatorDegreesOfFreedom = fit.residualDegreesOfFreedom;
     const model = fit.state.explained;
     const error = fit.state.residual;
@@ -910,7 +910,7 @@ version(mir_stat_test_regression)
     }
     auto expected = fit.predict(x[]);
     auto interval = fit.rcPredictionIntervals(x[].sliced.map!read, 0.95);
-    assert(reads == 3 && !fit.rank);
+    assert(reads == 3 && !fit.coefficientCount);
     foreach (i, v; expected.field)
         assert(fabs((interval[0, i] + interval[1, i])/2 - v) < 1e-13);
     assert(fit.tryPredictionIntervals(x[], 0.95).status == S.uninitialized);
@@ -922,7 +922,7 @@ version(mir_stat_test_regression)
     double[6] buffer;
     double[10] scratch;
     fit.predictionIntervalsWithWorkspace(x[].sliced.map!read, buffer[], scratch[], 0.95);
-    assert(!fit.rank && reads == 6 && buffer[] == interval.field);
+    assert(!fit.coefficientCount && reads == 6 && buffer[] == interval.field);
     auto saturated = ols(x[0 .. 2], y[0 .. 2]);
     assert(isNaN(saturated.predictionIntervals(x[], 0.95)[0, 0]));
     y[] = 4;
