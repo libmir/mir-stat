@@ -29,7 +29,7 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
     auto size = tryOlsCoefficientsWorkspaceSize!double(p, n);
     enforce(size.status == RegressionStatus.success, "Invalid OLS dimensions including intercept");
     auto labels = algebraAlgorithms("ols");
-    bool[24] enabled;
+    bool[30] enabled;
     foreach (i, label; labels) enabled[i] = !selected.length || selected.canFind(label);
     const k = p + 1;
     if (n == k)
@@ -38,6 +38,12 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
             "OLS inference requires at least one residual degree of freedom");
         enabled[10 .. 16] = false;
         enabled[20 .. $] = false;
+    }
+    if (n - k < 2)
+    {
+        enforce(!selected.length || !enabled[24 .. $].canFind(true),
+            "OLS influence benchmarks require two residual degrees of freedom");
+        enabled[24 .. $] = false;
     }
     const active = enabled[].count(true);
     static if (transpose) auto x = uninitSlice!double(n, p).universal.transposed;
@@ -94,6 +100,11 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
     OlsDiagnostics!double referenceDiagnostics, allocatedDiagnostics;
     double[] diagnosticData, diagnosticWork;
     double[] referenceLeverage;
+    OlsInfluence!double referenceInfluence, allocatedInfluence;
+    OlsFit!double concentrated;
+    typeof(comprehensive) concentratedQR;
+    double[] influenceData, influenceWork, response, exceptional;
+    double deletedVariance;
     auto rng = Mt19937_64(seed);
     auto normal = NormalVariable!double(0, 1);
 
@@ -138,8 +149,8 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
             auto noisy = y.field.dup;
             foreach (i, ref v; noisy) v += i % 2 ? 0.25 : -0.25;
             standard = ols(training, noisy);
-            if (enabled[19]) comprehensive = ols!(OlsStorage.comprehensive)(training, noisy);
-            const all = enabled[20 .. $].canFind(true);
+            if (enabled[19] || enabled[27]) comprehensive = ols!(OlsStorage.comprehensive)(training, noisy);
+            const all = enabled[20 .. 24].canFind(true);
             if (all)
             {
                 referenceDiagnostics = standard.olsDiagnostics(training);
@@ -150,6 +161,26 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
             import std.algorithm: max;
             diagnosticWork = new double[max(all ? standard.olsDiagnosticsWorkspaceSize
                 : standard.leverageWorkspaceSize, enabled[19] ? comprehensive.leverageWorkspaceSize : 0)];
+            if (enabled[24 .. $].canFind(true))
+            {
+                response = noisy;
+                if (enabled[24 .. 28].canFind(true))
+                    referenceInfluence = standard.olsInfluence(training, response);
+                influenceData = new double[7*n];
+                influenceWork = new double[max(standard.olsInfluenceWorkspaceSize, 9*n)];
+                if (enabled[28] || enabled[29])
+                {
+                    // One exceptional response. Its deletion leaves only
+                    // tiny noise, forcing the cancellation recovery path.
+                    exceptional = new double[n];
+                    exceptional[0] = 1;
+                    foreach (i; 1 .. n) exceptional[i] = i % 2 ? 0x1p-30 : -0x1p-30;
+                    concentrated = ols(training, exceptional);
+                    if (enabled[29])
+                        concentratedQR = ols!(OlsStorage.comprehensive)(training, exceptional);
+                    deletedVariance = ols(training[0 .. p, 1 .. n], exceptional[1 .. $]).residualVariance;
+                }
+            }
         }
         if (!noisyFit.rank && enabled[10 .. 16].canFind(true))
         {
@@ -283,8 +314,65 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
         return standard.pressWithWorkspace(training, diagnosticWork);
     }
 
+    double influence()
+    {
+        return standard.olsInfluenceWithWorkspace(training, response, influenceData, influenceWork).press;
+    }
+    double influenceGC()
+    {
+        allocatedInfluence = standard.olsInfluence(training, response);
+        return allocatedInfluence.press;
+    }
+    double separateInfluence()
+    {
+        auto data = influenceData;
+        auto temp = influenceWork;
+        standard.leverageWithWorkspace(training, data[0 .. n], temp);
+        standard.standardizedResidualsWithWorkspace(training, data[n .. 2*n], temp);
+        standard.deletedResidualsWithWorkspace(training, data[2*n .. 3*n], temp);
+        standard.deletedResidualVariancesWithWorkspace(training, response, data[3*n .. 4*n], temp);
+        standard.studentizedResidualsWithWorkspace(training, response, data[4*n .. 5*n], temp);
+        standard.cooksDistanceWithWorkspace(training, data[5*n .. 6*n], temp);
+        standard.dffitsWithWorkspace(training, response, data[6*n .. $], temp);
+        return standard.pressWithWorkspace(training, temp);
+    }
+    double influenceQR()
+    {
+        return comprehensive.olsInfluenceWithWorkspace(influenceData, influenceWork).press;
+    }
+    double recovery()
+    {
+        return concentrated.olsInfluenceWithWorkspace(training, exceptional,
+            influenceData, influenceWork).deletedResidualVariances[0];
+    }
+    double recoveryQR()
+    {
+        return concentratedQR.olsInfluenceWithWorkspace(influenceData, influenceWork).deletedResidualVariances[0];
+    }
+
     void check(size_t index, double value)
     {
+        if (index >= 28)
+        {
+            enforce(fabs(value / deletedVariance - 1) < 1e-8, "Incorrect recovered variance");
+            return;
+        }
+        if (index >= 24)
+        {
+            enforce(fabs(value / referenceInfluence.press - 1) < 1e-8, "Incorrect influence PRESS");
+            static foreach (j, name; ["leverage", "standardizedResiduals", "deletedResiduals",
+                    "deletedResidualVariances", "studentizedResiduals", "cooksDistance", "dffits"])
+            {{
+                auto expected = __traits(getMember, referenceInfluence, name).field;
+                auto actual = index == 25 ? __traits(getMember, allocatedInfluence, name).field
+                    : influenceData[j*n .. (j+1)*n];
+                foreach (i, v; actual)
+                    enforce(fabs(v - expected[i]) <= 1e-8*(1 + fabs(expected[i])), "Incorrect " ~ name);
+            }}
+            allocatedInfluence = typeof(allocatedInfluence).init;
+            influenceData[] = double.nan;
+            return;
+        }
         if (index >= 18)
         {
             if (index >= 20)
@@ -386,7 +474,8 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
     alias functions = AliasSeq!(copy, workspace, gc, rc, custom, fitted!(OlsStorage.compact),
         fitted!(OlsStorage.standard), fitted!(OlsStorage.comprehensive), fitWorkspace, predict,
         coefficientErrors, coefficientCovariance, predictionBounds, summarized, individual, formatSummary,
-        aliasedFit, aliasedPredict, leverageSolve, leverageReflectors, together, togetherGC, separate, score);
+        aliasedFit, aliasedPredict, leverageSolve, leverageReflectors, together, togetherGC, separate, score,
+        influence, influenceGC, separateInfluence, influenceQR, recovery, recoveryQR);
     static assert(functions.length == enabled.length);
     const id = "ols_" ~ n.to!string ~ (transpose ? "_transposed" : "_rowMajor");
     Result[] results;
@@ -415,8 +504,10 @@ unittest
         assertThrown!Exception(runAlgebra("ols", 1, 3, 5489, [], 1, 0, false, n));
     auto a = runAlgebra("ols", 2, 3, 5489, [], 5, 1, false, 8);
     auto b = runAlgebra("ols", 2, 3, 5489, [], 5, 1, true, 8);
-    assert(a.length == 120 && b.length == 120);
+    assert(a.length == 150 && b.length == 150);
     foreach (i, row; a) assert(row.value == b[i].value);
+    assert(runAlgebra("ols", 1, 3, 5489, [], 1, 0, false, 5).length == 24);
+    assertThrown!Exception(runAlgebra("ols", 1, 3, 5489, ["influence"], 1, 0, false, 5));
     auto limited = runAlgebra("ols", 3, 3, 5489, ["fitWorkspace", "predict"], 2, 1, false, 8);
     assert(limited.length == 4);
     auto inference = runAlgebra("ols", 2, 3, 5489, ["predictionIntervals"], 2, 0, true, 8);
@@ -425,7 +516,8 @@ unittest
     assert(reports.length == 3 && reports[0].value == reports[1].value && reports[2].value > 100);
     auto saturated = runAlgebra("ols", 1, 3, 5489, [], 1, 0, false, 4);
     assert(saturated.length == 14);
-    foreach (name; ["leverage", "reflectorLeverage", "diagnostics", "diagnosticsGC", "separateDiagnostics", "press"])
+    foreach (name; ["leverage", "reflectorLeverage", "diagnostics", "diagnosticsGC", "separateDiagnostics", "press",
+            "influence", "influenceGC", "separateInfluence", "influenceQR", "recovery", "recoveryQR"])
         assert(runAlgebra("ols", 2, 1, 5489, [name], 2, 1, true, 6).length == 2);
     assertThrown!Exception(runAlgebra("ols", 1, 3, 5489, ["press"], 1, 0, false, 4));
     foreach (name; ["aliasedFit", "aliasedPredict"])

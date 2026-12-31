@@ -180,7 +180,7 @@ and per-round CSV output follow the existing scheduler.
 | Function | Algorithms |
 | --- | --- |
 | `qr` | `copy`, `unpivoted`, `pivoted`, `into`, `gc`, `fixedFirst` |
-| `ols` | `copy`, `workspace`, `gc`, `rc`, `custom`, `compact`, `standard`, `comprehensive`, `fitWorkspace`, `predict`, `standardErrors`, `covarianceMatrix`, `predictionIntervals`, `summary`, `individual`, `formatSummary`, `aliasedFit`, `aliasedPredict`, `leverage`, `reflectorLeverage`, `diagnostics`, `diagnosticsGC`, `separateDiagnostics`, `press` |
+| `ols` | `copy`, `workspace`, `gc`, `rc`, `custom`, `compact`, `standard`, `comprehensive`, `fitWorkspace`, `predict`, `standardErrors`, `covarianceMatrix`, `predictionIntervals`, `summary`, `individual`, `formatSummary`, `aliasedFit`, `aliasedPredict`, `leverage`, `reflectorLeverage`, `diagnostics`, `diagnosticsGC`, `separateDiagnostics`, `press`, `influence`, `influenceGC`, `separateInfluence`, `influenceQR`, `recovery`, `recoveryQR` |
 | `triangularLeft` | `dense`, `triangular`, `packed` |
 | `triangularRight` | `dense`, `triangular`, `packed` |
 | `quadratic` | `composed`, `general`, `symmetric`, `singleTriangle`, `generalFast`, `symmetricFast`, `packedSymmetric`, `packedFast` |
@@ -483,6 +483,18 @@ respectively. The `separateDiagnostics` case makes four individual calls
 using caller storage. The `press` case reduces directly into a score. All
 four report PRESS and compare results outside timing. They require at least
 `p + 2` observations and the default set skips them for saturated fits.
+
+The influence cases require at least `p + 3` observations. Compare
+`influence` and `influenceGC` with `separateInfluence` for seven vectors
+and PRESS on a standard fit with the original predictors and response.
+The first and third reuse caller storage. The `influenceQR` case uses a
+comprehensive fit and caller storage. All four report PRESS and compare
+the vectors outside timing.
+
+The `recovery` and `recoveryQR` cases time complete caller-owned influence
+reports on standard and comprehensive fits with one exceptional response
+and alternating noise of magnitude 2⁻³⁰ elsewhere. Both report the first
+deleted variance and check it against an explicit refit outside timing.
 
 Each iteration generates a seeded normal design with intercept 0.5 and
 slope `1 / j` for predictor `j` starting at 1. Estimation cases verify every
