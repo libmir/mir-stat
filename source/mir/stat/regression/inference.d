@@ -3,7 +3,10 @@ Classical ordinary least squares inference.
 
 Import `mir.stat.regression` to call these functions on any fitted model,
 including a compact fit. All coefficient results follow the original
-predictor order with the optional intercept first. Estimating the error
+predictor order with the optional intercept first. Aliased coefficients
+have NaN statistics, including both interval endpoints and their entire
+covariance rows and columns. Inference for the remaining coefficients
+uses the independent columns selected by pivoted QR. Estimating the error
 variance requires positive residual degrees of freedom. With none, the
 fit remains valid and the corresponding statistics are NaN.
 For an exact zero residual norm, a nonzero estimate has an infinite
@@ -14,7 +17,8 @@ Specify a confidence level strictly between zero and one after the other
 arguments. Confidence intervals have two rows. Row zero contains the
 lower bounds and row one the upper bounds. For intervals at new points,
 supply the predictors as for $(D fit.predict), before any workspace
-arguments. Each column corresponds to one new observation. The mean
+arguments. Each column corresponds to one new observation. Non-estimable points
+have NaN in both bounds, as for point prediction. The mean
 interval estimates the conditional mean. The prediction interval also
 includes the variance of one independent new error.
 
@@ -161,7 +165,7 @@ private template Buffers(Measure what)
 {
     import mir.stat.internal.linearAlgebra.types: isObservationSelection, observationColumns;
     import mir.stat.regression.internal.ols: validatePrediction;
-    import mir.stat.regression.internal.inference: intervalsInto;
+    import mir.stat.regression.internal.inference: predictionsInto;
     import mir.ndslice.slice: toSlice;
 
     enum predict = what == Measure.mean || what == Measure.prediction;
@@ -171,7 +175,7 @@ private template Buffers(Measure what)
     private RegressionStatus shape(M, X)(scope ref const M fit, scope ref X input,
         real level, out size_t columns)
     {
-        if (!fit.rank) return RegressionStatus.uninitialized;
+        if (!fit.coefficientCount) return RegressionStatus.uninitialized;
         static if (intervals)
             if (!validLevel(level)) return RegressionStatus.invalidConfidenceLevel;
         static if (predict)
@@ -181,7 +185,7 @@ private template Buffers(Measure what)
             if (columns > size_t.max / Scalar!M.sizeof / 2)
                 return RegressionStatus.invalidDimensions;
         }
-        else columns = fit.rank;
+        else columns = fit.coefficientCount;
         return RegressionStatus.success;
     }
 
@@ -200,11 +204,11 @@ private template Buffers(Measure what)
         size_t columns;
         auto status = shape(fit, input, level, columns);
         if (status != RegressionStatus.success) return Result(status);
-        const rows = intervals ? 2 : matrix ? fit.rank : 1;
+        const rows = intervals ? 2 : matrix ? fit.coefficientCount : 1;
         const count = rows * columns;
         static if (predict)
             if (!count) return Result(status, Slice([size_t(2), 0], typeof(Slice.init._iterator).init));
-        const scratch = (predict ? 2 : 1) * fit.rank;
+        const scratch = (predict ? 2 : 1) * fit.coefficientCount;
         auto output = regressionBuffer!(policy, T)(allocator, count,
             RegressionStatus.insufficientStorage, status);
         if (status != RegressionStatus.success) return Result(status);
@@ -251,10 +255,10 @@ private template Buffers(Measure what)
         size_t columns;
         auto status = shape(fit, input, level, columns);
         if (status != RegressionStatus.success) return status;
-        const count = (intervals ? 2 : matrix ? fit.rank : 1) * columns;
+        const count = (intervals ? 2 : matrix ? fit.coefficientCount : 1) * columns;
         if (output.length != count) return RegressionStatus.invalidStorage;
         static if (predict) if (!count) return RegressionStatus.success;
-        const used = count + (predict ? 2 : 1) * fit.rank;
+        const used = count + (predict ? 2 : 1) * fit.coefficientCount;
         if (work.length < used) return RegressionStatus.insufficientWorkspace;
         status = check(fit, input, output, work[0 .. used]);
         if (status != RegressionStatus.success) return status;
@@ -276,7 +280,7 @@ private template Buffers(Measure what)
     private RegressionStatus compute(M, X, T)(scope ref const M fit, scope ref X input,
         scope T[] output, scope T[] work, real level)
     {
-        static if (predict) return intervalsInto!what(fit, input, output, work, level);
+        static if (predict) return predictionsInto!what(fit, input, output, work, level);
         else return coefficientsInto!what(fit, output, work, level);
     }
 }
@@ -642,7 +646,7 @@ struct OlsFTest(T)
     T statistic;
     /// Upper-tail probability.
     T pValue;
-    /// Tested slopes, excluding an optional intercept.
+    /// Independent slopes, excluding an optional intercept.
     size_t numeratorDegreesOfFreedom;
     /// Observations minus rank.
     size_t denominatorDegreesOfFreedom;
@@ -669,9 +673,9 @@ auto tryFTest(M)(scope auto ref const M fit) if (isFit!M)
     static if (is(T == float)) alias F = double;
     else alias F = T;
     alias Result = RegressionResult!(OlsFTest!T);
-    if (!fit.rank) return Result(RegressionStatus.uninitialized);
+    if (!fit.coefficientCount) return Result(RegressionStatus.uninitialized);
     OlsFTest!T test;
-    const p = test.numeratorDegreesOfFreedom = fit.predictors;
+    const p = test.numeratorDegreesOfFreedom = fit.rank - fit.hasIntercept;
     const df = test.denominatorDegreesOfFreedom = fit.residualDegreesOfFreedom;
     const model = fit.state.explained;
     const error = fit.state.residual;
@@ -910,7 +914,7 @@ version(mir_stat_test_regression)
     }
     auto expected = fit.predict(x[]);
     auto interval = fit.rcPredictionIntervals(x[].sliced.map!read, 0.95);
-    assert(reads == 3 && !fit.rank);
+    assert(reads == 3 && !fit.coefficientCount);
     foreach (i, v; expected.field)
         assert(fabs((interval[0, i] + interval[1, i])/2 - v) < 1e-13);
     assert(fit.tryPredictionIntervals(x[], 0.95).status == S.uninitialized);
@@ -922,7 +926,7 @@ version(mir_stat_test_regression)
     double[6] buffer;
     double[10] scratch;
     fit.predictionIntervalsWithWorkspace(x[].sliced.map!read, buffer[], scratch[], 0.95);
-    assert(!fit.rank && reads == 6 && buffer[] == interval.field);
+    assert(!fit.coefficientCount && reads == 6 && buffer[] == interval.field);
     auto saturated = ols(x[0 .. 2], y[0 .. 2]);
     assert(isNaN(saturated.predictionIntervals(x[], 0.95)[0, 0]));
     y[] = 4;
@@ -1019,6 +1023,77 @@ version(mir_stat_test_regression)
 {
     import mir.ndslice.slice: sliced;
     import mir.stat.regression;
+    import std.math: fabs, isNaN;
+    import std.meta: AliasSeq;
+
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        // A duplicate or a sum can vanish at a training observation.
+        // Roundoff in either triangular block must not reject that row.
+        T[12] duplicate = [0, 1, 0, -1, 0, 0, 0, 1, 0, 1, 0, -1];
+        T[12] sum = [-2, -1, 0, 1, 1, -1, 1, 1, -1, -2, 1, 2];
+        T[4] y = [0, 1, 2, 3];
+        foreach (include; [true, false])
+        {
+            auto design = (include ? duplicate[] : sum[]).sliced(3, 4);
+            auto model = include ? ols(design, y[]) : ols!(Intercept.exclude)(design, y[]);
+            assert(model.rankDeficient);
+            auto points = model.predict(design);
+            auto mean = model.meanConfidenceIntervals(design, 0.95);
+            auto future = model.predictionIntervals(design, 0.95);
+            foreach (i; 0 .. y.length)
+            {
+                const expected = model.fittedValues[i];
+                assert(fabs(points[i] - expected) < 64 * T.epsilon);
+                assert(mean[0, i] <= expected && expected <= mean[1, i]);
+                assert(future[0, i] <= expected && expected <= future[1, i]);
+            }
+            design[2, 2] += 1;
+            assert(isNaN(model.predict(design)[2]));
+        }
+
+        // A huge, independent coordinate leaves only subnormal range
+        // for the duplicate pair. Check both agreement and disagreement
+        // in one batch, including the t(1) half-width of about four.
+        T[9] x = [1, 0, 0, 0, 1, 0, 0, 1, 0];
+        T[3] response = [0, 1, T.min_normal];
+        const lo = T.min_normal / 4;
+        T[9] data = [0, T.max, T.max, 1, lo, lo, 1, lo, 2 * lo];
+        auto train = x[].sliced(3, 3);
+        auto input = data[].sliced(3, 3);
+        auto fit = ols!(Intercept.exclude)(train, response[]);
+        auto predicted = fit.predict(input);
+        assert(predicted[0] == 1 && predicted[1] == lo && isNaN(predicted[2]));
+        auto mean = fit.meanConfidenceIntervals(input, 0.5);
+        auto future = fit.predictionIntervals(input, 0.5);
+        foreach (i; 0 .. 2)
+        {
+            const expected = i ? T(4) : T(-4);
+            assert(fabs(mean[i, 1] - expected) < 512 * T.epsilon && isNaN(mean[i, 2]));
+            assert(fabs(future[i, 1] - expected) < 512 * T.epsilon && isNaN(future[i, 2]));
+        }
+
+        // Fail before publishing results if the common scale or the
+        // triangular solve would lose bits in a tiny coordinate.
+        T[3] output = 42;
+        T[9] scratch;
+        foreach (unit; [T(1.5), T(2)])
+        {
+            x[4] = x[7] = unit;
+            if (unit == 2) data[4] = data[7] = T.min_normal * T.epsilon;
+            auto scaled = ols!(Intercept.exclude)(train, response[]);
+            auto status = scaled.tryPredictWithWorkspace(input, output[], scratch[]);
+            assert(status == RegressionStatus.numericalFailure);
+            foreach (v; output) assert(v == 42);
+        }
+    }}
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.ndslice.slice: sliced;
+    import mir.stat.regression;
     import std.math: fabs, ldexp, sqrt;
     import std.meta: AliasSeq;
 
@@ -1032,7 +1107,8 @@ version(mir_stat_test_regression)
             T[12] x = [1.875, 0, 0, 0, 0, 1.5, 0, 0, ldexp(T(1), e), 0, q, 0];
             T[4] y = [0, 0, 0, 1];
             auto design = x[].sliced(3, 4);
-            assert(tryOls!"~ . - 1"(design, y[]).status == RegressionStatus.rankDeficient);
+            assert(tryOls!("~ . - 1", OlsStorage.standard, RankPolicy.requireFull)(
+                design, y[]).status == RegressionStatus.rankDeficient);
             auto model = ols!"~ . - 1"(design, y[], 0);
             // The point is the sum of the second and third observations.
             // Its leverage is two and the 50% t(1) critical value is one.

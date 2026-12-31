@@ -68,7 +68,7 @@ struct OlsSummary(T, Allocation allocation = Allocation.gc, bool callerOwned = f
     enum borrowed = callerOwned;
 
     package(mir.stat.regression) AllocatedSlice!(allocation, T, 1) values;
-    private size_t n;
+    private size_t n, numericalRank;
     private bool intercept;
     private T error, r2, adjusted;
     private OlsFTest!T test;
@@ -76,21 +76,32 @@ struct OlsSummary(T, Allocation allocation = Allocation.gc, bool callerOwned = f
     /// Number of observations used for estimation.
     @property size_t observations() const { return n; }
     /// Number of explanatory variables, excluding the optional constant.
-    @property size_t predictors() const { return rank - hasIntercept; }
-    /// Numerical rank of the full-rank fit.
-    @property size_t rank() const { return values.length / 4; }
+    @property size_t predictors() const { return coefficientCount - hasIntercept; }
+    /// Number of original coefficients, including the optional intercept.
+    @property size_t coefficientCount() const { return values.length / 4; }
+    /// Numerical rank of the fitted design.
+    @property size_t rank() const { return numericalRank; }
+    /// Whether any original coefficient was omitted from the solve.
+    @property bool rankDeficient() const { return rank < coefficientCount; }
+    /// Query an original coefficient index, counting the intercept first.
+    bool isAliased(size_t index) const scope
+    {
+        import std.math: isNaN;
+        assert(index < coefficientCount);
+        return isNaN(values.lightScope[0 .. coefficientCount][index]);
+    }
     /// Whether the model includes a constant.
     @property bool hasIntercept() const { return intercept; }
     /// Observations minus rank.
     @property size_t residualDegreesOfFreedom() const { return n - rank; }
     /// Estimates, with the intercept first when included.
-    @property auto coefficients() const { return values.lightConst[0 .. rank]; }
+    @property auto coefficients() const { return values.lightConst[0 .. coefficientCount]; }
     /// Classical coefficient standard errors.
-    @property auto standardErrors() const { return values.lightConst[rank .. 2*rank]; }
+    @property auto standardErrors() const { return values.lightConst[coefficientCount .. 2*coefficientCount]; }
     /// Signed t-statistics testing each coefficient against zero.
-    @property auto tStatistics() const { return values.lightConst[2*rank .. 3*rank]; }
+    @property auto tStatistics() const { return values.lightConst[2*coefficientCount .. 3*coefficientCount]; }
     /// Two-sided Student t probabilities.
-    @property auto pValues() const { return values.lightConst[3*rank .. 4*rank]; }
+    @property auto pValues() const { return values.lightConst[3*coefficientCount .. 4*coefficientCount]; }
     /// Estimated residual standard deviation.
     @property T residualStandardError() const { return error; }
     /// Explained fraction of centered or uncentered variation.
@@ -130,7 +141,7 @@ struct OlsSummary(T, Allocation allocation = Allocation.gc, bool callerOwned = f
     {
         alias View = FormattedOlsSummary!OlsSummary;
         alias Result = RegressionResult!View;
-        if (!rank) return Result(RegressionStatus.uninitialized);
+        if (!coefficientCount) return Result(RegressionStatus.uninitialized);
         if (!options.precision || options.precision > 36)
             return Result(RegressionStatus.invalidPrecision);
         if (names.length && names.length != predictors)
@@ -143,6 +154,7 @@ struct OlsSummary(T, Allocation allocation = Allocation.gc, bool callerOwned = f
     private void capture(M)(scope ref const M fit) scope
     {
         n = fit.observations;
+        numericalRank = fit.rank;
         intercept = fit.hasIntercept;
         error = fit.residualStandardError;
         r2 = fit.rSquared;
@@ -178,7 +190,7 @@ struct FormattedOlsSummary(S)
 // the original coefficients. A fit already stores at least 4*k values.
 private RegressionStatus collect(M, T)(scope ref const M fit, scope T[] block)
 {
-    const k = fit.rank;
+    const k = fit.coefficientCount;
     auto status = coefficientsInto!(Measure.report)(fit, block[k .. $], block[0 .. k]);
     if (status == RegressionStatus.success) block[0 .. k] = fit.values.lightScope.field[0 .. k];
     return status;
@@ -230,7 +242,7 @@ auto tryMakeSummary(M, A)(scope auto ref const M fit, auto ref A allocator) if (
 void disposeSummary(A, T)(auto ref A allocator, ref OlsSummary!(T, Allocation.custom) report)
 {
     import std.experimental.allocator: dispose;
-    if (!report.rank) return;
+    if (!report.coefficientCount) return;
     allocator.dispose(report.values.field);
     report = typeof(report).init;
 }
@@ -242,10 +254,10 @@ private auto allocateSummary(Allocation policy, M, A)(scope ref const M model, r
     alias Result = RegressionResult!Summary;
     // The allocator may replace the caller's RC fit.
     scope auto fit = model;
-    if (!fit.rank) return Result(RegressionStatus.uninitialized);
+    if (!fit.coefficientCount) return Result(RegressionStatus.uninitialized);
     Summary report;
     auto status = RegressionStatus.success;
-    report.values = regressionBuffer!(policy, T)(allocator, 4*fit.rank,
+    report.values = regressionBuffer!(policy, T)(allocator, 4*fit.coefficientCount,
         RegressionStatus.insufficientStorage, status);
     if (status != RegressionStatus.success) return Result(status);
     static if (policy == Allocation.custom) bool transferred;
@@ -264,7 +276,7 @@ private auto allocateSummary(Allocation policy, M, A)(scope ref const M model, r
 }
 
 /++
-Compute a summary using caller storage. For k = fit.rank, supply exactly
+Compute a summary using caller storage. For k = fit.coefficientCount, supply exactly
 4*k output elements and at least 4*k scratch elements. The used buffers
 must be disjoint from each other and the fit. Only scratch may change
 on failure. Successful reuse of the output invalidates any previous
@@ -283,8 +295,8 @@ auto trySummaryWithWorkspace(M, T)(scope auto ref const M fit,
     import mir.ndslice.slice: sliced;
     alias Summary = OlsSummary!(T, Allocation.gc, true);
     alias Result = RegressionResult!Summary;
-    if (!fit.rank) return Result(RegressionStatus.uninitialized);
-    const count = 4*fit.rank;
+    if (!fit.coefficientCount) return Result(RegressionStatus.uninitialized);
+    const count = 4*fit.coefficientCount;
     if (output.length != count) return Result(RegressionStatus.invalidStorage);
     if (work.length < count) return Result(RegressionStatus.insufficientWorkspace);
     auto block = work[0 .. count];
@@ -299,6 +311,28 @@ auto trySummaryWithWorkspace(M, T)(scope auto ref const M fit,
     return Result(status, report);
 }
 
+/// Aliased rows remain in the original order and display as NA.
+version(mir_stat_test_regression)
+unittest
+{
+    import mir.stat.regression;
+    import mir.format: text;
+    import std.algorithm: canFind;
+    import std.math: isNaN;
+    double[3] x = [0, 0, 0], y = [2, 1, 6];
+    auto report = ols(x[], y[]).summary;
+    assert(report.rankDeficient && report.rank == 1 && report.coefficientCount == 2);
+    assert(!report.isAliased(0) && report.isAliased(1));
+    assert(isNaN(report.coefficients[1]) && isNaN(report.standardErrors[1]));
+    assert(isNaN(report.tStatistics[1]) && isNaN(report.pValues[1]));
+    auto printed = text(report.formatted(["redundant"]));
+    assert(printed.canFind("Rank  1 of 2    Aliased coefficients  1"));
+    assert(printed.canFind("redundant") && printed.canFind("NA"));
+    auto emptyDesign = ols!"~ . - 1"(x[], y[]).summary;
+    assert(emptyDesign.rank == 0 && emptyDesign.isAliased(0));
+    assert(text(emptyDesign).canFind("Rank  0 of 1"));
+}
+
 /// Compute all coefficient statistics from a compact fit.
 version(mir_stat_test_regression)
 @safe pure unittest
@@ -308,7 +342,7 @@ version(mir_stat_test_regression)
     double[3] x = [-1, 0, 1], y = [2, 1, 6];
     auto fit = ols!(OlsStorage.compact)(x[], y[]);
     auto report = fit.summary;
-    assert(report.observations == 3 && report.rank == 2);
+    assert(report.observations == 3 && report.rank == 2 && report.coefficientCount == 2);
     assert(report.hasIntercept && report.predictors == 1);
     assert(report.residualDegreesOfFreedom == 1);
     assert(fabs(report.coefficients[1] - 2) < 1e-14);
@@ -459,7 +493,7 @@ version(mir_stat_test_regression)
     allocator.enabled = true;
     allocator.callback = () { fit = typeof(fit).init; };
     auto custom = fit.makeSummary(allocator);
-    assert(!fit.rank && allocator.live == 8 * double.sizeof);
+    assert(!fit.coefficientCount && allocator.live == 8 * double.sizeof);
     assert(custom.coefficients == expected.coefficients && custom.fTest == expected.fTest);
     assert(custom.pValues == expected.pValues);
     disposeSummary(allocator, custom);
@@ -467,6 +501,11 @@ version(mir_stat_test_regression)
     disposeSummary(allocator, custom);
     static assert(!__traits(compiles, disposeSummary(allocator, expected)));
     allocator.callback = null;
+    double[3] zeros = 0;
+    auto rankZero = ols!(Intercept.exclude)(zeros[], y[]).makeSummary(allocator);
+    assert(!rankZero.rank && rankZero.coefficientCount == 1 && allocator.live);
+    disposeSummary(allocator, rankZero);
+    assert(!allocator.live && !rankZero.coefficientCount);
 
     double[6] a = [1, 0, 0, 1, ldexp(1.0, -1070), 0];
     double[3] b = [0, 0, ldexp(1.0, -600)];

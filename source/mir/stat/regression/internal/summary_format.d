@@ -215,7 +215,7 @@ private void count(W)(ref W writer, size_t value)
 package(mir.stat.regression) void writeSummary(W, S)(ref W writer, scope const S report,
     scope const(string)[] names, SummaryFormat options)
 {
-    if (!report.rank)
+    if (!report.coefficientCount)
     {
         put(writer, "Uninitialized OLS summary");
         return;
@@ -226,6 +226,15 @@ package(mir.stat.regression) void writeSummary(W, S)(ref W writer, scope const S
     count(writer, report.observations);
     put(writer, "    Residual df  ");
     count(writer, report.residualDegreesOfFreedom);
+    if (report.rankDeficient)
+    {
+        put(writer, "\nRank  ");
+        count(writer, report.rank);
+        put(writer, " of ");
+        count(writer, report.coefficientCount);
+        put(writer, "    Aliased coefficients  ");
+        count(writer, report.coefficientCount - report.rank);
+    }
     put(writer, "\n\n");
     coefficientTable(writer, report.values.lightScope.field, report.hasIntercept, names, options);
     scalar(writer, "\n\nResidual standard error  ", report.residualStandardError, options);

@@ -201,6 +201,7 @@ struct FitState(T, bool vectors, bool keepData)
     enum full = keepData;
     enum retainVectors = vectors;
     FitLayout layout;
+    size_t rank;
     bool hasIntercept;
     T responseOrigin;
     T responseUnit;
@@ -221,7 +222,7 @@ struct FitState(T, bool vectors, bool keepData)
 
     bool finish(bool intercept, Factor)(scope ref Factor factor, scope T[] work,
         scope T[] result, scope T[] rhs, scope T[] origins, scope T[] units,
-        scope T[] normalized, T origin, T unit)
+        scope T[] normalized, T origin, T unit, size_t active)
     {
         import mir.ndslice.slice: sliced;
         import mir.stat.internal.linearAlgebra.qr: tryQrApplyInPlace;
@@ -229,17 +230,18 @@ struct FitState(T, bool vectors, bool keepData)
         const k = layout.dims.coefficients;
         const start = layout.dims.workspace;
         auto projected = work[start .. start + (vectors ? n : k)];
+        rank = active;
         hasIntercept = intercept;
         responseOrigin = origin;
         responseUnit = unit;
         // The fixed first column is the constant direction. Omit its
         // projection for centered TSS. With no constant use all coordinates.
-        explained = OlsNorm!T.from(projected[size_t(intercept) .. k], unit);
-        residual = OlsNorm!T.from(rhs[k .. $], unit);
+        explained = OlsNorm!T.from(projected[size_t(intercept) .. rank], unit);
+        residual = OlsNorm!T.from(rhs[rank .. $], unit);
         static if (vectors)
         {
-            rhs[0 .. k] = 0;
-            if (n == k)
+            rhs[0 .. rank] = 0;
+            if (n == rank)
             {
                 // The projection is the identity. Reapplying Q could lose
                 // small responses even though every residual is zero.
@@ -248,9 +250,12 @@ struct FitState(T, bool vectors, bool keepData)
             }
             else
             {
-                projected[k .. $] = 0;
-                if (!tryQrApplyInPlace!false(factor, rhs.sliced) ||
-                    !tryQrApplyInPlace!false(factor, projected.sliced))
+                // Undo just the reflectors used in the solve. Preserve the
+                // complete factor below for subsequent estimability checks.
+                projected[rank .. $] = 0;
+                auto leading = factor.leading(rank);
+                if (!tryQrApplyInPlace!false(leading, rhs.sliced) ||
+                    !tryQrApplyInPlace!false(leading, projected.sliced))
                     return false;
                 foreach (i; 0 .. n)
                 {

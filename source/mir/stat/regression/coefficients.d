@@ -15,6 +15,15 @@ import mir.stat.regression.errors: RegressionStatus, RegressionResult;
 import mir.stat.regression.internal.formula: OlsSpec;
 import mir.stat.regression.internal.ols: compatibleOls, OlsDimensions, validate, solve;
 
+/// How estimation handles dependent columns after pivoted QR.
+enum RankPolicy
+{
+    /// Estimate the independent subset and report excluded entries as NaN.
+    allowAliased,
+    /// Fail with RegressionStatus.rankDeficient unless every column is independent.
+    requireFull
+}
+
 /// Whether to fit a constant term. No attempt is made to detect a constant predictor.
 enum Intercept
 {
@@ -35,6 +44,9 @@ Params:
         omit it, and `"~ 1"` fits only a constant. The dot denotes all
         supplied predictors. Spaces are optional. The response is always
         supplied separately. No other formula terms are supported.
+    rankPolicy = Require full rank by default. With `RankPolicy.allowAliased`,
+        report NaN for columns excluded by the pivoted solve. The policy
+        can also replace the first template argument for a default intercept.
     x = Real matrix with predictors in rows and observations in columns.
         A vector supplies a single predictor. A zero-row matrix fits a
         constant alone. A rectangular `byDim` or `alongDim` selection
@@ -49,9 +61,9 @@ Params:
         A positive tolerance must remain positive and below one in the
         input precision.
 
-The design must have full column rank and at least as many observations
-as coefficients. With a constant, tightly clustered values of the same
-sign are shifted to reduce loss of precision. Predictors are scaled by
+The design must have at least as many observations as coefficients.
+With a constant, tightly clustered values of the same sign are shifted
+to reduce loss of precision. Predictors are scaled by
 powers of two before pivoting. Rank is estimated on this transformed design
 using the reciprocal condition of leading triangular blocks.
 
@@ -63,11 +75,12 @@ Throws: `RegressionException` for invalid input, deficient rank or numerical
     rounds to zero in its original units.
     Exceptions from computed inputs propagate.
 +/
-auto ordinaryLeastSquaresCoefficients(alias intercept = Intercept.include, X, Y)(
+auto ordinaryLeastSquaresCoefficients(alias intercept = Intercept.include,
+    RankPolicy rankPolicy = RankPolicy.requireFull, X, Y)(
     scope auto ref X x, scope auto ref Y y, real tolerance = -1)
-    if (OlsSpec!intercept.valid && compatibleOls!(X, Y))
+    if (OlsSpec!(intercept, rankPolicy).valid && compatibleOls!(X, Y))
 {
-    return tryOrdinaryLeastSquaresCoefficients!intercept(x, y, tolerance).orThrow();
+    return tryOrdinaryLeastSquaresCoefficients!(intercept, rankPolicy)(x, y, tolerance).orThrow();
 }
 
 /// Short name for ordinaryLeastSquaresCoefficients.
@@ -78,12 +91,13 @@ Checked counterpart to `ordinaryLeastSquaresCoefficients`. On failure
 `status` describes the error and `value` is an empty slice. Exceptions
 from input evaluation and allocation failures propagate.
 +/
-auto tryOrdinaryLeastSquaresCoefficients(alias intercept = Intercept.include, X, Y)(
+auto tryOrdinaryLeastSquaresCoefficients(alias intercept = Intercept.include,
+    RankPolicy rankPolicy = RankPolicy.requireFull, X, Y)(
     scope auto ref X x, scope auto ref Y y, real tolerance = -1)
-    if (OlsSpec!intercept.valid && compatibleOls!(X, Y))
+    if (OlsSpec!(intercept, rankPolicy).valid && compatibleOls!(X, Y))
 {
     int unused;
-    return estimate!(Allocation.gc, intercept)(unused, x, y, tolerance);
+    return estimate!(Allocation.gc, intercept, rankPolicy)(unused, x, y, tolerance);
 }
 
 /// Short name for tryOrdinaryLeastSquaresCoefficients.
@@ -95,23 +109,25 @@ Inputs and rank handling match `ordinaryLeastSquaresCoefficients`. Copies
 of the returned slice share the coefficients. Keep an owning copy alive
 while using any borrowed views.
 +/
-auto rcOrdinaryLeastSquaresCoefficients(alias intercept = Intercept.include, X, Y)(
+auto rcOrdinaryLeastSquaresCoefficients(alias intercept = Intercept.include,
+    RankPolicy rankPolicy = RankPolicy.requireFull, X, Y)(
     scope auto ref X x, scope auto ref Y y, real tolerance = -1)
-    if (OlsSpec!intercept.valid && compatibleOls!(X, Y))
+    if (OlsSpec!(intercept, rankPolicy).valid && compatibleOls!(X, Y))
 {
-    return tryRcOrdinaryLeastSquaresCoefficients!intercept(x, y, tolerance).orThrow();
+    return tryRcOrdinaryLeastSquaresCoefficients!(intercept, rankPolicy)(x, y, tolerance).orThrow();
 }
 
 /// Short name for rcOrdinaryLeastSquaresCoefficients.
 alias rcOlsCoefficients = rcOrdinaryLeastSquaresCoefficients;
 
 /// Checked reference-counted estimation. On failure the result slice is empty.
-auto tryRcOrdinaryLeastSquaresCoefficients(alias intercept = Intercept.include, X, Y)(
+auto tryRcOrdinaryLeastSquaresCoefficients(alias intercept = Intercept.include,
+    RankPolicy rankPolicy = RankPolicy.requireFull, X, Y)(
     scope auto ref X x, scope auto ref Y y, real tolerance = -1)
-    if (OlsSpec!intercept.valid && compatibleOls!(X, Y))
+    if (OlsSpec!(intercept, rankPolicy).valid && compatibleOls!(X, Y))
 {
     int unused;
-    return estimate!(Allocation.rc, intercept)(unused, x, y, tolerance);
+    return estimate!(Allocation.rc, intercept, rankPolicy)(unused, x, y, tolerance);
 }
 
 /// Short name for tryRcOrdinaryLeastSquaresCoefficients.
@@ -124,11 +140,12 @@ Release the returned slice's entire `field` once with the same allocator
 after the last use of all copies. Keep the allocator and its backing storage
 alive until then.
 +/
-auto makeOrdinaryLeastSquaresCoefficients(alias intercept = Intercept.include, A, X, Y)(
+auto makeOrdinaryLeastSquaresCoefficients(alias intercept = Intercept.include,
+    RankPolicy rankPolicy = RankPolicy.requireFull, A, X, Y)(
     auto ref A allocator, scope auto ref X x, scope auto ref Y y, real tolerance = -1)
-    if (OlsSpec!intercept.valid && compatibleOls!(X, Y))
+    if (OlsSpec!(intercept, rankPolicy).valid && compatibleOls!(X, Y))
 {
-    return tryMakeOrdinaryLeastSquaresCoefficients!intercept(allocator, x, y, tolerance).orThrow();
+    return tryMakeOrdinaryLeastSquaresCoefficients!(intercept, rankPolicy)(allocator, x, y, tolerance).orThrow();
 }
 
 /// Short name for makeOrdinaryLeastSquaresCoefficients.
@@ -145,11 +162,12 @@ and `insufficientWorkspace` respectively. Oversized or misaligned blocks
 report `invalidStorage`. The conversion of raw storage to a typed slice
 requires system code.
 +/
-auto tryMakeOrdinaryLeastSquaresCoefficients(alias intercept = Intercept.include, A, X, Y)(
+auto tryMakeOrdinaryLeastSquaresCoefficients(alias intercept = Intercept.include,
+    RankPolicy rankPolicy = RankPolicy.requireFull, A, X, Y)(
     auto ref A allocator, scope auto ref X x, scope auto ref Y y, real tolerance = -1)
-    if (OlsSpec!intercept.valid && compatibleOls!(X, Y))
+    if (OlsSpec!(intercept, rankPolicy).valid && compatibleOls!(X, Y))
 {
-    return estimate!(Allocation.custom, intercept)(allocator, x, y, tolerance);
+    return estimate!(Allocation.custom, intercept, rankPolicy)(allocator, x, y, tolerance);
 }
 
 /// Short name for tryMakeOrdinaryLeastSquaresCoefficients.
@@ -180,7 +198,7 @@ package auto regressionBuffer(Allocation policy, T, A)(ref A allocator,
     }
 }
 
-private auto estimate(Allocation policy, alias intercept, A, X, Y)(
+private auto estimate(Allocation policy, alias intercept, RankPolicy rankPolicy, A, X, Y)(
     ref A allocator, scope ref X x, scope ref Y y, real tolerance)
 {
     import mir.stat.internal.linearAlgebra.allocation: AllocatedSlice;
@@ -190,7 +208,8 @@ private auto estimate(Allocation policy, alias intercept, A, X, Y)(
 
     alias T = Element!Y;
     alias Result = RegressionResult!(AllocatedSlice!(policy, T, 1));
-    enum constant = OlsSpec!intercept.constant;
+    alias Spec = OlsSpec!(intercept, rankPolicy);
+    enum constant = Spec.constant;
     OlsDimensions dims;
     T threshold;
     // Keep both descriptors (and any slice owners) stable across lazy
@@ -198,7 +217,7 @@ private auto estimate(Allocation policy, alias intercept, A, X, Y)(
     static if (isObservationSelection!X) auto predictors = observationColumns(x);
     else auto predictors = x.toSlice;
     auto response = y.toSlice;
-    auto status = validate!(constant, OlsSpec!intercept.only)(predictors, response, tolerance, dims, threshold);
+    auto status = validate!(constant, Spec.only)(predictors, response, tolerance, dims, threshold);
     if (status != RegressionStatus.success) return Result(status);
 
     // Keep the result below both temporary allocations on a stack allocator.
@@ -223,10 +242,51 @@ private auto estimate(Allocation policy, alias intercept, A, X, Y)(
         if (status != RegressionStatus.success) return Result(status);
     }
     status = solve!constant(predictors, response, dims, threshold,
-        beta.lightScope.field, work.lightScope.field, order.lightScope.field);
+        beta.lightScope.field, work.lightScope.field, order.lightScope.field,
+        Spec.allowAliased);
     if (status != RegressionStatus.success) return Result(status);
     static if (policy == Allocation.custom) transferred = true;
     return Result(status, beta);
+}
+
+/// Keep the intercept and exclude a redundant constant predictor.
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import std.math: fabs, isNaN;
+    double[3] x = [2, 2, 2], y = [1, 2, 3];
+    auto beta = olsCoefficients!(RankPolicy.allowAliased)(x[], y[]);
+    assert(fabs(beta[0] - 2) < 1e-14 && isNaN(beta[1]));
+    static assert(!__traits(compiles, olsCoefficients!(cast(RankPolicy) 99)(x[], y[])));
+}
+
+version(mir_stat_test_regression)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+    import std.math: fabs, isNaN;
+    enum allow = RankPolicy.allowAliased;
+    double[10] data = [1, 2, 3, 4, 5, 3, 6, 9, 12, 15];
+    double[5] y = [2, 5, 5, 8, 9];
+    double[olsCoefficientsWorkspaceSize!(double, "~ .", allow)(2, 5)] work;
+    double[3] beta;
+    size_t[3] order;
+    auto x = data[].sliced(2, 5);
+    auto status = tryOlsCoefficientsWithWorkspace!("~ .", allow)(x, y[], beta[], work[], order[]);
+    assert(status == RegressionStatus.success && isNaN(beta[1]));
+    assert(fabs(beta[0] - 0.7) < 1e-13 && fabs(beta[2] - 1.7 / 3) < 1e-14);
+    // The reduced Q' y overflows before back substitution. Leave
+    // the caller's coefficients untouched even when aliases are allowed.
+    double[6] duplicate = [1, 1, 0, 1, 1, 0];
+    double[3] huge = [double.max, double.max, double.min_normal];
+    beta[] = 42;
+    status = tryOlsCoefficientsWithWorkspace!(Intercept.exclude, allow)(
+        duplicate[].sliced(2, 3), huge[], beta[0 .. 2], work[], order[]);
+    assert(status == RegressionStatus.numericalFailure && beta[0] == 42 && beta[1] == 42);
+    data[] = 0;
+    status = tryOlsCoefficientsWithWorkspace!(Intercept.exclude, allow)(
+        x, y[], beta[0 .. 2], work[], order[]);
+    assert(status == RegressionStatus.success && isNaN(beta[0]) && isNaN(beta[1]));
 }
 
 /// Release a custom allocation after reading the coefficients.
@@ -424,11 +484,12 @@ Pass the predictor count before adding any intercept, then the observation
 count. The separate permutation buffer needs one `size_t` per coefficient.
 Throws: `RegressionException` for invalid or unrepresentable dimensions.
 +/
-size_t ordinaryLeastSquaresCoefficientsWorkspaceSize(T, alias intercept = Intercept.include)(
+size_t ordinaryLeastSquaresCoefficientsWorkspaceSize(T, alias intercept = Intercept.include,
+    RankPolicy rankPolicy = RankPolicy.requireFull)(
     size_t predictors, size_t observations)
-    if (OlsSpec!intercept.valid && (is(T == float) || is(T == double) || is(T == real)))
+    if (OlsSpec!(intercept, rankPolicy).valid && (is(T == float) || is(T == double) || is(T == real)))
 {
-    return tryOrdinaryLeastSquaresCoefficientsWorkspaceSize!(T, intercept)(
+    return tryOrdinaryLeastSquaresCoefficientsWorkspaceSize!(T, intercept, rankPolicy)(
         predictors, observations).orThrow();
 }
 
@@ -437,14 +498,15 @@ alias olsCoefficientsWorkspaceSize = ordinaryLeastSquaresCoefficientsWorkspaceSi
 
 /// Checked sizing query. The returned size is zero on failure.
 RegressionResult!size_t tryOrdinaryLeastSquaresCoefficientsWorkspaceSize(T,
-    alias intercept = Intercept.include)(size_t predictors, size_t observations)
+    alias intercept = Intercept.include,
+    RankPolicy rankPolicy = RankPolicy.requireFull)(size_t predictors, size_t observations)
     @safe pure nothrow @nogc
-    if (OlsSpec!intercept.valid && (is(T == float) || is(T == double) || is(T == real)))
+    if (OlsSpec!(intercept, rankPolicy).valid && (is(T == float) || is(T == double) || is(T == real)))
 {
     import mir.stat.regression.internal.ols: dimensions;
     OlsDimensions dims;
-    auto status = dimensions!(OlsSpec!intercept.constant, T)(
-        OlsSpec!intercept.only ? 0 : predictors, observations, observations, dims);
+    auto status = dimensions!(OlsSpec!(intercept, rankPolicy).constant, T)(
+        OlsSpec!(intercept, rankPolicy).only ? 0 : predictors, observations, observations, dims);
     return RegressionResult!size_t(status, dims.workspace);
 }
 
@@ -457,6 +519,7 @@ and coefficient order match `ordinaryLeastSquaresCoefficients`.
 
 Params:
     intercept = Whether to include a constant term.
+    rankPolicy = As for `ordinaryLeastSquaresCoefficients`.
     x = Predictor matrix or single predictor vector.
     y = Response vector.
     output = Writable array with exactly one element per coefficient.
@@ -473,12 +536,13 @@ Output is written only on success. After validation the scratch contents
 are unspecified, including on failure. No storage is retained.
 Throws: `RegressionException` for regression errors. Input exceptions propagate.
 +/
-void ordinaryLeastSquaresCoefficientsWithWorkspace(alias intercept = Intercept.include, X, Y, T)(
+void ordinaryLeastSquaresCoefficientsWithWorkspace(alias intercept = Intercept.include,
+    RankPolicy rankPolicy = RankPolicy.requireFull, X, Y, T)(
     scope auto ref X x, scope auto ref Y y, scope T[] output,
     scope T[] work, scope size_t[] order, real tolerance = -1)
-    if (OlsSpec!intercept.valid && compatibleOls!(X, Y) && is(T == Element!Y))
+    if (OlsSpec!(intercept, rankPolicy).valid && compatibleOls!(X, Y) && is(T == Element!Y))
 {
-    tryOrdinaryLeastSquaresCoefficientsWithWorkspace!intercept(
+    tryOrdinaryLeastSquaresCoefficientsWithWorkspace!(intercept, rankPolicy)(
         x, y, output, work, order, tolerance).orThrow();
 }
 
@@ -492,24 +556,27 @@ External BLAS libraries may allocate internally. User-defined input
 conversions and iterators may allocate or throw.
 +/
 RegressionStatus tryOrdinaryLeastSquaresCoefficientsWithWorkspace(
-    alias intercept = Intercept.include, X, Y, T)(
+    alias intercept = Intercept.include,
+    RankPolicy rankPolicy = RankPolicy.requireFull, X, Y, T)(
     scope auto ref X x, scope auto ref Y y, scope T[] output,
     scope T[] work, scope size_t[] order, real tolerance = -1)
-    if (OlsSpec!intercept.valid && compatibleOls!(X, Y) && is(T == Element!Y))
+    if (OlsSpec!(intercept, rankPolicy).valid && compatibleOls!(X, Y) && is(T == Element!Y))
 {
     import mir.ndslice.slice: toSlice;
     import mir.stat.regression.internal.ols: validateStorage;
-    enum constant = OlsSpec!intercept.constant;
+    alias Spec = OlsSpec!(intercept, rankPolicy);
+    enum constant = Spec.constant;
     static if (isObservationSelection!X) auto predictors = observationColumns(x);
     else auto predictors = x.toSlice;
     auto response = y.toSlice;
     OlsDimensions dims;
     T threshold;
-    auto status = validate!(constant, OlsSpec!intercept.only)(predictors, response, tolerance, dims, threshold);
+    auto status = validate!(constant, Spec.only)(predictors, response, tolerance, dims, threshold);
     if (status != RegressionStatus.success) return status;
     status = validateStorage(predictors, response, dims, output, work, order);
     if (status != RegressionStatus.success) return status;
-    return solve!constant(predictors, response, dims, threshold, output, work, order);
+    return solve!constant(predictors, response, dims, threshold, output, work, order,
+        Spec.allowAliased);
 }
 
 /// Short name for tryOrdinaryLeastSquaresCoefficientsWithWorkspace.

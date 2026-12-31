@@ -29,14 +29,14 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
     auto size = tryOlsCoefficientsWorkspaceSize!double(p, n);
     enforce(size.status == RegressionStatus.success, "Invalid OLS dimensions including intercept");
     auto labels = algebraAlgorithms("ols");
-    bool[16] enabled;
+    bool[18] enabled;
     foreach (i, label; labels) enabled[i] = !selected.length || selected.canFind(label);
     const k = p + 1;
     if (n == k)
     {
-        enforce(!selected.length || !enabled[10 .. $].canFind(true),
+        enforce(!selected.length || !enabled[10 .. 16].canFind(true),
             "OLS inference requires at least one residual degree of freedom");
-        enabled[10 .. $] = false;
+        enabled[10 .. 16] = false;
     }
     const active = enabled[].count(true);
     static if (transpose) auto x = uninitSlice!double(n, p).universal.transposed;
@@ -50,13 +50,25 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
     typeof(olsCoefficients(x, y)) allocated;
     typeof(rcOlsCoefficients(x, y)) owned;
     const(double)[] estimates;
-    const sizes = enabled[8] ? olsWorkspaceSize!double(p, n) : OlsWorkspaceSize.init;
+    const sizes = enabled[8] || enabled[16] ? olsWorkspaceSize!double(p, n) : OlsWorkspaceSize.init;
     auto retained = new double[sizes.result];
     auto fitWork = new double[sizes.work];
     auto pivots = new size_t[sizes.order];
     OlsFit!(double, OlsStorage.compact) trained;
     auto predictions = new double[enabled[9] ? n : 0];
     auto predictionWork = new double[predictions.length];
+    // Omit the last slope from the response and replace its predictor
+    // with a duplicate. Prepare this separate input only when requested.
+    const deficient = enabled[16] || enabled[17];
+    static if (transpose)
+        auto dependent = uninitSlice!double(deficient ? n : 0, p).universal.transposed;
+    else auto dependent = uninitSlice!double(deficient ? p : 0, n);
+    auto target = uninitSlice!double(deficient ? n : 0);
+    typeof(trained) reduced;
+    auto projected = new double[enabled[17] ? n : 0];
+    auto projectionWork = new double[enabled[17] ? n + 2*k : 0];
+    const(double)[] fittedResponse;
+    size_t retainedRank;
     // Keep a separate noisy training response for the inference cases.
     typeof(trained) noisyFit;
     auto errors = new double[enabled[10] ? k : 0];
@@ -90,18 +102,32 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
             x[j, i] = normal(rng);
             y[i] += x[j, i] / (j + 1);
         }
+        if (deficient)
+        {
+            foreach (j; 0 .. p - 1) dependent[j][] = x[j];
+            foreach (i; 0 .. n)
+            {
+                dependent[p-1, i] = p > 1 ? x[0, i] : 1;
+                target[i] = y[i] - x[p-1, i] / p;
+            }
+            if (enabled[17] && !reduced.coefficientCount)
+            {
+                reduced = ols!(OlsStorage.compact)(dependent, target);
+                enforce(reduced.rank == p, "Expected one aliased coefficient");
+            }
+        }
         // All samples use the same coefficients. Train just once, outside
         // the timer, then predict on subsequent independently drawn rows.
         if (enabled[9] && !trained.rank)
             trained = ols!(OlsStorage.compact)(x, y);
-        if (!noisyFit.rank && enabled[10 .. $].canFind(true))
+        if (!noisyFit.rank && enabled[10 .. 16].canFind(true))
         {
             auto noisy = y.field.dup;
             foreach (i, ref v; noisy) v += i % 2 ? 0.25 : -0.25;
             noisyFit = ols!(OlsStorage.compact)(x, noisy);
             if (enabled[10]) referenceErrors = noisyFit.standardErrors.field;
             if (enabled[11]) referenceCovariance = noisyFit.covarianceMatrix.field;
-            if (enabled[13 .. $].canFind(true)) referenceReport = noisyFit.summary;
+            if (enabled[13 .. 16].canFind(true)) referenceReport = noisyFit.summary;
             if (enabled[15])
             {
                 import std.format: format;
@@ -141,6 +167,18 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
         auto model = olsWithWorkspace(x, y, retained, fitWork, pivots);
         estimates = model.coefficients.field;
         return estimates[0];
+    }
+    double aliasedFit()
+    {
+        auto model = olsWithWorkspace(dependent, target, retained, fitWork, pivots);
+        retainedRank = model.rank;
+        fittedResponse = model.fittedValues.field;
+        return model.coefficients[0];
+    }
+    double aliasedPredict()
+    {
+        reduced.predictWithWorkspace(dependent, projected, projectionWork);
+        return projected[0];
     }
     double predict()
     {
@@ -188,6 +226,15 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
         if (index == 0)
         {
             enforce(copied == x && copiedY == y, "OLS copy failed");
+            return;
+        }
+        if (index == 16 || index == 17)
+        {
+            if (index == 16)
+                enforce(retainedRank == p && fabs(value - 0.5) <= 1e-9 * k, "Incorrect deficient OLS fit");
+            auto actual = index == 16 ? fittedResponse : projected;
+            foreach (i, v; actual)
+                enforce(fabs(v - target[i]) <= 1e-9 * k, "Incorrect deficient OLS response");
             return;
         }
         if (index == 9)
@@ -248,7 +295,8 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
 
     alias functions = AliasSeq!(copy, workspace, gc, rc, custom, fitted!(OlsStorage.compact),
         fitted!(OlsStorage.standard), fitted!(OlsStorage.comprehensive), fitWorkspace, predict,
-        coefficientErrors, coefficientCovariance, predictionBounds, summarized, individual, formatSummary);
+        coefficientErrors, coefficientCovariance, predictionBounds, summarized, individual, formatSummary,
+        aliasedFit, aliasedPredict);
     static assert(functions.length == enabled.length);
     const id = "ols_" ~ n.to!string ~ (transpose ? "_transposed" : "_rowMajor");
     Result[] results;
@@ -277,7 +325,7 @@ unittest
         assertThrown!Exception(runAlgebra("ols", 1, 3, 5489, [], 1, 0, false, n));
     auto a = runAlgebra("ols", 2, 3, 5489, [], 5, 1, false, 8);
     auto b = runAlgebra("ols", 2, 3, 5489, [], 5, 1, true, 8);
-    assert(a.length == 80 && b.length == 80);
+    assert(a.length == 90 && b.length == 90);
     foreach (i, row; a) assert(row.value == b[i].value);
     auto limited = runAlgebra("ols", 3, 3, 5489, ["fitWorkspace", "predict"], 2, 1, false, 8);
     assert(limited.length == 4);
@@ -286,6 +334,8 @@ unittest
     auto reports = runAlgebra("ols", 2, 3, 5489, ["summary", "individual", "formatSummary"], 1, 0, false, 8);
     assert(reports.length == 3 && reports[0].value == reports[1].value && reports[2].value > 100);
     auto saturated = runAlgebra("ols", 1, 3, 5489, [], 1, 0, false, 4);
-    assert(saturated.length == 10);
+    assert(saturated.length == 12);
+    foreach (name; ["aliasedFit", "aliasedPredict"])
+        assert(runAlgebra("ols", 2, 1, 5489, [name], 2, 0, true, 3).length == 2);
     assertThrown!Exception(runAlgebra("ols", 1, 3, 5489, ["standardErrors"], 1, 0, false, 4));
 }

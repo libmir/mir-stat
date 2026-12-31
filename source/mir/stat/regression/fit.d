@@ -11,7 +11,7 @@ version(mir_stat_test_blas) version = mir_stat_test_regression;
 import mir.stat.internal.linearAlgebra.allocation: Allocation, AllocatedSlice;
 import mir.stat.internal.linearAlgebra.types: Element, isObservationSelection, observationColumns;
 import mir.stat.regression.errors: RegressionStatus, RegressionResult;
-import mir.stat.regression.coefficients: Intercept, regressionBuffer;
+import mir.stat.regression.coefficients: Intercept, RankPolicy, regressionBuffer;
 import mir.stat.regression.internal.formula: OlsSpec;
 import mir.stat.regression.internal.ols: compatibleOls, OlsDimensions, validate, validateBuffers, solve;
 import mir.stat.regression.internal.fit: FitState, layout;
@@ -27,25 +27,26 @@ enum OlsStorage
     comprehensive
 }
 
-private template Options(alias spec, OlsStorage storage)
+private template Options(alias spec, OlsStorage storage, RankPolicy rankPolicy)
 {
     import std.traits: Unqual;
     static if (is(typeof(spec)) && is(Unqual!(typeof(spec)) == OlsStorage))
     {
-        alias formula = OlsSpec!(Intercept.include);
+        alias formula = OlsSpec!(Intercept.include, rankPolicy, RankPolicy.allowAliased);
         enum policy = spec;
-        enum valid = storage == OlsStorage.standard && policy >= OlsStorage.min && policy <= OlsStorage.max;
+        enum valid = formula.valid && storage == OlsStorage.standard &&
+            policy >= OlsStorage.min && policy <= OlsStorage.max;
     }
     else
     {
-        alias formula = OlsSpec!spec;
+        alias formula = OlsSpec!(spec, rankPolicy, RankPolicy.allowAliased);
         enum policy = storage;
         enum valid = formula.valid && storage >= OlsStorage.min && storage <= OlsStorage.max;
     }
 }
 
 /++
-A full-rank ordinary least squares fit. Read-only slices share the model's
+An ordinary least squares fit. Read-only slices share the model's
 storage. GC-owned fits remain valid independently of the original inputs.
 With k coefficients and n observations, compact storage uses O(k²) space,
 standard O(k² + n), and comprehensive O(nk + k²). No dense Q is formed.
@@ -70,15 +71,26 @@ struct OlsFit(T, OlsStorage retention = OlsStorage.standard, Allocation allocati
     /// Number of observations used for estimation.
     @property size_t observations() const { return state.layout.dims.observations; }
     /// Number of predictors, excluding the optional intercept.
-    @property size_t predictors() const { return rank - hasIntercept; }
-    /// Numerical rank. Rank-deficient designs currently fail estimation.
-    @property size_t rank() const { return state.layout.dims.coefficients; }
+    @property size_t predictors() const { return coefficientCount - hasIntercept; }
+    /// Number of original coefficients, including the optional intercept.
+    @property size_t coefficientCount() const { return state.layout.dims.coefficients; }
+    /// Numerical rank of the fitted design.
+    @property size_t rank() const { return state.rank; }
+    /// Whether pivoted QR excluded any coefficients from the solve.
+    @property bool rankDeficient() const { return rank < coefficientCount; }
+    /// Query an original coefficient index, counting the intercept first.
+    bool isAliased(size_t index) const scope
+    {
+        import std.math: isNaN;
+        assert(index < coefficientCount);
+        return isNaN(values.lightScope[0 .. coefficientCount][index]);
+    }
     /// Whether the model includes a constant.
     @property bool hasIntercept() const { return state.hasIntercept; }
     /// Observations minus numerical rank.
     @property size_t residualDegreesOfFreedom() const { return observations - rank; }
-    /// Coefficients in original units and predictor order, intercept first if present.
-    @property auto coefficients() const { return values.lightConst[0 .. rank]; }
+    /// Estimates in original order and units, intercept first if present. Aliases are NaN.
+    @property auto coefficients() const { return values.lightConst[0 .. coefficientCount]; }
     /// Original coefficient indices in QR pivot order.
     @property auto permutation() const { return order.lightConst; }
 
@@ -102,18 +114,19 @@ struct OlsFit(T, OlsStorage retention = OlsStorage.standard, Allocation allocati
 
     /// Offsets subtracted from predictors before QR, in coefficient order.
     /// The implicit intercept has offset zero and divisor one.
-    @property auto offsets() const { return values.lightConst[2*rank .. 3*rank]; }
+    @property auto offsets() const { return values.lightConst[2*coefficientCount .. 3*coefficientCount]; }
     /// Divisors applied after shifting predictors, in coefficient order.
-    @property auto divisors() const { return values.lightConst[3*rank .. 4*rank]; }
+    @property auto divisors() const { return values.lightConst[3*coefficientCount .. 4*coefficientCount]; }
 
-    /// Upper triangular R of the shifted, scaled design in pivot order.
+    /// Full upper triangular R of the transformed design in pivot order.
+    /// Its leading rank by rank block was used for the solve.
     @property auto triangularFactor() const return scope
     {
         import mir.ndslice.dynamic: transposed;
         import mir.ndslice.topology: universal;
         import mir.stat.internal.linearAlgebra.views: triangularView;
-        return triangularView(matrix(4*rank, rank, full ? observations : rank)
-            .universal.transposed[0 .. rank, 0 .. rank]);
+        return triangularView(matrix(4*coefficientCount, coefficientCount, full ? observations : coefficientCount)
+            .universal.transposed[0 .. coefficientCount, 0 .. coefficientCount]);
     }
 
     static if (vectors)
@@ -138,7 +151,7 @@ struct OlsFit(T, OlsStorage retention = OlsStorage.standard, Allocation allocati
         {
             import mir.ndslice.dynamic: transposed;
             import mir.ndslice.topology: universal;
-            return matrix(4*rank, rank, observations).universal.transposed;
+            return matrix(4*coefficientCount, coefficientCount, observations).universal.transposed;
         }
         /// One Householder weight per coefficient.
         @property auto reflectorWeights() const
@@ -163,7 +176,17 @@ struct OlsFit(T, OlsStorage retention = OlsStorage.standard, Allocation allocati
     Use the training orientation, or pass a rectangular selection of
     observations. A vector represents observations of a single predictor.
     Supply predictor rows in the original order without an intercept row.
-    Constant-only models use only the observation count.
+    Constant-only models use only the observation count. In a deficient
+    model, supply all original predictors. Points inconsistent with the
+    fitted column dependencies return NaN individually, including both
+    bounds of any interval. For example, if two predictors were identical
+    during training, they must agree at a new observation.
+
+    The check allows for rounding in each dependency. It also adds the
+    norm of the discarded part of that column of R as an absolute tolerance
+    in shifted, scaled predictor units. This accommodates the original
+    observations after numerical rank truncation. Near zero, even a large
+    relative discrepancy can fall within this absolute tolerance.
 
     Throws: RegressionException for incompatible dimensions, nonfinite
         predictors or numerical failure. Input exceptions propagate.
@@ -211,9 +234,27 @@ struct OlsFit(T, OlsStorage retention = OlsStorage.standard, Allocation allocati
         return allocatePrediction!(Allocation.custom)(allocator, x);
     }
 
+    /// Scratch length in elements for predictWithWorkspace on n new observations.
+    size_t predictWorkspaceSize(size_t n) const scope
+    {
+        return tryPredictWorkspaceSize(n).orThrow();
+    }
+
+    /// Checked sizing query. Empty predictions need no scratch.
+    RegressionResult!size_t tryPredictWorkspaceSize(size_t n) const scope @safe pure nothrow @nogc
+    {
+        alias Result = RegressionResult!size_t;
+        if (!coefficientCount) return Result(RegressionStatus.uninitialized);
+        const extra = n && rankDeficient ? 2*coefficientCount : 0;
+        if (n > size_t.max / T.sizeof - extra) return Result(RegressionStatus.invalidDimensions);
+        return Result(RegressionStatus.success, n + extra);
+    }
+
     /++
-    Predict into caller-owned storage. Supply one output and at least one
-    scratch element per new observation. Both used ranges must be disjoint
+    Predict into caller-owned storage. Supply one output per observation
+    and at least predictWorkspaceSize(n) scratch elements. Nonempty
+    predictions use n elements plus two per original coefficient when
+    rank deficient. Both used ranges must be disjoint
     from each other, the model and all inputs, including any storage hidden
     by computed inputs. The output changes only on success.
     +/
@@ -238,12 +279,14 @@ struct OlsFit(T, OlsStorage retention = OlsStorage.standard, Allocation allocati
         auto status = snapshot.predictionShape(input, n);
         if (status != RegressionStatus.success) return status;
         if (output.length != n) return RegressionStatus.invalidStorage;
-        if (work.length < n) return RegressionStatus.insufficientWorkspace;
         if (!n) return RegressionStatus.success;
+        const size = snapshot.tryPredictWorkspaceSize(n);
+        if (size.status != RegressionStatus.success) return size.status;
+        if (work.length < size.value) return RegressionStatus.insufficientWorkspace;
         status = validatePrediction(input, snapshot.values.lightScope.field, snapshot.order.lightScope.field,
-            output, work[0 .. n]);
+            output, work[0 .. size.value]);
         if (status != RegressionStatus.success) return status;
-        status = snapshot.project(input, work[0 .. n]);
+        status = snapshot.project(input, work[0 .. n], work[n .. size.value]);
         if (status == RegressionStatus.success) output[] = work[0 .. n];
         return status;
     }
@@ -260,20 +303,30 @@ struct OlsFit(T, OlsStorage retention = OlsStorage.standard, Allocation allocati
         if (status != RegressionStatus.success || !n) return Result(status);
         auto output = regressionBuffer!(policy, T)(allocator, n, RegressionStatus.insufficientStorage, status);
         if (status != RegressionStatus.success) return Result(status);
-        static if (policy == Allocation.custom) bool transferred;
-        scope(exit) static if (policy == Allocation.custom)
+        static if (policy == Allocation.custom)
         {
             import std.experimental.allocator: dispose;
-            if (!transferred) allocator.dispose(output.field);
+            bool transferred;
         }
+        scope(exit) static if (policy == Allocation.custom)
+            if (!transferred) allocator.dispose(output.field);
+        AllocatedSlice!(policy, T, 1) scratch;
+        if (snapshot.rankDeficient)
+        {
+            scratch = regressionBuffer!(policy, T)(allocator, 2*snapshot.coefficientCount,
+                RegressionStatus.insufficientWorkspace, status);
+            if (status != RegressionStatus.success) return Result(status);
+        }
+        scope(exit) static if (policy == Allocation.custom)
+            if (scratch.length) allocator.dispose(scratch.field);
         static if (policy == Allocation.custom)
         {
             import mir.stat.regression.internal.ols: validatePrediction;
             status = validatePrediction(input, snapshot.values.lightScope.field, snapshot.order.lightScope.field,
-                output.field);
+                output.field, scratch.field);
             if (status != RegressionStatus.success) return Result(status);
         }
-        status = snapshot.project(input, output.lightScope.field);
+        status = snapshot.project(input, output.lightScope.field, scratch.lightScope.field);
         if (status != RegressionStatus.success) return Result(status);
         static if (policy == Allocation.custom) transferred = true;
         return Result(status, output);
@@ -281,7 +334,7 @@ struct OlsFit(T, OlsStorage retention = OlsStorage.standard, Allocation allocati
 
     package(mir.stat.regression) RegressionStatus predictionShape(X)(scope ref X x, out size_t n) const scope
     {
-        if (!rank) return RegressionStatus.uninitialized;
+        if (!coefficientCount) return RegressionStatus.uninitialized;
         static if (X.N == 1)
         {
             n = x.length;
@@ -300,8 +353,10 @@ struct OlsFit(T, OlsStorage retention = OlsStorage.standard, Allocation allocati
     static if (is(T == float)) private alias PredictionType = double;
     else private alias PredictionType = T;
 
-    private RegressionStatus project(X)(scope ref X x, scope T[] output) const scope
+    private RegressionStatus project(X)(scope ref X x, scope T[] output, scope T[] scratch) const scope
     {
+        import mir.stat.regression.internal.inference: Measure, predictionsInto;
+        if (rankDeficient) return predictionsInto!(Measure.point)(this, x, output, scratch, 0);
         import mir.stat.regression.internal.ols: restoreScale;
         import std.math: isFinite;
         foreach (i, ref value; output)
@@ -323,7 +378,7 @@ struct OlsFit(T, OlsStorage retention = OlsStorage.standard, Allocation allocati
     {
         import mir.stat.regression.internal.fit: PredictionSum;
         import std.math: isFinite;
-        const k = rank;
+        const k = coefficientCount;
         auto data = values.lightScope.field;
         // Work around the training origin to avoid cancellation between
         // the original intercept and a large common predictor offset.
@@ -378,9 +433,18 @@ rank tolerance as `olsCoefficients`. Predictors occupy rows and observations
 occupy columns. A vector supplies one predictor. Use `byDim!0` for observations
 in rows. An intercept is included by default.
 
+By default, estimate the independent columns selected by pivoted QR.
+Report NaN for omitted coefficients, retaining original predictor order.
+The selected subset can change with scaling or column order. The number
+of observations must still be at least the original coefficient count.
+Use `ols!(RankPolicy.requireFull)` to reject deficient designs, as
+`olsCoefficients` does by default.
+
 Params:
-    spec = An Intercept option, compile-time formula or OlsStorage policy.
+    spec = An Intercept option, compile-time formula, OlsStorage or RankPolicy.
     storage = Information to retain when the first argument specifies the model.
+    rankPolicy = Allow aliases or require full rank. For example,
+        `ols!("~ . - 1", OlsStorage.compact, RankPolicy.requireFull)`.
     x = Predictor matrix, single predictor, or rectangular observation selection.
     y = Response vector with the same floating-point type as x.
     tolerance = Relative rank tolerance as for `olsCoefficients`.
@@ -389,23 +453,25 @@ Returns: A GC-owned OlsFit, independent of the inputs.
 Throws: RegressionException for validation, rank or numerical failure.
     Exceptions from input evaluation propagate.
 +/
-auto ordinaryLeastSquares(alias spec = Intercept.include, OlsStorage storage = OlsStorage.standard, X, Y)(
+auto ordinaryLeastSquares(alias spec = Intercept.include, OlsStorage storage = OlsStorage.standard,
+    RankPolicy rankPolicy = RankPolicy.allowAliased, X, Y)(
     scope auto ref X x, scope auto ref Y y, real tolerance = -1)
-    if (Options!(spec, storage).valid && compatibleOls!(X, Y))
+    if (Options!(spec, storage, rankPolicy).valid && compatibleOls!(X, Y))
 {
-    return tryOrdinaryLeastSquares!(spec, storage)(x, y, tolerance).orThrow();
+    return tryOrdinaryLeastSquares!(spec, storage, rankPolicy)(x, y, tolerance).orThrow();
 }
 
 /// Short name for ordinaryLeastSquares.
 alias ols = ordinaryLeastSquares;
 
 /// Checked fit. Inspect status before accessing the fitted value.
-auto tryOrdinaryLeastSquares(alias spec = Intercept.include, OlsStorage storage = OlsStorage.standard, X, Y)(
+auto tryOrdinaryLeastSquares(alias spec = Intercept.include, OlsStorage storage = OlsStorage.standard,
+    RankPolicy rankPolicy = RankPolicy.allowAliased, X, Y)(
     scope auto ref X x, scope auto ref Y y, real tolerance = -1)
-    if (Options!(spec, storage).valid && compatibleOls!(X, Y))
+    if (Options!(spec, storage, rankPolicy).valid && compatibleOls!(X, Y))
 {
     int unused;
-    return estimateFit!(Allocation.gc, spec, storage)(unused, x, y, tolerance);
+    return estimateFit!(Allocation.gc, spec, storage, rankPolicy)(unused, x, y, tolerance);
 }
 
 /// Short name for tryOrdinaryLeastSquares.
@@ -416,23 +482,25 @@ Reference-counted fit. Copies of the model and returned slices share
 ownership of their storage. Keep an owning copy alive when borrowing
 a pointer or a lightScope view.
 +/
-auto rcOrdinaryLeastSquares(alias spec = Intercept.include, OlsStorage storage = OlsStorage.standard, X, Y)(
+auto rcOrdinaryLeastSquares(alias spec = Intercept.include, OlsStorage storage = OlsStorage.standard,
+    RankPolicy rankPolicy = RankPolicy.allowAliased, X, Y)(
     scope auto ref X x, scope auto ref Y y, real tolerance = -1)
-    if (Options!(spec, storage).valid && compatibleOls!(X, Y))
+    if (Options!(spec, storage, rankPolicy).valid && compatibleOls!(X, Y))
 {
-    return tryRcOrdinaryLeastSquares!(spec, storage)(x, y, tolerance).orThrow();
+    return tryRcOrdinaryLeastSquares!(spec, storage, rankPolicy)(x, y, tolerance).orThrow();
 }
 
 /// Short name for rcOrdinaryLeastSquares.
 alias rcOls = rcOrdinaryLeastSquares;
 
 /// Checked reference-counted fit. Input exceptions propagate.
-auto tryRcOrdinaryLeastSquares(alias spec = Intercept.include, OlsStorage storage = OlsStorage.standard, X, Y)(
+auto tryRcOrdinaryLeastSquares(alias spec = Intercept.include, OlsStorage storage = OlsStorage.standard,
+    RankPolicy rankPolicy = RankPolicy.allowAliased, X, Y)(
     scope auto ref X x, scope auto ref Y y, real tolerance = -1)
-    if (Options!(spec, storage).valid && compatibleOls!(X, Y))
+    if (Options!(spec, storage, rankPolicy).valid && compatibleOls!(X, Y))
 {
     int unused;
-    return estimateFit!(Allocation.rc, spec, storage)(unused, x, y, tolerance);
+    return estimateFit!(Allocation.rc, spec, storage, rankPolicy)(unused, x, y, tolerance);
 }
 
 /// Short name for tryRcOrdinaryLeastSquares.
@@ -443,11 +511,12 @@ Fit with a custom allocator. Dispose exactly once with `disposeOls` after
 the last use of the model, its copies and any borrowed views. Keep the
 allocator and its backing storage alive until disposal.
 +/
-auto makeOrdinaryLeastSquares(alias spec = Intercept.include, OlsStorage storage = OlsStorage.standard, A, X, Y)(
+auto makeOrdinaryLeastSquares(alias spec = Intercept.include, OlsStorage storage = OlsStorage.standard,
+    RankPolicy rankPolicy = RankPolicy.allowAliased, A, X, Y)(
     auto ref A allocator, scope auto ref X x, scope auto ref Y y, real tolerance = -1)
-    if (Options!(spec, storage).valid && compatibleOls!(X, Y))
+    if (Options!(spec, storage, rankPolicy).valid && compatibleOls!(X, Y))
 {
-    return tryMakeOrdinaryLeastSquares!(spec, storage)(allocator, x, y, tolerance).orThrow();
+    return tryMakeOrdinaryLeastSquares!(spec, storage, rankPolicy)(allocator, x, y, tolerance).orThrow();
 }
 
 /// Short name for makeOrdinaryLeastSquares.
@@ -459,11 +528,12 @@ the requested byte sizes and support nonthrowing disposal. Allocator and
 input exceptions propagate. Scratch is released on every path. Only a
 successful call transfers the two retained blocks to the caller.
 +/
-auto tryMakeOrdinaryLeastSquares(alias spec = Intercept.include, OlsStorage storage = OlsStorage.standard, A, X, Y)(
+auto tryMakeOrdinaryLeastSquares(alias spec = Intercept.include, OlsStorage storage = OlsStorage.standard,
+    RankPolicy rankPolicy = RankPolicy.allowAliased, A, X, Y)(
     auto ref A allocator, scope auto ref X x, scope auto ref Y y, real tolerance = -1)
-    if (Options!(spec, storage).valid && compatibleOls!(X, Y))
+    if (Options!(spec, storage, rankPolicy).valid && compatibleOls!(X, Y))
 {
-    return estimateFit!(Allocation.custom, spec, storage)(allocator, x, y, tolerance);
+    return estimateFit!(Allocation.custom, spec, storage, rankPolicy)(allocator, x, y, tolerance);
 }
 
 /// Short name for tryMakeOrdinaryLeastSquares.
@@ -474,18 +544,19 @@ void disposeOls(A, T, OlsStorage storage)(auto ref A allocator,
     ref OlsFit!(T, storage, Allocation.custom) fit)
 {
     import std.experimental.allocator: dispose;
-    if (!fit.rank) return;
+    if (!fit.coefficientCount) return;
     allocator.dispose(fit.order.field);
     allocator.dispose(fit.values.field);
     fit = typeof(fit).init;
 }
 
-private auto estimateFit(Allocation allocation, alias spec, OlsStorage storage, A, X, Y)(
+private auto estimateFit(Allocation allocation, alias spec, OlsStorage storage,
+    RankPolicy rankPolicy, A, X, Y)(
     ref A allocator, scope ref X x, scope ref Y y, real tolerance)
 {
     static if (allocation == Allocation.custom) import std.experimental.allocator: dispose;
     import mir.ndslice.slice: toSlice;
-    alias Opt = Options!(spec, storage);
+    alias Opt = Options!(spec, storage, rankPolicy);
     alias T = Element!Y;
     alias Fit = OlsFit!(T, Opt.policy, allocation);
     alias Result = RegressionResult!Fit;
@@ -525,7 +596,7 @@ private auto estimateFit(Allocation allocation, alias spec, OlsStorage storage, 
         if (status != RegressionStatus.success) return Result(status);
     }
     status = solve!constant(predictors, response, dims, threshold, fit.values.lightScope.field,
-        work.lightScope.field, fit.order.lightScope.field, fit.state);
+        work.lightScope.field, fit.order.lightScope.field, Opt.formula.allowAliased, fit.state);
     if (status != RegressionStatus.success) return Result(status);
     static if (allocation == Allocation.custom) transferred = true;
     return Result(status, fit);
@@ -548,10 +619,11 @@ adding the intercept. The template arguments after T match `ols`.
 Throws: RegressionException on invalid dimensions or size overflow.
 +/
 OlsWorkspaceSize ordinaryLeastSquaresWorkspaceSize(T, alias spec = Intercept.include,
-    OlsStorage storage = OlsStorage.standard)(size_t predictors, size_t observations)
-    if (Options!(spec, storage).valid && (is(T == float) || is(T == double) || is(T == real)))
+    OlsStorage storage = OlsStorage.standard,
+    RankPolicy rankPolicy = RankPolicy.allowAliased)(size_t predictors, size_t observations)
+    if (Options!(spec, storage, rankPolicy).valid && (is(T == float) || is(T == double) || is(T == real)))
 {
-    return tryOrdinaryLeastSquaresWorkspaceSize!(T, spec, storage)(predictors, observations).orThrow();
+    return tryOrdinaryLeastSquaresWorkspaceSize!(T, spec, storage, rankPolicy)(predictors, observations).orThrow();
 }
 
 /// Short name for ordinaryLeastSquaresWorkspaceSize.
@@ -559,13 +631,14 @@ alias olsWorkspaceSize = ordinaryLeastSquaresWorkspaceSize;
 
 /// Checked sizing. All lengths are zero on failure.
 RegressionResult!OlsWorkspaceSize tryOrdinaryLeastSquaresWorkspaceSize(T,
-    alias spec = Intercept.include, OlsStorage storage = OlsStorage.standard)(
+    alias spec = Intercept.include, OlsStorage storage = OlsStorage.standard,
+    RankPolicy rankPolicy = RankPolicy.allowAliased)(
     size_t predictors, size_t observations) @safe pure nothrow @nogc
-    if (Options!(spec, storage).valid && (is(T == float) || is(T == double) || is(T == real)))
+    if (Options!(spec, storage, rankPolicy).valid && (is(T == float) || is(T == double) || is(T == real)))
 {
     import mir.stat.regression.internal.ols: dimensions;
     import mir.stat.regression.internal.fit: FitLayout;
-    alias Opt = Options!(spec, storage);
+    alias Opt = Options!(spec, storage, rankPolicy);
     alias Result = RegressionResult!OlsWorkspaceSize;
     OlsDimensions dims;
     auto status = dimensions!(Opt.formula.constant, T)(
@@ -601,11 +674,12 @@ On failure retained storage is unchanged, and scratch may be overwritten.
 Throws: RegressionException for regression errors. Input exceptions propagate.
 +/
 auto ordinaryLeastSquaresWithWorkspace(alias spec = Intercept.include,
-    OlsStorage storage = OlsStorage.standard, X, Y, T)(scope auto ref X x, scope auto ref Y y,
+    OlsStorage storage = OlsStorage.standard,
+    RankPolicy rankPolicy = RankPolicy.allowAliased, X, Y, T)(scope auto ref X x, scope auto ref Y y,
     return scope T[] result, scope T[] work, return scope size_t[] order, real tolerance = -1)
-    if (Options!(spec, storage).valid && compatibleOls!(X, Y) && is(T == Element!Y))
+    if (Options!(spec, storage, rankPolicy).valid && compatibleOls!(X, Y) && is(T == Element!Y))
 {
-    return tryOrdinaryLeastSquaresWithWorkspace!(spec, storage)(
+    return tryOrdinaryLeastSquaresWithWorkspace!(spec, storage, rankPolicy)(
         x, y, result, work, order, tolerance).orThrow();
 }
 
@@ -615,12 +689,13 @@ alias olsWithWorkspace = ordinaryLeastSquaresWithWorkspace;
 /// Checked caller-owned fit. The native D path allocates no memory for ordinary arrays.
 /// The buffer lifetimes and reuse rules of `ordinaryLeastSquaresWithWorkspace` apply.
 auto tryOrdinaryLeastSquaresWithWorkspace(alias spec = Intercept.include,
-    OlsStorage storage = OlsStorage.standard, X, Y, T)(scope auto ref X x, scope auto ref Y y,
+    OlsStorage storage = OlsStorage.standard,
+    RankPolicy rankPolicy = RankPolicy.allowAliased, X, Y, T)(scope auto ref X x, scope auto ref Y y,
     return scope T[] result, scope T[] work, return scope size_t[] order, real tolerance = -1)
-    if (Options!(spec, storage).valid && compatibleOls!(X, Y) && is(T == Element!Y))
+    if (Options!(spec, storage, rankPolicy).valid && compatibleOls!(X, Y) && is(T == Element!Y))
 {
     import mir.ndslice.slice: toSlice, sliced;
-    alias Opt = Options!(spec, storage);
+    alias Opt = Options!(spec, storage, rankPolicy);
     alias Fit = OlsFit!(T, Opt.policy, Allocation.gc, true);
     alias Result = RegressionResult!Fit;
     enum constant = Opt.formula.constant;
@@ -639,7 +714,7 @@ auto tryOrdinaryLeastSquaresWithWorkspace(alias spec = Intercept.include,
         fit.state.layout.result, fit.state.layout.work, 2*k);
     if (status != RegressionStatus.success) return Result(status);
     status = solve!constant(predictors, response, dims, threshold, result,
-        work, order[k .. 2*k], fit.state);
+        work, order[k .. 2*k], Opt.formula.allowAliased, fit.state);
     if (status != RegressionStatus.success) return Result(status);
     order[0 .. k] = order[k .. 2*k];
     fit.order = order[0 .. k].sliced;
@@ -683,6 +758,204 @@ version(mir_stat_test_regression)
     assert(fabs(fit.rSquared - 4.0 / 7) < 1e-14);
 }
 
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.ndslice.slice: sliced;
+    import std.math: fabs;
+    import std.meta: AliasSeq;
+    // A square design with one residual degree of freedom. The redundant
+    // constant is shifted to zero and the final column pivots ahead of it.
+    double[6] data = [5, 5, 5, -1, 0, 1];
+    double[3] response = [2, 1, 6];
+    auto x = data[].sliced(2, 3);
+    auto y = response[];
+    static foreach (storage; AliasSeq!(OlsStorage.compact, OlsStorage.standard,
+        OlsStorage.comprehensive))
+    {{
+        auto fit = ols!(storage)(x, y);
+        assert(fit.rankDeficient && fit.rank == 2 && fit.coefficientCount == 3);
+        assert(fit.predictors == 2 && fit.residualDegreesOfFreedom == 1);
+        assert(fit.isAliased(1) && !fit.isAliased(0) && !fit.isAliased(2));
+        assert(fabs(fit.coefficients[0] - 3) < 1e-14 && fabs(fit.coefficients[2] - 2) < 1e-14);
+        assert(fabs(fit.residualSumOfSquares - 6) < 1e-13);
+        assert(fabs(fit.explainedSumOfSquares - 8) < 1e-13);
+        assert(fabs(fit.adjustedRSquared - 1.0/7) < 1e-14);
+        assert(fit.triangularFactor.length!0 == 3);
+        static if (storage != OlsStorage.compact)
+        {
+            assert(fabs(fit.fittedValues[1] - 3) < 1e-14);
+            assert(fabs(fit.residuals[1] + 2) < 1e-14);
+        }
+        static if (storage == OlsStorage.comprehensive)
+        {
+            assert(fit.design == x && fit.response == y);
+            assert(fit.factorStorage.length!1 == 3 && fit.reflectorWeights.length == 3);
+        }
+    }}
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression.inference;
+    import mir.ndslice.slice: sliced;
+    import std.math: fabs, isNaN;
+    // Shifted predictor, aliased middle row and a nontrivial permutation.
+    double[10] data = [7, 7, 7, 7, 7, 10, 11, 12, 13, 14];
+    double[5] response = [2, 5, 5, 8, 9];
+    auto x = data[].sliced(2, 5);
+    auto y = response[];
+    auto fit = ols!(OlsStorage.compact)(x, y);
+    auto reduced = ols(x[1], y);
+    auto cov = fit.covarianceMatrix;
+    auto refCov = reduced.covarianceMatrix;
+    auto ci = fit.confidenceIntervals(0.95);
+    auto refCI = reduced.confidenceIntervals(0.95);
+    foreach (i; 0 .. 3) assert(isNaN(cov[i, 1]) && isNaN(cov[1, i]));
+    assert(isNaN(ci[0, 1]) && isNaN(ci[1, 1]));
+    assert(isNaN(fit.standardErrors[1]) && isNaN(fit.tStatistics[1]) && isNaN(fit.pValues[1]));
+    foreach (i; 0 .. 2)
+    {
+        foreach (j; 0 .. 2)
+        {
+            assert(fabs(cov[2*i, 2*j] - refCov[i, j]) < 1e-12);
+            assert(fabs(ci[i, 2*j] - refCI[i, j]) < 1e-12);
+        }
+        assert(fabs(fit.pValues[2*i] - reduced.pValues[i]) < 1e-12);
+    }
+    assert(fit.fTest.numeratorDegreesOfFreedom == 1 && fit.fTest.denominatorDegreesOfFreedom == 3);
+    assert(fabs(fit.fTest.statistic - 45.63157894736842) < 1e-11);
+    response[] = 1;
+    auto perfect = ols!(OlsStorage.standard)(x, y);
+    assert(perfect.standardErrors[2] == 0 && isNaN(perfect.standardErrors[1]));
+    auto zero = perfect.covarianceMatrix;
+    assert(zero[0, 2] == 0 && isNaN(zero[1, 2]));
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.ndslice.slice: sliced;
+    import mir.stat.regression.inference;
+    import std.math: fabs, isNaN;
+    double[10] data = [1, 2, 3, 4, 5, 3, 5, 7, 9, 11];
+    double[5] response = [2, 5, 5, 8, 9];
+    auto x = data[].sliced(2, 5);
+    auto y = response[];
+    auto fit = ols!(OlsStorage.compact)(x, y);
+    double[4] points = [6, 6, 13, 14];
+    auto next = points[].sliced(2, 2);
+    auto values = fit.predict(next);
+    assert(fabs(values[0] - 10.9) < 1e-13 && isNaN(values[1]));
+    auto mean = fit.meanConfidenceIntervals(next, 0.95);
+    auto future = fit.predictionIntervals(next, 0.95);
+    assert(fabs(future[0, 0] - 7.229824) < 1e-6 && fabs(future[1, 0] - 14.57018) < 1e-5);
+    assert(mean[0, 0] > future[0, 0] && mean[1, 0] < future[1, 0]);
+    foreach (i; 0 .. 2) assert(isNaN(mean[i, 1]) && isNaN(future[i, 1]));
+    assert(fit.predictWorkspaceSize(2) == 8 && fit.predictWorkspaceSize(0) == 0);
+    double[8] work;
+    double[2] output = 42;
+    alias S = RegressionStatus;
+    assert(fit.tryPredictWithWorkspace(next, output[], work[0 .. 7]) == S.insufficientWorkspace);
+    assert(output[0] == 42 && output[1] == 42);
+    assert(fit.tryPredictWithWorkspace(next, output[], work[]) == S.success);
+    assert(output[0] == values[0] && isNaN(output[1]));
+    assert(fit.tryPredictWorkspaceSize(size_t.max).status == S.invalidDimensions);
+    points[3] = double.infinity;
+    output[] = 42;
+    assert(fit.tryPredictWithWorkspace(next, output[], work[]) == S.nonfiniteInput);
+    assert(output[0] == 42 && output[1] == 42);
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.ndslice.slice: sliced;
+    import std.math: isNaN;
+    double[9] data = [1, 0, 0, 0, 1, 0, 0, 1, 0];
+    double[3] response = 0;
+    auto x = data[].sliced(3, 3);
+    auto y = response[];
+    auto model() { return ols!(Intercept.exclude)(x, y); }
+    double[3] row = [1e16, 1, 2];
+    auto next = row[].sliced(3, 1);
+    assert(isNaN(model().predict(next)[0]));
+    row[] = [1e300, 1e-200, 2e-200];
+    assert(isNaN(model().predict(next)[0]));
+    row[2] = row[1];
+    assert(model().predict(next)[0] == 0);
+    data[7] = 0;
+    assert(isNaN(model().predict(next)[0]));
+    import mir.stat.regression.inference;
+    auto bounds = model().predictionIntervals(next, 0.95);
+    assert(isNaN(bounds[0, 0]) && isNaN(bounds[1, 0]));
+    row[2] = 0;
+    assert(model().meanConfidenceIntervals(next, 0.95)[0, 0] == 0);
+    data[6] = 1;
+    data[7] = 1e-17;
+    data[4] = 0;
+    auto near = model();
+    assert(near.rank == 1 && near.predict(x)[1] == 0);
+    response[1] = 1;
+    row[] = [0.25, 0, 0.25];
+    auto interval = model().predictionIntervals(next, 0.95);
+    assert(interval[1, 0] > 0 && interval[0, 0] == -interval[1, 0]);
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: byDim, map;
+    import std.math: fabs, isNaN;
+    import std.meta: AliasSeq;
+    import std.exception: assertThrown;
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        // Two dependent predictors, with observations in rows.
+        const T[15] data = [1, 3, 1, 2, 5, 2, 3, 7, 3, 4, 9, 4, 5, 11, 5];
+        const T[5] y = [2, 5, 5, 8, 9];
+        auto x = data[].sliced(5, 3);
+        auto fit = rcOls!(OlsStorage.comprehensive)(x.byDim!0, y[]);
+        assert(fit.rank == 2 && fit.coefficientCount == 4 && fit.residualDegreesOfFreedom == 3);
+        assert(fabs(fit.residualSumOfSquares - T(1.9)) < 128*T.epsilon);
+        auto copy = fit;
+        fit = typeof(fit).init;
+        auto values = copy.rcPredict(x.byDim!0);
+        foreach (i; 0 .. 5) assert(fabs(values[i] - copy.fittedValues[i]) < 128*T.epsilon);
+        auto report = copy.rcSummary;
+        foreach (j; 0 .. 4)
+            assert(copy.isAliased(j) == report.isAliased(j));
+        assertThrown!RegressionException(ols!(RankPolicy.requireFull)(x.byDim!0, y[]));
+
+        T[5] zeros = 0;
+        auto zero = ols!(Intercept.exclude)(zeros[], y[]);
+        assert(zero.rank == 0 && zero.residualDegreesOfFreedom == 5);
+        assert(zero.residuals == y[] && zero.fittedValues == zeros[]);
+        assert(isNaN(zero.covarianceMatrix[0, 0]) && isNaN(zero.fTest.statistic));
+        assert(zero.rSquared == 0 && zero.adjustedRSquared == 0);
+        zeros[1] = 1;
+        auto v = zero.predict(zeros[]);
+        assert(v[0] == 0 && isNaN(v[1]));
+    }}
+    double[3] a = [1, 1, 1], b = [2, 4, 6];
+    auto model = ols(a[], b[]);
+    size_t reads;
+    double read(double v) { ++reads; return v; }
+    auto preds = model.predict(a[].sliced.map!read);
+    assert(reads == 3 && fabs(preds[0] - 4) < 1e-14);
+    auto intervals = model.predictionIntervals(a[].sliced.map!read, 0.95);
+    assert(reads == 6 && intervals[0, 0] < 4 && intervals[1, 0] > 4);
+    // The user-selected tolerance can truncate a small nonzero direction.
+    double[6] data = [1, 0, 0, 1, 1e-8, 0];
+    auto x = data[].sliced(2, 3);
+    auto near = ols!(Intercept.exclude)(x, b[], 1e-7);
+    assert(near.rank == 1 && ols!(Intercept.exclude)(x, b[], 1e-10).rank == 2);
+    foreach (i, v; near.predict(x).field) assert(fabs(v - near.fittedValues[i]) < 1e-13);
+}
+
 /// Use fully qualified names with a static import.
 version(mir_stat_test_regression)
 @safe pure unittest
@@ -705,7 +978,7 @@ version(mir_stat_test_regression)
     static assert(!__traits(compiles, compact.design));
     static assert(!__traits(compiles, { compact.coefficients[0] = 1; }));
     auto full = ols!("~ .", OlsStorage.comprehensive)(x[], y[]);
-    assert(full.rank == 2 && full.observations == 3 && full.predictors == 1);
+    assert(full.coefficientCount == 2 && full.rank == 2 && full.observations == 3 && full.predictors == 1);
     assert(full.hasIntercept && full.residualDegreesOfFreedom == 1);
     assert(full.coefficients == compact.coefficients);
     assert(full.permutation[0] == 0);
@@ -718,7 +991,7 @@ version(mir_stat_test_regression)
     x[] = 42;
     y[] = 42;
     assert(full.design[0, 0] == -1 && full.response[0] == 2);
-    assert(tryOls(x[], y[]).status == RegressionStatus.rankDeficient);
+    assert(tryOls!(RankPolicy.requireFull)(x[], y[]).status == RegressionStatus.rankDeficient);
 }
 
 version(mir_stat_test_regression)
@@ -917,8 +1190,34 @@ version(mir_stat_test_regression)
     assert(owner.tryMakePredict(stack, x[]).status == S.insufficientStorage);
     stack.stop = 3;
     x[] = 1;
-    assert(tryMakeOls(stack, x[], y[]).status == S.rankDeficient && !stack.live);
-    assert(tryRcOls(x[], y[]).status == S.rankDeficient);
+    assert(tryMakeOls!(RankPolicy.requireFull)(stack, x[], y[]).status == S.rankDeficient && !stack.live);
+    assert(tryRcOls!(RankPolicy.requireFull)(x[], y[]).status == S.rankDeficient);
+    auto deficient = ols(x[], y[]);
+    stack.stop = 1;
+    assert(deficient.tryMakePredict(stack, x[]).status == S.insufficientWorkspace && !stack.live);
+    stack.failure = failure;
+    try
+    {
+        cast(void) deficient.tryMakePredict(stack, x[]);
+        assert(0);
+    }
+    catch (Exception e) assert(e is failure && !stack.live);
+    stack.stop = 3;
+    try
+    {
+        cast(void) deficient.tryMakePredict(stack, x[].sliced.map!fail);
+        assert(0);
+    }
+    catch (Exception e) assert(e is failure && !stack.live);
+    import std.experimental.allocator: dispose;
+    auto predictions = deficient.makePredict(stack, x[]);
+    assert(stack.live == 1 && predictions.length == 3);
+    stack.dispose(predictions.field);
+    x[] = 0;
+    auto zero = makeOls!(Intercept.exclude)(stack, x[], y[]);
+    assert(!zero.rank && zero.isAliased(0) && stack.live == 2);
+    disposeOls(stack, zero);
+    assert(!stack.live && !zero.coefficientCount);
     auto gc = ols!"~1"(x[], y[]);
     auto rc = rcOls!"~1"(x[], y[]);
     static assert(!__traits(compiles, disposeOls(stack, gc)));
@@ -970,8 +1269,8 @@ version(mir_stat_test_regression)
         order[] = 42;
         data[] = 23;
         double[3] x = [1, 1, 1], y = [1, 2, 3];
-        assert(tryOlsWithWorkspace!policy(x[], y[], data[], scratch[], order[]).status ==
-            S.rankDeficient);
+        assert(tryOlsWithWorkspace!(RankPolicy.requireFull, policy)(
+            x[], y[], data[], scratch[], order[]).status == S.rankDeficient);
         assert(tryOlsWithWorkspace!policy(x[], y[0 .. 2], data[], scratch[], order[]).status ==
             S.invalidDimensions);
         assert(tryOlsWithWorkspace!policy(x[], y[], data[], scratch[2 .. $], order[]).status ==
@@ -984,6 +1283,13 @@ version(mir_stat_test_regression)
             S.invalidStorage);
         foreach (v; data) assert(v == 23);
         assert(order[0] == 42 && order[1] == 42);
+        auto deficient = tryOlsWithWorkspace!policy(x[], y[], data[], scratch[], order[]);
+        assert(deficient.status == S.success && deficient.value.rank == 1);
+        scratch[0 .. $-1] = 0;
+        double[3] outY;
+        assert(deficient.value.tryPredictWithWorkspace(x[], outY[], scratch[]) == S.success);
+        assert(outY[1] > 1.99999 && outY[1] < 2.00001);
+        assert(deficient.value.tryPredictWithWorkspace(x[], outY[], data[]) == S.invalidStorage);
         x[] = y[];
         auto checked = tryOlsWithWorkspace!policy(x[], y[], data[], scratch[], order[]);
         assert(checked.status == S.success);
