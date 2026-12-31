@@ -168,6 +168,26 @@ private RegressionStatus projected(M, X, Y, T, F)(scope ref const M fit,
     return RegressionStatus.success;
 }
 
+// A squared leverage can underflow even when its square root times
+// the externally studentized residual is of order one.
+package(mir.stat.regression) RegressionStatus leverageRoot(M, X, T, F)(
+    scope ref const M fit, scope ref X x, size_t i, scope T[] work, out F result)
+{
+    static if (is(X == typeof(null))) auto input = fit.design.lightScope;
+    else alias input = x;
+    auto u = work[0 .. fit.rank];
+    auto rt = lower(fit);
+    bool tiny;
+    foreach (a; 0 .. fit.rank)
+        if (fabs(rt[a, a]) < T.min_normal / T.epsilon) tiny = true;
+    auto status = coordinates(fit, input, i, rt, u, tiny);
+    if (status != RegressionStatus.success) return status;
+    ScaledSquares!(F, true) squares;
+    foreach (v; u) squares.put(v);
+    result = squares.norm;
+    return RegressionStatus.success;
+}
+
 // e * 2^^a is the possibly recovered residual. Preserve the exponent
 // of the deleted norm through studentization even when its square rounds
 // to zero or infinity. NaN represents an unavailable row, not a failed fit.
@@ -264,4 +284,11 @@ version(mir_stat_test_regression)
     assert(deletedNorm(model, none, none, 1, 1.0, 1.0, 0, work[], norm)
         == RegressionStatus.success);
     assert(norm.residualScale(1, false) == 0x1p-600);
+
+    // The indicator is in the retained subspace. Also exercise the
+    // checked transform's rejection of a nonfinite factor.
+    assert(orthogonal(model, 0, work[], norm) == RegressionStatus.success);
+    assert(isNaN(norm.fraction));
+    model.values[model.state.layout.weights] = double.nan;
+    assert(orthogonal(model, 0, work[], norm) == RegressionStatus.numericalFailure);
 }

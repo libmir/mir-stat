@@ -165,6 +165,8 @@ private struct Collector(Diagnostic what, T, M = void, X = void, Y = void)
     static if (is(T == float)) alias Wide = double;
     else alias Wide = T;
     enum influence = what == Diagnostic.influence;
+    // The traversal borrows a single collector and updates it in place.
+    @disable this(this);
     T[] output;
     static if (!is(M == void))
     {
@@ -194,8 +196,19 @@ private struct Collector(Diagnostic what, T, M = void, X = void, Y = void)
                 static if (influence || what == Diagnostic.studentized)
                     output[influence ? 4*residuals.length + i : i] = cast(T) restoreScale(t, shift);
                 static if (influence || what == Diagnostic.dffits)
+                {
+                    import mir.stat.regression.internal.influence: leverageRoot;
+                    Wide weight = sqrt(Wide(h));
+                    if (model.rank && h < T.min_normal)
+                    {
+                        status = leverageRoot(model, input, i, scratch, weight);
+                        if (status != RegressionStatus.success) return status;
+                    }
+                    int p;
+                    const f = frexp(weight, p);
                     output[influence ? 6*residuals.length + i : i] =
-                        cast(T) restoreScale(t * sqrt(Wide(h)) / c, shift - b);
+                        cast(T) restoreScale(t * f / c, shift - b + p);
+                }
             }
             return RegressionStatus.success;
         }
@@ -605,6 +618,22 @@ private template API(Diagnostic what)
 
 /// Training leverage in observation order. Supply the original design unless comprehensive.
 alias leverage = API!(Diagnostic.leverage).get;
+///
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import std.math: fabs;
+    double[3] x = [-1, 0, 1], y = [1, 2, 4];
+    auto fit = ols(x[], y[]);
+    auto h = fit.leverage(x[]);
+    assert(fabs(h[0] - 5.0/6) < 1e-14);
+    assert(fabs(h[1] - 1.0/3) < 1e-14);
+    auto full = ols!(OlsStorage.comprehensive)(x[], y[]);
+    assert(fabs(full.leverage[2] - h[2]) < 1e-14);
+    static assert(!__traits(compiles, fit.leverage));
+}
+
 /// Checked GC-owned leverage.
 alias tryLeverage = API!(Diagnostic.leverage).checked;
 /// Reference-counted leverage.
@@ -790,6 +819,23 @@ alias tryOlsDiagnosticsWithWorkspace = API!(Diagnostic.all).checkedWorkspace;
 
 /// Compute all seven vectors and PRESS together, sharing the leverage calculation.
 alias olsInfluence = API!(Diagnostic.influence).get;
+/// Calculate all influence measures in a single leverage traversal.
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    double[5] x = [0, 1, 2, 3, 4], y = [0, 1, 0, 4, 6];
+    auto fit = ols(x[], y[]);
+    auto report = fit.olsInfluence(x[], y[]);
+    assert(report.observations == 5);
+    assert(report.cooksDistance == fit.cooksDistance(x[]));
+    assert(report.studentizedResiduals == fit.studentizedResiduals(x[], y[]));
+    auto full = ols!(OlsStorage.comprehensive)(x[], y[]);
+    auto direct = full.olsInfluence;
+    assert(direct.dffits == full.dffits);
+    assert(direct.press == full.press);
+}
+
 /// Checked calculation.
 alias tryOlsInfluence = API!(Diagnostic.influence).checked;
 /// Reference-counted result.
@@ -804,26 +850,15 @@ alias tryMakeOlsInfluence = API!(Diagnostic.influence).checkedMake;
 alias olsInfluenceWorkspaceSize = API!(Diagnostic.influence).workspaceSize;
 /// Checked scratch length.
 alias tryOlsInfluenceWorkspaceSize = API!(Diagnostic.influence).checkedSize;
-/// Supply 7*n output elements and scratch. The result borrows the output.
+/++
+Supply 7*n output elements followed by scratch. The borrowed vectors are
+ordered as leverage, standardized residuals, deleted residuals,
+deleted residual variances, externally studentized residuals, Cook's distance
+and DFFITS. PRESS is returned by value.
++/
 alias olsInfluenceWithWorkspace = API!(Diagnostic.influence).workspace;
 /// Checked caller-storage calculation.
 alias tryOlsInfluenceWithWorkspace = API!(Diagnostic.influence).checkedWorkspace;
-
-///
-version(mir_stat_test_regression)
-@safe pure unittest
-{
-    import mir.stat.regression;
-    import std.math: fabs;
-    double[3] x = [-1, 0, 1], y = [1, 2, 4];
-    auto fit = ols(x[], y[]);
-    auto h = fit.leverage(x[]);
-    assert(fabs(h[0] - 5.0/6) < 1e-14);
-    assert(fabs(h[1] - 1.0/3) < 1e-14);
-    auto full = ols!(OlsStorage.comprehensive)(x[], y[]);
-    assert(fabs(full.leverage[2] - h[2]) < 1e-14);
-    static assert(!__traits(compiles, fit.leverage));
-}
 
 version(mir_stat_test_regression)
 @safe pure nothrow @nogc unittest
@@ -1369,26 +1404,16 @@ version(mir_stat_test_regression)
         assert(fabs(fit.dffits[1]*d*d + 1) < 50*T.epsilon);
         assert(fabs(fit.cooksDistance[1]*d*d - 3) < 50*T.epsilon);
     }}
+    const double tiny = 0x1p-600;
+    double[3] small = [tiny, 1, 0], noise = [1, 0, tiny];
+    auto dominant = ols!(Intercept.exclude, OlsStorage.comprehensive)(small[], noise[]);
+    assert(dominant.leverage[0] == 0);
+    assert(fabs(dominant.dffits[0] - 1) < 1e-14);
+    assert(fabs(dominant.dffits(small[], noise[])[0] - 1) < 1e-14);
+
     double[2] zeros = 0, response = [0x1p900, 0x1p-300];
     auto zero = ols!(Intercept.exclude)(zeros[], response[]);
     assert(zero.deletedResidualVariances(zeros[])[0] == 0x1p-600);
-}
-
-/// Calculate all influence measures in a single leverage traversal.
-version(mir_stat_test_regression)
-@safe pure unittest
-{
-    import mir.stat.regression;
-    double[5] x = [0, 1, 2, 3, 4], y = [0, 1, 0, 4, 6];
-    auto fit = ols(x[], y[]);
-    auto report = fit.olsInfluence(x[], y[]);
-    assert(report.observations == 5);
-    assert(report.cooksDistance == fit.cooksDistance(x[]));
-    assert(report.studentizedResiduals == fit.studentizedResiduals(x[], y[]));
-    auto full = ols!(OlsStorage.comprehensive)(x[], y[]);
-    auto direct = full.olsInfluence;
-    assert(direct.dffits == full.dffits);
-    assert(direct.press == full.press);
 }
 
 version(mir_stat_test_regression)
@@ -1445,7 +1470,6 @@ version(mir_stat_test_regression)
     import mir.stat.regression;
     import mir.ndslice.slice: sliced;
     import mir.ndslice.topology: byDim, map;
-    import std.math: fabs;
     const double[10] data = [1, 3, 2, 5, 3, 7, 4, 9, 5, 11];
     const double[5] y = [2, 5, 5, 8, 9];
     auto rows = data[].sliced(5, 2).byDim!0;
