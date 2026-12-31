@@ -88,7 +88,7 @@ private int power(T)(T unit) @safe pure nothrow @nogc
 
 // The factor is stored by column. The lower triangle of this view is
 // R transpose. In comprehensive fits the unused entries hold reflectors.
-private auto lower(M)(return scope ref const M model)
+auto lower(M)(return scope ref const M model)
 {
     const k = model.coefficientCount;
     const stride = (model.state.layout.vectors - 4*k) / k;
@@ -332,6 +332,24 @@ private bool estimable(F, R, T)(scope R rt, scope T[] u, size_t rank, int peak, 
     return true;
 }
 
+// Solve R11' u = z in pivot order. For a contrast spanning the subnormal
+// range, reversing both axes lets us use the checked QR substitution
+// without transposing or copying the retained factor.
+bool solveContrast(R, T)(scope R rt, scope T[] active, bool scaled)
+{
+    const r = active.length;
+    auto block = rt[0 .. r, 0 .. r];
+    if (scaled)
+    {
+        import mir.ndslice.dynamic: reversed;
+        import mir.ndslice.topology: universal;
+        import mir.stat.internal.linearAlgebra.qr: scaledBackSubstitution;
+        return scaledBackSubstitution(block.universal.reversed!(0, 1), active.sliced.universal.reversed);
+    }
+    if (r) triangularVectorInPlace!(true, TrianglePolicy.lower)(block, active.sliced);
+    return true;
+}
+
 // Share the scaled solve between estimability and interval leverage.
 // Full-rank point prediction bypasses this routine entirely.
 RegressionStatus predictionsInto(Measure what, M, X, T)(scope ref const M fit,
@@ -457,19 +475,8 @@ RegressionStatus predictionsInto(Measure what, M, X, T)(scope ref const M fit,
         else foreach (a, j; permutation)
             if (u[a]) u[a] = ldexp(u[a], cast(int) row[j] - peak);
         if (retry > peak) row[] = u[];
-        auto block = rt[0 .. r, 0 .. r];
         auto active = u[0 .. r];
-        if (subnormal)
-        {
-            // Reversing both axes turns forward substitution into the
-            // QR solver's checked, per-equation scaled back substitution.
-            import mir.ndslice.dynamic: reversed;
-            import mir.ndslice.topology: universal;
-            import mir.stat.internal.linearAlgebra.qr: scaledBackSubstitution;
-            if (!scaledBackSubstitution(block.universal.reversed!(0, 1), active.sliced.universal.reversed))
-                return RegressionStatus.numericalFailure;
-        }
-        else if (r) triangularVectorInPlace!(true, TrianglePolicy.lower)(block, active.sliced);
+        if (!solveContrast(rt, active, subnormal)) return RegressionStatus.numericalFailure;
         // The quotient at a tiny pivot may overflow even when the
         // residual scale makes the final interval small. Retry from the
         // saved contrast with extra headroom, without rereading input.
@@ -479,7 +486,7 @@ RegressionStatus predictionsInto(Measure what, M, X, T)(scope ref const M fit,
                 {
                     foreach (a, value; row) u[a] = ldexp(value, peak - retry);
                     peak = retry;
-                    triangularVectorInPlace!(true, TrianglePolicy.lower)(block, active.sliced);
+                    solveContrast(rt, active, false);
                     break;
                 }
         if (r < k)
