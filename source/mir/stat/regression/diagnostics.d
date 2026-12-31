@@ -13,9 +13,20 @@ diagonal of the projection onto those columns and sums to the numerical
 rank up to rounding. Near the rank tolerance, reconstructing the projection
 from the supplied design can differ from using the stored reflectors.
 
+Standard and comprehensive fits also support residual diagnostics.
+For residual e, residual standard error s and leverage h, standardized
+residuals are e/(s sqrt(1-h)) and deleted residuals are e/(1-h).
+Deletion uses the fitted independent subspace. When deletion removes
+a direction, both residual diagnostics are NaN for that row and PRESS
+is NaN. At zero residual scale, standardized residuals are undefined.
+An unresolved complement at the rounding scale of the factor is treated
+as zero. A public leverage of one can still have a recoverable complement.
+
 Ordinary results use GC storage. The rc variants share ownership. Pass a
-custom allocator immediately after the fit to a make variant and dispose
-the result field once after its final use. Allocations must be aligned and
+custom allocator immediately after the fit to a make variant. Dispose an
+individual vector's field once after its final use. Release a combined
+result with disposeOlsDiagnostics. makePress releases its own scratch.
+Allocations must be aligned and
 disjoint and disposal must not throw. Checked variants return a status or
 RegressionResult. Exceptions from input evaluation or allocation propagate.
 
@@ -23,6 +34,9 @@ Workspace calls use flat output and scratch buffers, in that order. Only
 scratch may change on failure. The used buffers must be disjoint from each
 other, the fit and all inputs, including those hidden by computed iterators.
 With ordinary arrays the native workspace calls allocate no memory.
+The workspace size queries cover both forms of a comprehensive fit.
+When supplying predictors explicitly, scratch for the numerical calculation
+requires only max(1, 2*rank) elements in addition to staging the output.
 
 License: $(HTTP www.apache.org/licenses/LICENSE-2.0, Apache-2.0)
 Copyright: 2026 Mir Stat Authors.
@@ -40,16 +54,93 @@ import mir.stat.regression.inference: isFit, Scalar;
 import mir.stat.regression.internal.ols: compatibleOls, validatePrediction, validateResult;
 import mir.stat.regression.internal.diagnostics: visitLeverage;
 
-private enum Diagnostic { leverage }
+private enum Diagnostic { leverage, standardized, deleted, press, all }
+
+/++
+Results of one pass over the training leverages. Vectors share a single
+allocation and remain valid independently of the original fit. RC views
+share ownership. Custom and caller-owned views require the original
+storage to remain alive and unchanged.
++/
+struct OlsDiagnostics(T, Allocation allocation = Allocation.gc, bool callerOwned = false)
+{
+    /// Whether the result borrows the caller's output.
+    enum borrowed = callerOwned;
+
+    private AllocatedSlice!(allocation, T, 1) values;
+    private T score;
+
+    /// Number of observations in each vector.
+    @property size_t observations() const { return values.length / 3; }
+    /// Diagonal of the fitted projection.
+    @property auto leverage() const { return values.lightConst[0 .. observations]; }
+    /// Internally studentized residuals.
+    @property auto standardizedResiduals() const { return values.lightConst[observations .. 2*observations]; }
+    /// Leave-one-out residuals.
+    @property auto deletedResiduals() const { return values.lightConst[2*observations .. $]; }
+    /// Predicted residual sum of squares.
+    @property T press() const { return score; }
+}
+
+/// Release a custom result once after all copies and views are finished.
+void disposeOlsDiagnostics(A, T)(auto ref A allocator, ref OlsDiagnostics!(T, Allocation.custom) result)
+{
+    import std.experimental.allocator: dispose;
+    if (!result.observations) return;
+    allocator.dispose(result.values.field);
+    result = typeof(result).init;
+}
 
 private struct Collector(Diagnostic what, T)
 {
+    import mir.stat.internal.linearAlgebra.norms: ScaledSquares;
+    import mir.stat.regression.internal.ols: restoreScale;
+    import std.math: frexp;
+
     T[] output;
+    enum all = what == Diagnostic.all;
+    enum standardized = all || what == Diagnostic.standardized;
+    enum press = all || what == Diagnostic.press;
+    static if (is(T == float)) alias Wide = double;
+    else alias Wide = T;
+    static if (what != Diagnostic.leverage) const(T)[] residuals;
+    static if (standardized)
+    {
+        Wide sigma;
+        int scale;
+    }
+    static if (press) ScaledSquares!(Wide, true) squares;
 
     void put(F)(size_t i, T h, F root)
     {
-        output[i] = h;
+        static if (all || what == Diagnostic.leverage) output[i] = h;
+        static if (what != Diagnostic.leverage)
+        {
+            // Divide significands before restoring exponents. The squared
+            // complement, RSS and variance can individually underflow.
+            int a, b;
+            const e = frexp(Wide(residuals[i]), a);
+            const c = frexp(Wide(root), b);
+            static if (standardized)
+                output[all ? residuals.length + i : i] = !c || !sigma ? T.nan
+                    : cast(T) restoreScale(e / (sigma * c), a - scale - b);
+            static if (press || what == Diagnostic.deleted)
+            {
+                const d = !c ? Wide.nan : restoreScale(e / (c * c), a - 2*b);
+                static if (press) squares.put(d);
+                static if (what != Diagnostic.press)
+                    output[all ? 2*residuals.length + i : i] = cast(T) d;
+            }
+        }
     }
+}
+
+private RegressionResult!size_t bufferSize(T)(size_t n, size_t rows, size_t scratch)
+{
+    alias Result = RegressionResult!size_t;
+    if (rows && n > (size_t.max / T.sizeof - scratch) / rows)
+        return Result(RegressionStatus.invalidDimensions);
+    return Result(RegressionStatus.success, rows*n + scratch);
 }
 
 private template API(Diagnostic what)
@@ -57,24 +148,31 @@ private template API(Diagnostic what)
     import mir.stat.internal.linearAlgebra.types: isObservationSelection, observationColumns;
     import mir.ndslice.slice: toSlice;
 
-    enum accepts(M, X) = isFit!M && (is(X == typeof(null))
+    enum combined = what == Diagnostic.all;
+    enum scalar = what == Diagnostic.press;
+    enum rows = combined ? 3 : scalar ? 0 : 1;
+    enum available(M) = isFit!M && (what == Diagnostic.leverage || M.storage != OlsStorage.compact);
+    enum accepts(M, X) = available!M && (is(X == typeof(null))
         ? M.storage == OlsStorage.comprehensive : compatibleOls!(X, Scalar!M[]));
 
-    size_t workspaceSize(M)(scope auto ref const M fit) if (isFit!M)
+    size_t workspaceSize(M)(scope auto ref const M fit) if (available!M)
     {
         return checkedSize(fit).orThrow();
     }
 
-    RegressionResult!size_t checkedSize(M)(scope auto ref const M fit) if (isFit!M)
+    RegressionResult!size_t checkedSize(M)(scope auto ref const M fit) if (available!M)
     {
-        alias Result = RegressionResult!size_t;
-        if (!fit.coefficientCount) return Result(RegressionStatus.uninitialized);
+        return required!(M.storage == OlsStorage.comprehensive, true)(fit);
+    }
+
+    private auto required(bool reflectors, bool supplied, M)(scope ref const M fit)
+    {
         import std.algorithm.comparison: max;
-        const scratch = M.storage == OlsStorage.comprehensive
-            ? max(fit.observations, 2*fit.rank) : 2*fit.coefficientCount;
-        if (fit.observations > size_t.max / Scalar!M.sizeof - scratch)
-            return Result(RegressionStatus.invalidDimensions);
-        return Result(RegressionStatus.success, fit.observations + scratch);
+        if (!fit.coefficientCount) return RegressionResult!size_t(RegressionStatus.uninitialized);
+        // A comprehensive fit already owns at least two n-element vectors.
+        const basis = reflectors ? (scalar ? 2 : 1) * fit.observations : 0;
+        const solves = supplied ? max(size_t(1), 2*fit.rank) : 0;
+        return bufferSize!(Scalar!M)(fit.observations, rows, max(basis, solves));
     }
 
     auto get(M, X = typeof(null))(scope auto ref const M fit, scope auto ref X x = X.init)
@@ -137,11 +235,34 @@ private template API(Diagnostic what)
     }
 
     private RegressionStatus compute(M, X, T)(scope ref const M fit, scope ref X input,
-        scope T[] output, scope T[] work)
+        scope T[] output, scope T[] work, out T score)
     {
+        import std.math: sqrt;
         auto sink = Collector!(what, T)(output);
-        static if (is(X == typeof(null))) work = work[0 .. fit.observations];
-        return visitLeverage(fit, input, output, work, sink);
+        const n = fit.observations;
+        static if (what != Diagnostic.leverage)
+            sink.residuals = fit.values.lightScope.field[fit.state.layout.vectors .. fit.state.layout.vectors+n];
+        static if (sink.standardized)
+        {
+            alias F = typeof(sink.sigma);
+            const df = fit.residualDegreesOfFreedom;
+            sink.sigma = df ? F(fit.state.residual.fraction) / sqrt(F(df)) : F.nan;
+            sink.scale = fit.state.residual.exponent;
+        }
+        static if (is(X == typeof(null)))
+        {
+            static if (scalar)
+            {
+                auto h = work[0 .. n];
+                work = work[n .. $];
+            }
+            else auto h = output[0 .. n];
+            work = work[0 .. n];
+        }
+        else T[] h;
+        auto status = visitLeverage(fit, input, h, work, sink);
+        static if (sink.press) score = cast(T) sink.squares.squaredNorm;
+        return status;
     }
 
     private auto allocate(Allocation policy, M, A, X)(scope ref const M model,
@@ -149,75 +270,149 @@ private template API(Diagnostic what)
     {
         static if (policy == Allocation.custom) import std.experimental.allocator: dispose;
         alias T = Scalar!M;
-        alias Result = RegressionResult!(AllocatedSlice!(policy, T, 1));
+        static if (combined) alias Value = OlsDiagnostics!(T, policy);
+        else static if (scalar) alias Value = T;
+        else alias Value = AllocatedSlice!(policy, T, 1);
+        alias Result = RegressionResult!Value;
         scope auto fit = model;
-        auto size = checkedSize(fit);
+        auto size = required!(is(X == typeof(null)), !is(X == typeof(null)))(fit);
         if (size.status != RegressionStatus.success) return Result(size.status);
         static if (is(X == typeof(null))) alias input = x;
         else static if (isObservationSelection!X) auto input = observationColumns(x);
         else auto input = x.toSlice;
         auto status = shape(fit, input);
         if (status != RegressionStatus.success) return Result(status);
-        const count = fit.observations;
-        auto output = regressionBuffer!(policy, T)(allocator, count,
-            RegressionStatus.insufficientStorage, status);
-        if (status != RegressionStatus.success) return Result(status);
-        static if (policy == Allocation.custom) bool transferred;
-        scope(exit) static if (policy == Allocation.custom)
+        const count = rows * fit.observations;
+        static if (!scalar)
+        {
+            auto output = regressionBuffer!(policy, T)(allocator, count,
+                RegressionStatus.insufficientStorage, status);
+            if (status != RegressionStatus.success) return Result(status);
+            static if (policy == Allocation.custom) bool transferred;
+        }
+        scope(exit) static if (!scalar && policy == Allocation.custom)
             if (!transferred) allocator.dispose(output.field);
         auto work = regressionBuffer!(policy, T)(allocator, size.value - count,
             RegressionStatus.insufficientWorkspace, status);
         if (status != RegressionStatus.success) return Result(status);
         scope(exit) static if (policy == Allocation.custom) allocator.dispose(work.field);
+        static if (scalar) T[] outData;
+        else auto outData = output.lightScope.field;
         static if (policy == Allocation.custom)
         {
-            status = check(fit, input, output.field, work.field);
+            static if (scalar) status = check(fit, input, work.field, outData);
+            else status = check(fit, input, outData, work.field);
             if (status != RegressionStatus.success) return Result(status);
         }
-        status = compute(fit, input, output.lightScope.field, work.lightScope.field);
+        T score;
+        status = compute(fit, input, outData, work.lightScope.field, score);
         if (status != RegressionStatus.success) return Result(status);
-        static if (policy == Allocation.custom) transferred = true;
-        return Result(status, output);
+        static if (!scalar && policy == Allocation.custom) transferred = true;
+        static if (combined) return Result(status, Value(output, score));
+        else static if (scalar) return Result(status, score);
+        else return Result(status, output);
     }
 
-    void workspace(M, T)(scope auto ref const M fit, scope T[] output, scope T[] work)
-        if (accepts!(M, typeof(null)) && is(T == Scalar!M))
-    {
-        checkedWorkspace(fit, output, work).orThrow();
-    }
-
-    void workspace(M, X, T)(scope auto ref const M fit, scope auto ref X x,
-        scope T[] output, scope T[] work) if (accepts!(M, X) && is(T == Scalar!M))
-    {
-        checkedWorkspace(fit, x, output, work).orThrow();
-    }
-
-    RegressionStatus checkedWorkspace(M, T)(scope auto ref const M fit,
-        scope T[] output, scope T[] work) if (accepts!(M, typeof(null)) && is(T == Scalar!M))
-    {
-        return checkedWorkspace(fit, null, output, work);
-    }
-
-    RegressionStatus checkedWorkspace(M, X, T)(scope auto ref const M model, scope auto ref X x,
-        scope T[] output, scope T[] work) if (accepts!(M, X) && is(T == Scalar!M))
+    private RegressionStatus into(M, X, T)(scope ref const M model, scope ref X x,
+        scope T[] output, scope T[] work, out T score)
     {
         scope auto fit = model;
-        auto size = checkedSize(fit);
+        auto size = required!(is(X == typeof(null)), !is(X == typeof(null)))(fit);
         if (size.status != RegressionStatus.success) return size.status;
         static if (is(X == typeof(null))) alias input = x;
         else static if (isObservationSelection!X) auto input = observationColumns(x);
         else auto input = x.toSlice;
         auto status = shape(fit, input);
         if (status != RegressionStatus.success) return status;
-        const count = fit.observations;
+        const count = rows * fit.observations;
         if (output.length != count) return RegressionStatus.invalidStorage;
         if (work.length < size.value) return RegressionStatus.insufficientWorkspace;
-        status = check(fit, input, output, work[0 .. size.value]);
+        static if (scalar) status = check(fit, input, work[0 .. size.value], output);
+        else status = check(fit, input, output, work[0 .. size.value]);
         if (status != RegressionStatus.success) return status;
         auto stage = work[0 .. count];
-        status = compute(fit, input, stage, work[count .. size.value]);
-        if (status == RegressionStatus.success) output[] = stage[];
+        status = compute(fit, input, stage, work[count .. size.value], score);
+        static if (!scalar) if (status == RegressionStatus.success) output[] = stage[];
         return status;
+    }
+
+    static if (scalar)
+    {
+        auto checkedWorkspace(M, X, T)(scope auto ref const M fit, scope auto ref X x, scope T[] work)
+            if (accepts!(M, X) && is(T == Scalar!M))
+        {
+            T score;
+            auto status = into(fit, x, T[].init, work, score);
+            return RegressionResult!T(status, status == RegressionStatus.success ? score : T.init);
+        }
+        auto checkedWorkspace(M, T)(scope auto ref const M fit, scope T[] work)
+            if (accepts!(M, typeof(null)) && is(T == Scalar!M))
+        {
+            return checkedWorkspace(fit, null, work);
+        }
+        T workspace(M, T)(scope auto ref const M fit, scope T[] work)
+            if (accepts!(M, typeof(null)) && is(T == Scalar!M))
+        {
+            return checkedWorkspace(fit, work).orThrow();
+        }
+        T workspace(M, X, T)(scope auto ref const M fit, scope auto ref X x, scope T[] work)
+            if (accepts!(M, X) && is(T == Scalar!M))
+        {
+            return checkedWorkspace(fit, x, work).orThrow();
+        }
+    }
+    else
+    {
+        static if (combined)
+        {
+            auto workspace(M, T)(scope auto ref const M fit, return scope T[] output, scope T[] work)
+                if (accepts!(M, typeof(null)) && is(T == Scalar!M))
+            {
+                return checkedWorkspace(fit, output, work).orThrow();
+            }
+
+            auto workspace(M, X, T)(scope auto ref const M fit, scope auto ref X x,
+                return scope T[] output, scope T[] work) if (accepts!(M, X) && is(T == Scalar!M))
+            {
+                return checkedWorkspace(fit, x, output, work).orThrow();
+            }
+        }
+        else
+        {
+            void workspace(M, T)(scope auto ref const M fit, scope T[] output, scope T[] work)
+                if (accepts!(M, typeof(null)) && is(T == Scalar!M))
+            {
+                checkedWorkspace(fit, output, work).orThrow();
+            }
+
+            void workspace(M, X, T)(scope auto ref const M fit, scope auto ref X x,
+                scope T[] output, scope T[] work) if (accepts!(M, X) && is(T == Scalar!M))
+            {
+                checkedWorkspace(fit, x, output, work).orThrow();
+            }
+        }
+
+        auto checkedWorkspace(M, T)(scope auto ref const M fit,
+            return scope T[] output, scope T[] work) if (accepts!(M, typeof(null)) && is(T == Scalar!M))
+        {
+            return checkedWorkspace(fit, null, output, work);
+        }
+
+        auto checkedWorkspace(M, X, T)(scope auto ref const M fit, scope auto ref X x,
+            return scope T[] output, scope T[] work) if (accepts!(M, X) && is(T == Scalar!M))
+        {
+            T score;
+            auto status = into(fit, x, output, work, score);
+            static if (combined)
+            {
+                import mir.ndslice.slice: sliced;
+                alias Value = OlsDiagnostics!(T, Allocation.gc, true);
+                alias Result = RegressionResult!Value;
+                if (status != RegressionStatus.success) return Result(status);
+                return Result(status, Value(output.sliced, score));
+            }
+            else return status;
+        }
     }
 }
 
@@ -241,6 +436,86 @@ alias tryLeverageWorkspaceSize = API!(Diagnostic.leverage).checkedSize;
 alias leverageWithWorkspace = API!(Diagnostic.leverage).workspace;
 /// Checked caller-owned leverage.
 alias tryLeverageWithWorkspace = API!(Diagnostic.leverage).checkedWorkspace;
+
+/// Internally studentized residuals using the full-model residual scale.
+alias standardizedResiduals = API!(Diagnostic.standardized).get;
+/// Checked calculation.
+alias tryStandardizedResiduals = API!(Diagnostic.standardized).checked;
+/// Reference-counted result.
+alias rcStandardizedResiduals = API!(Diagnostic.standardized).rc;
+/// Checked reference-counted result.
+alias tryRcStandardizedResiduals = API!(Diagnostic.standardized).checkedRc;
+/// Custom-allocated vector.
+alias makeStandardizedResiduals = API!(Diagnostic.standardized).make;
+/// Checked custom calculation.
+alias tryMakeStandardizedResiduals = API!(Diagnostic.standardized).checkedMake;
+/// Required scratch length in elements.
+alias standardizedResidualsWorkspaceSize = API!(Diagnostic.standardized).workspaceSize;
+/// Checked scratch length.
+alias tryStandardizedResidualsWorkspaceSize = API!(Diagnostic.standardized).checkedSize;
+/// Supply one output element per observation and scratch.
+alias standardizedResidualsWithWorkspace = API!(Diagnostic.standardized).workspace;
+/// Checked caller-storage calculation.
+alias tryStandardizedResidualsWithWorkspace = API!(Diagnostic.standardized).checkedWorkspace;
+
+/// Leave-one-out residuals in the original response units.
+alias deletedResiduals = API!(Diagnostic.deleted).get;
+/// Checked calculation.
+alias tryDeletedResiduals = API!(Diagnostic.deleted).checked;
+/// Reference-counted result.
+alias rcDeletedResiduals = API!(Diagnostic.deleted).rc;
+/// Checked reference-counted result.
+alias tryRcDeletedResiduals = API!(Diagnostic.deleted).checkedRc;
+/// Custom-allocated vector.
+alias makeDeletedResiduals = API!(Diagnostic.deleted).make;
+/// Checked custom calculation.
+alias tryMakeDeletedResiduals = API!(Diagnostic.deleted).checkedMake;
+/// Required scratch length in elements.
+alias deletedResidualsWorkspaceSize = API!(Diagnostic.deleted).workspaceSize;
+/// Checked scratch length.
+alias tryDeletedResidualsWorkspaceSize = API!(Diagnostic.deleted).checkedSize;
+/// Supply one output element per observation and scratch.
+alias deletedResidualsWithWorkspace = API!(Diagnostic.deleted).workspace;
+/// Checked caller-storage calculation.
+alias tryDeletedResidualsWithWorkspace = API!(Diagnostic.deleted).checkedWorkspace;
+
+/// Sum of squared deleted residuals. Only temporary scratch is allocated.
+alias press = API!(Diagnostic.press).get;
+/// Checked calculation.
+alias tryPress = API!(Diagnostic.press).checked;
+/// Use a custom allocator for temporary workspace.
+alias makePress = API!(Diagnostic.press).make;
+/// Checked custom calculation.
+alias tryMakePress = API!(Diagnostic.press).checkedMake;
+/// Required scratch length in elements.
+alias pressWorkspaceSize = API!(Diagnostic.press).workspaceSize;
+/// Checked scratch length.
+alias tryPressWorkspaceSize = API!(Diagnostic.press).checkedSize;
+/// Supply scratch only. The score is returned directly.
+alias pressWithWorkspace = API!(Diagnostic.press).workspace;
+/// Checked caller-storage calculation.
+alias tryPressWithWorkspace = API!(Diagnostic.press).checkedWorkspace;
+
+/// Compute all three vectors and PRESS together, sharing the leverage calculation.
+alias olsDiagnostics = API!(Diagnostic.all).get;
+/// Checked calculation.
+alias tryOlsDiagnostics = API!(Diagnostic.all).checked;
+/// Reference-counted result.
+alias rcOlsDiagnostics = API!(Diagnostic.all).rc;
+/// Checked reference-counted result.
+alias tryRcOlsDiagnostics = API!(Diagnostic.all).checkedRc;
+/// Custom result. Release once with disposeOlsDiagnostics.
+alias makeOlsDiagnostics = API!(Diagnostic.all).make;
+/// Checked custom calculation.
+alias tryMakeOlsDiagnostics = API!(Diagnostic.all).checkedMake;
+/// Required scratch length in elements.
+alias olsDiagnosticsWorkspaceSize = API!(Diagnostic.all).workspaceSize;
+/// Checked scratch length.
+alias tryOlsDiagnosticsWorkspaceSize = API!(Diagnostic.all).checkedSize;
+/// Supply 3*n output elements and scratch. The result borrows the output.
+alias olsDiagnosticsWithWorkspace = API!(Diagnostic.all).workspace;
+/// Checked caller-storage calculation.
+alias tryOlsDiagnosticsWithWorkspace = API!(Diagnostic.all).checkedWorkspace;
 
 ///
 version(mir_stat_test_regression)
@@ -379,4 +654,183 @@ unittest
     x[1] = double.infinity;
     assert(fit.tryMakeLeverage(stack, x[]).status == S.nonfiniteInput);
     assert(!stack.live);
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import std.math: fabs, sqrt;
+    double[3] x = [-1, 0, 1], y = [1, 2, 4];
+    auto fit = ols(x[], y[]);
+    auto d = fit.olsDiagnostics(x[]);
+    assert(d.observations == 3);
+    // With one residual degree of freedom, each standardized
+    // residual has magnitude one. Leave-one-out fits are exact.
+    foreach (i, expected; [1.0, -0.5, 1.0])
+    {
+        assert(fabs(d.deletedResiduals[i] - expected) < 1e-14);
+        assert(fabs(d.standardizedResiduals[i] - (i == 1 ? -1 : 1)) < 1e-14);
+    }
+    assert(fabs(d.press - 2.25) < 1e-14);
+    assert(d.press == fit.press(x[]));
+    assert(d.leverage.field == fit.leverage(x[]).field);
+    assert(d.deletedResiduals.field == fit.deletedResiduals(x[]).field);
+    assert(d.standardizedResiduals.field == fit.standardizedResiduals(x[]).field);
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    import std.math: fabs, isNaN, sqrt, ldexp;
+    import std.meta: AliasSeq;
+    alias S = RegressionStatus;
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        // Check every deletion against an independent fit that omits
+        // both the held-out observation and a redundant predictor.
+        T[18] data = [1, 2, 0, 4, -1, 1, 0, -1, 1, 3, 2, 3, 1, 2, 0, 4, -1, 1];
+        T[6] y = [2, 1, 7, 3, 5, 3];
+        auto x = data[].sliced(3, 6);
+        auto fit = ols(x, y[]);
+        auto full = ols!(OlsStorage.comprehensive)(x, y[]);
+        auto a = fit.olsDiagnostics(x);
+        auto b = full.olsDiagnostics;
+        assert(fit.rank == 3 && full.rankDeficient);
+        T trace = 0, score = 0;
+        foreach (i; 0 .. y.length)
+        {
+            T[10] predictors;
+            T[5] response;
+            size_t m;
+            foreach (j; 0 .. y.length) if (i != j)
+            {
+                predictors[m] = x[0, j];
+                predictors[5+m] = x[1, j];
+                response[m++] = y[j];
+            }
+            auto reduced = ols(predictors[].sliced(2, 5), response[]);
+            const expected = y[i] - reduced.predict(x[0 .. 2, i .. i+1])[0];
+            score += expected * expected;
+            const h = a.leverage[i];
+            trace += h;
+            assert(h >= 0 && h <= 1);
+            assert(fabs(h - b.leverage[i]) < 128*T.epsilon);
+            assert(fabs(a.deletedResiduals[i] - expected) < 512*T.epsilon);
+            assert(fabs(b.deletedResiduals[i] - expected) < 512*T.epsilon);
+            const z = fit.residuals[i] / (fit.residualStandardError * sqrt(1-h));
+            assert(fabs(z - b.standardizedResiduals[i]) < 128*T.epsilon);
+        }
+        assert(fabs(trace - 3) < 64*T.epsilon);
+        assert(fabs(a.press / score - 1) < 256*T.epsilon);
+        assert(fabs(full.press / score - 1) < 256*T.epsilon);
+
+        T[3] single = [1, 0, 0], obs = [0, 1, 1];
+        auto unit = ols!(Intercept.exclude)(single[], obs[]);
+        auto singular = unit.olsDiagnostics(single[]);
+        assert(isNaN(singular.deletedResiduals[0]) && isNaN(singular.standardizedResiduals[0]));
+        assert(singular.deletedResiduals[1] == 1 && isNaN(singular.press));
+        const d = ldexp(T(1), 3 - T.mant_dig);
+        single[1] = d;
+        auto near = ols!(Intercept.exclude, OlsStorage.comprehensive)(single[], obs[]);
+        assert(near.leverage[0] == 1);
+        assert(fabs(near.deletedResiduals[0] * d + 1) < 16*T.epsilon);
+        assert(fabs(near.press * d * d - 1) < 16*T.epsilon);
+
+        single[] = 0;
+        auto zero = ols!(Intercept.exclude, OlsStorage.comprehensive)(single[], obs[]);
+        assert(zero.rank == 0 && zero.press == 2 && zero.leverage[0] == 0);
+        auto intercept = ols!"~ 1"(single[], obs[]);
+        assert(intercept.leverage(single[])[0] == T(1)/3);
+        auto perfect = ols!"~ 1"(single[], single[]);
+        assert(perfect.press(single[]) == 0 && isNaN(perfect.standardizedResiduals(single[])[0]));
+        single[0] = 1;
+        auto saturated = ols(single[0 .. 2], obs[0 .. 2]);
+        assert(saturated.leverage(single[0 .. 2])[1] == 1 && isNaN(saturated.press(single[0 .. 2])));
+        auto small = ols!(OlsStorage.compact)(x, y[]);
+        static assert(!__traits(compiles, small.olsDiagnostics(x)));
+        static assert(!__traits(compiles, small.press(x)));
+        assert(bufferSize!T(size_t.max / T.sizeof, 3, 2).status == S.invalidDimensions);
+    }}
+}
+
+version(mir_stat_test_regression)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.regression;
+    alias S = RegressionStatus;
+    double[3] x = [-1, 0, 1], y = [1, 2, 4];
+    enum sizes = olsWorkspaceSize!(double, OlsStorage.comprehensive)(1, 3);
+    double[sizes.result] values;
+    double[sizes.work] scratch;
+    size_t[sizes.order] order;
+    auto model = tryOlsWithWorkspace!(OlsStorage.comprehensive)(x[], y[], values[], scratch[], order[]);
+    assert(model.status == S.success);
+    auto fit = model.value;
+    double[9] output = 42;
+    double[14] work = 17;
+    assert(fit.tryOlsDiagnosticsWorkspaceSize.value == 13);
+    assert(fit.tryOlsDiagnosticsWithWorkspace(output[], work[0 .. 11]).status == S.insufficientWorkspace);
+    assert(fit.tryOlsDiagnosticsWithWorkspace(work[0 .. 9], work[]).status == S.invalidStorage);
+    assert(fit.tryOlsDiagnosticsWithWorkspace(values[0 .. 9], work[]).status == S.invalidStorage);
+    foreach (v; output) assert(v == 42);
+    auto result = fit.tryOlsDiagnosticsWithWorkspace(output[], work[]);
+    assert(result.status == S.success && work[12] == 17);
+    auto d = result.value;
+    static assert(d.borrowed);
+    assert(d.leverage.field is output[0 .. 3] && d.deletedResiduals.field is output[6 .. 9]);
+    auto p = fit.tryPressWithWorkspace(work[]);
+    assert(p.status == S.success && p.value == d.press);
+    assert(fit.tryPressWorkspaceSize.value == 6);
+    assert(fit.tryPressWithWorkspace(x[], work[0 .. 4]).status == S.success);
+    assert(fit.tryPressWithWorkspace(x[], work[0 .. 3]).status == S.insufficientWorkspace);
+    double[3] z;
+    assert(fit.tryStandardizedResidualsWithWorkspace(z[], work[]) == S.success);
+    assert(z[] == d.standardizedResiduals.field);
+    auto owned = fit.tryRcOlsDiagnostics;
+    assert(owned.status == S.success);
+    work[] = 0;
+    values[] = 0;
+    assert(owned.value.deletedResiduals == d.deletedResiduals);
+    version(mir_stat_test_lifetime) static assert(!__traits(compiles, {
+        auto escape(OlsFit!(double, OlsStorage.comprehensive) f) @safe
+        {
+            double[9] data;
+            double[13] temp;
+            return f.tryOlsDiagnosticsWithWorkspace(data[], temp[]);
+        }
+    }));
+}
+
+version(mir_stat_test_regression)
+unittest
+{
+    import mir.stat.regression;
+    import std.experimental.allocator.mallocator: Mallocator;
+    alias S = RegressionStatus;
+    double[4] x = [0, 1, 2, 4], y = [1, 3, 7, 8];
+    auto model = rcOls(x[], y[]);
+    auto rc = model.rcOlsDiagnostics(x[]);
+    auto retained = rc.deletedResiduals;
+    auto copy = rc;
+    rc = typeof(rc).init;
+    assert(copy.deletedResiduals == retained);
+    copy = typeof(copy).init;
+    auto custom = model.makeOlsDiagnostics(Mallocator.instance, x[]);
+    assert(custom.deletedResiduals == retained);
+    assert(custom.press == model.makePress(Mallocator.instance, x[]));
+    double[12] output;
+    double[16] work;
+    auto d = model.olsDiagnosticsWithWorkspace(x[], output[], work[]);
+    assert(d.press == model.pressWithWorkspace(x[], work[]) && d.press == custom.press);
+    assert(d.deletedResiduals == retained);
+    disposeOlsDiagnostics(Mallocator.instance, custom);
+    disposeOlsDiagnostics(Mallocator.instance, custom);
+    assert(!custom.observations);
+    x[3] = 1e5;
+    output[] = 42;
+    assert(model.tryOlsDiagnosticsWithWorkspace(x[], output[], work[]).status == S.numericalFailure);
+    foreach (v; output) assert(v == 42);
 }
