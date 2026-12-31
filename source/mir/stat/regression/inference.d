@@ -437,6 +437,9 @@ private template Buffers(Measure what, C method = C.classical)
     }
 }
 
+/// Coefficient covariance matrix of shape k by k for k coefficients.
+alias covarianceMatrix = CoefficientAPI!(Measure.covariance).get;
+
 /// Compare supplied and retained designs for HC3.
 version(mir_stat_test_regression)
 @safe pure unittest
@@ -459,9 +462,7 @@ version(mir_stat_test_regression)
     assert(output[] == v.field);
 }
 
-/// Coefficient covariance matrix of shape k by k for k coefficients.
-alias covarianceMatrix = CoefficientAPI!(Measure.covariance).get;
-/// ditto
+/// Checked coefficient covariance matrix.
 alias tryCovarianceMatrix = CoefficientAPI!(Measure.covariance).checked;
 /// ditto
 alias rcCovarianceMatrix = CoefficientAPI!(Measure.covariance).rc;
@@ -1583,10 +1584,12 @@ version(mir_stat_test_regression)
     auto v = fit.covarianceMatrix!(C.hc1)(x);
     auto reference = simple.covarianceMatrix!(C.hc1)(rows[0 .. 4]);
     auto ci = fit.confidenceIntervals!(C.hc1)(x, 0.9);
+    auto se = fit.standardErrors!(C.hc1)(x);
     foreach (i; 1 .. 3)
     {
         if (fit.isAliased(i))
         {
+            assert(isNaN(se[i]));
             assert(isNaN(ci[0, i]) && isNaN(ci[1, i]));
             foreach (j; 0 .. 3) assert(isNaN(v[i, j]) && isNaN(v[j, i]));
         }
@@ -1626,4 +1629,46 @@ version(mir_stat_test_regression)
         assert(covariance[0, 0] == (scale > 1 ? double.infinity : 0));
         assert(fabs(model.tStatistics!(C.hc3)(a[])[0] - 1.6255517648356963) < 1e-13);
     }
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.dynamic: transposed;
+    import mir.ndslice.topology: universal, map;
+    import std.math: fabs, sqrt;
+    // Force the scaled solves. Both coefficients have sensitivity
+    // 1/(2*d) in magnitude to the two opposing unit residuals.
+    enum d = 0x1p-1000;
+    double[8] tiny = [1, 0, 0, 0, 1, d, d, 0];
+    double[4] errors = [0, 1, -1, 1];
+    auto z = tiny[].sliced(2, 4);
+    auto f = ols!(Intercept.exclude)(z, errors[], 0);
+    auto se = f.standardErrors!(C.hc0)(z);
+    foreach (v; se.field) assert(fabs(v*d - sqrt(0.5)) < 1e-14);
+
+    // Exercise the predictor offsets, physical row stride and permutation.
+    const double[18] rows = [101, 102, 104, 106, 107, 109, 0, 0, 0,
+                             3, 0, 1, 1, -1, 2, 0, 0, 0];
+    const double[12] columns = [101, 3, 102, 0, 104, 1, 106, 1, 107, -1, 109, 2];
+    const double[6] y = [0, 1, 5, -2, 1, 6];
+    auto x = rows[].sliced(2, 9)[0 .. 2, 0 .. 6];
+    auto xt = columns[].sliced(6, 2).universal.transposed;
+    auto fit = ols(x, y[]);
+    auto v = fit.covarianceMatrix!(C.hc3)(x);
+    assert(fit.covarianceMatrix!(C.hc3)(xt) == v);
+    assert(fit.covarianceMatrix!(C.hc3)(xt.map!"a") == v);
+    auto shifted = x[0].map!"a - 100";
+    double[12] centered;
+    foreach (i; 0 .. 6)
+    {
+        centered[i] = shifted[i];
+        centered[i+6] = x[1, i];
+    }
+    auto center = centered[].sliced(2, 6);
+    auto base = ols(center, y[]).covarianceMatrix!(C.hc3)(center);
+    const expected = base[0, 0] - 200 * base[0, 1] + 10000 * base[1, 1];
+    assert(fabs(v[0, 0] / expected - 1) < 1e-13);
 }
