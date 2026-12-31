@@ -132,7 +132,8 @@ private size_t factorColumns(C, W, P)(scope C columns, scope W tau, scope P orde
     foreach (j; 0 .. tau.length)
     {
         static if (!is(P == typeof(null)))
-        if (j >= fixedLeading)
+        // A wide matrix can still have several candidates at the last reflector.
+        if (j >= fixedLeading && j + 1 < columns.length)
         {
             import std.algorithm.mutation: swap;
             const selected = pivotColumn(columns, j);
@@ -377,6 +378,28 @@ version(mir_stat_test_qr)
         assert(tryQrDecomposeInPlace(empty) == 0);
         assert(order[0] == 0 && order[1] == 1 && order[2] == 2);
     }}
+}
+
+version(mir_stat_test_qr)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+    double[2] tau;
+    size_t[3] order;
+
+    // After a fixed leading column, the sole remaining column still needs a reflector.
+    double[6] tall = [1, 2, 0, 3, 0, 4];
+    auto a = qrStorage(tall[].sliced(3, 2), tau[].sliced, order[0 .. 2].sliced);
+    assert(tryQrDecomposeInPlace(a, 1) == 0);
+    assert(order[0] == 0 && order[1] == 1);
+    assert(tall[3] == -5 && tau[1] != 0);
+
+    // With two candidates in the last row, pivot and swap the entire columns.
+    double[6] wide = [1, 2, 4, 0, 3, -5];
+    auto b = qrStorage(wide[].sliced(2, 3), tau[].sliced, order[].sliced);
+    assert(tryQrDecomposeInPlace(b, 1) == 0);
+    assert(order[0] == 0 && order[1] == 2 && order[2] == 1);
+    assert(wide == [1, 4, 2, 0, -5, 3]);
 }
 
 // Extend an approximate right singular vector of the previous R transpose.
