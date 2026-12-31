@@ -107,18 +107,29 @@ RegressionStatus coefficientsInto(Measure what, M, T)(scope ref const M model,
 
     const k = model.coefficientCount;
     const df = model.residualDegreesOfFreedom;
-    if (!df)
+    const r = model.rank;
+    if (!df || !r)
     {
         result[] = T.nan;
         return RegressionStatus.success;
     }
 
+    // Work in the independent block, scattering into original dimensions.
+    // This also leaves omitted entries unavailable for a perfect fit.
+    auto permutation = model.order.lightScope.field[0 .. r];
+    if (r < k) result[] = T.nan;
     auto residual = model.state.residual;
     const sigma = F(residual.fraction) / sqrt(F(df));
     static if (what == Measure.covariance || what == Measure.errors)
         if (!sigma)
         {
-            result[] = 0;
+            if (r == k) result[] = 0;
+            else foreach (i; permutation)
+            {
+                static if (what == Measure.covariance)
+                    foreach (j; permutation) result[i*k+j] = 0;
+                else result[i] = 0;
+            }
             return RegressionStatus.success;
         }
     static if (what == Measure.confidence)
@@ -127,8 +138,7 @@ RegressionStatus coefficientsInto(Measure what, M, T)(scope ref const M model,
         const critical = criticalValue!F(level, df, criticalShift);
     }
     auto data = model.values.lightScope.field;
-    auto permutation = model.order.lightScope.field;
-    auto rt = lower(model);
+    auto rt = lower(model)[0 .. r, 0 .. r];
     // A tiny off-diagonal can become an ordinary covariance after
     // restoring the residual and predictor scales. Give both solves
     // room below one for subnormal products. Preserve overflow headroom
@@ -138,13 +148,14 @@ RegressionStatus coefficientsInto(Measure what, M, T)(scope ref const M model,
     {
         import std.math: fabs;
         lift = T.mant_dig + 4;
-        foreach (j; 0 .. k)
+        foreach (j; 0 .. r)
             if (fabs(rt[j, j]) < T.epsilon) lift = 0;
     }
     const unit = restoreScale(T(1), lift);
-    auto u = work[0 .. k];
+    auto u = work[0 .. r];
     foreach (i; 0 .. k)
     {
+        if (r < k && model.isAliased(i)) continue;
         int extra;
         F se = 0;
         if (sigma)

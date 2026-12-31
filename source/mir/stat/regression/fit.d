@@ -733,6 +733,47 @@ version(mir_stat_test_regression)
     }}
 }
 
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression.inference;
+    import mir.ndslice.slice: sliced;
+    import std.math: fabs, isNaN;
+    // Shifted predictor, aliased middle row and a nontrivial permutation.
+    double[10] data = [7, 7, 7, 7, 7, 10, 11, 12, 13, 14];
+    double[5] response = [2, 5, 5, 8, 9];
+    auto x = data[].sliced(2, 5);
+    auto y = response[];
+    int unused;
+    auto fit = estimateFit!(Allocation.gc, Intercept.include, OlsStorage.compact)(
+        unused, x, y, -1, true).orThrow();
+    auto reduced = ols(x[1], y);
+    auto cov = fit.covarianceMatrix;
+    auto refCov = reduced.covarianceMatrix;
+    auto ci = fit.confidenceIntervals(0.95);
+    auto refCI = reduced.confidenceIntervals(0.95);
+    foreach (i; 0 .. 3) assert(isNaN(cov[i, 1]) && isNaN(cov[1, i]));
+    assert(isNaN(ci[0, 1]) && isNaN(ci[1, 1]));
+    assert(isNaN(fit.standardErrors[1]) && isNaN(fit.tStatistics[1]) && isNaN(fit.pValues[1]));
+    foreach (i; 0 .. 2)
+    {
+        foreach (j; 0 .. 2)
+        {
+            assert(fabs(cov[2*i, 2*j] - refCov[i, j]) < 1e-12);
+            assert(fabs(ci[i, 2*j] - refCI[i, j]) < 1e-12);
+        }
+        assert(fabs(fit.pValues[2*i] - reduced.pValues[i]) < 1e-12);
+    }
+    assert(fit.fTest.numeratorDegreesOfFreedom == 1 && fit.fTest.denominatorDegreesOfFreedom == 3);
+    assert(fabs(fit.fTest.statistic - 45.63157894736842) < 1e-11);
+    response[] = 1;
+    auto perfect = estimateFit!(Allocation.gc, Intercept.include, OlsStorage.standard)(
+        unused, x, y, -1, true).orThrow();
+    assert(perfect.standardErrors[2] == 0 && isNaN(perfect.standardErrors[1]));
+    auto zero = perfect.covarianceMatrix;
+    assert(zero[0, 2] == 0 && isNaN(zero[1, 2]));
+}
+
 /// Use fully qualified names with a static import.
 version(mir_stat_test_regression)
 @safe pure unittest

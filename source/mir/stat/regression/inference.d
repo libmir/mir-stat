@@ -3,7 +3,10 @@ Classical ordinary least squares inference.
 
 Import `mir.stat.regression` to call these functions on any fitted model,
 including a compact fit. All coefficient results follow the original
-predictor order with the optional intercept first. Estimating the error
+predictor order with the optional intercept first. Aliased coefficients
+have NaN statistics, including both interval endpoints and their entire
+covariance rows and columns. Inference for the remaining coefficients
+uses the independent columns selected by pivoted QR. Estimating the error
 variance requires positive residual degrees of freedom. With none, the
 fit remains valid and the corresponding statistics are NaN.
 For an exact zero residual norm, a nonzero estimate has an infinite
@@ -642,7 +645,7 @@ struct OlsFTest(T)
     T statistic;
     /// Upper-tail probability.
     T pValue;
-    /// Tested slopes, excluding an optional intercept.
+    /// Independent slopes, excluding an optional intercept.
     size_t numeratorDegreesOfFreedom;
     /// Observations minus rank.
     size_t denominatorDegreesOfFreedom;
