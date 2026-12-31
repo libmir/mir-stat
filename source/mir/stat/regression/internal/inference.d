@@ -14,7 +14,7 @@ import std.math: frexp, isFinite, sqrt;
 
 package(mir.stat.regression):
 
-enum Measure { covariance, errors, t, probability, confidence, mean, prediction, report }
+enum Measure { covariance, errors, t, probability, confidence, mean, prediction, point, report }
 
 bool validLevel(real level) @safe pure nothrow @nogc
 {
@@ -271,9 +271,40 @@ RegressionStatus coefficientsInto(Measure what, M, T)(scope ref const M model,
     return RegressionStatus.success;
 }
 
-// Solve R' u = P' z for each new design point. The squared norm of u
-// is the leverage. A new observation contributes one more variance unit.
-RegressionStatus intervalsInto(Measure what, M, X, T)(scope ref const M fit,
+// The transformed design is [R11 R12; 0 R22] in pivot order. After
+// solving R11' u = z1, an estimable point satisfies R12' u = z2.
+// Use a relative rounding allowance for the triangular solve and dot
+// product, local to each dependency. The discarded column norm bounds
+// its discrepancy at every training observation.
+private bool estimable(F, R, T)(scope R rt, scope T[] u, size_t rank, int peak)
+{
+    import mir.math.sum: Summator, Summation;
+    import mir.stat.internal.linearAlgebra.norms: ScaledSquares;
+    import std.algorithm.comparison: max;
+    import std.math: fabs;
+    const rounding = F(16) * u.length * T.epsilon;
+    foreach (j; rank .. u.length)
+    {
+        Summator!(F, Summation.kbn) sum;
+        F magnitude = 0;
+        ScaledSquares!(F, true) discarded;
+        foreach (a; 0 .. rank)
+        {
+            const term = F(rt[j, a]) * u[a];
+            sum.put(term);
+            magnitude += fabs(term);
+        }
+        foreach (a; rank .. j + 1) discarded.put(rt[j, a]);
+        const tail = discarded.norm;
+        const bound = rounding * max(fabs(F(u[j])), magnitude) + restoreScale(tail, -peak);
+        if (!(fabs(sum.sum - u[j]) <= bound)) return false;
+    }
+    return true;
+}
+
+// Share the scaled solve between estimability and interval leverage.
+// Full-rank point prediction bypasses this routine entirely.
+RegressionStatus predictionsInto(Measure what, M, X, T)(scope ref const M fit,
     scope ref X input, scope T[] result, scope T[] work, real level)
 {
     import mir.stat.internal.linearAlgebra.norms: ScaledSquares;
@@ -281,13 +312,18 @@ RegressionStatus intervalsInto(Measure what, M, X, T)(scope ref const M fit,
     static if (is(T == float)) alias F = double;
     else alias F = T;
 
-    const n = result.length / 2;
+    enum point = what == Measure.point;
+    const n = point ? result.length : result.length / 2;
     const k = fit.coefficientCount;
-    const df = fit.residualDegreesOfFreedom;
-    const residual = fit.state.residual;
-    int criticalShift;
-    const critical = df ? criticalValue!F(level, df, criticalShift) : F.nan;
-    const sigma = df ? F(residual.fraction) / sqrt(F(df)) : F.nan;
+    const r = fit.rank;
+    static if (!point)
+    {
+        const df = fit.residualDegreesOfFreedom;
+        const residual = fit.state.residual;
+        int criticalShift;
+        const critical = df ? criticalValue!F(level, df, criticalShift) : F.nan;
+        const sigma = df ? F(residual.fraction) / sqrt(F(df)) : F.nan;
+    }
     auto data = fit.values.lightScope.field;
     auto permutation = fit.order.lightScope.field;
     auto rt = lower(fit);
@@ -295,7 +331,7 @@ RegressionStatus intervalsInto(Measure what, M, X, T)(scope ref const M fit,
     // even a subnormal right-hand side affects the leverage.
     import std.math: fabs;
     bool tinyPivot;
-    foreach (j; 0 .. k)
+    foreach (j; 0 .. r)
         if (fabs(rt[j, j]) < T.min_normal / T.epsilon) tinyPivot = true;
     auto row = work[0 .. k];
     auto u = work[k .. 2*k];
@@ -306,18 +342,39 @@ RegressionStatus intervalsInto(Measure what, M, X, T)(scope ref const M fit,
         auto status = fit.predictPoint!true(input, i, center, base, row);
         if (status != RegressionStatus.success) return status;
         const prediction = cast(T) restoreScale(center, base);
-        if (!isFinite(prediction)) return RegressionStatus.numericalFailure;
-        if (!df || !sigma)
+        static if (!point) if (r == k && (!df || !sigma))
         {
+            if (!isFinite(prediction)) return RegressionStatus.numericalFailure;
             result[i] = result[n+i] = df ? prediction : T.nan;
             continue;
         }
         if (fit.hasIntercept) row[0] = 1;
+        // A zero training column (including a shifted constant) imposes
+        // an exact constraint. Check before a common scale can erase a
+        // tiny nonzero value relative to an unrelated large predictor.
+        if (r < k)
+        {
+            bool mismatch;
+            foreach (a; r .. k)
+            {
+                const j = permutation[a];
+                if (row[j] == data[2*k+j]) continue;
+                size_t b;
+                while (b <= a && !rt[a, b]) ++b;
+                if (b > a) { mismatch = true; break; }
+            }
+            if (mismatch)
+            {
+                result[i] = T.nan;
+                static if (!point) result[n+i] = T.nan;
+                continue;
+            }
+        }
 
         // A prediction can be finite even when a predictor divided by
         // its training unit overflows. Reuse the consumed row for powers
         // of two and put the whole right-hand side on a common scale.
-        int peak = what == Measure.prediction ? 0 : int.min;
+        int peak = what == Measure.prediction && r == k ? 0 : int.min;
         foreach (a, j; permutation)
         {
             F delta = F(row[j]) - data[2*k+j];
@@ -350,7 +407,9 @@ RegressionStatus intervalsInto(Measure what, M, X, T)(scope ref const M fit,
         foreach (a, j; permutation)
             if (u[a]) u[a] = ldexp(u[a], cast(int) row[j] - peak);
         if (retry > peak) row[] = u[];
-        triangularVectorInPlace!(true, TrianglePolicy.lower)(rt, u.sliced);
+        auto block = rt[0 .. r, 0 .. r];
+        auto active = u[0 .. r];
+        if (r) triangularVectorInPlace!(true, TrianglePolicy.lower)(block, active.sliced);
         // The quotient at a tiny pivot may overflow even when the
         // residual scale makes the final interval small. Retry from the
         // saved contrast with extra headroom, without rereading input.
@@ -360,18 +419,48 @@ RegressionStatus intervalsInto(Measure what, M, X, T)(scope ref const M fit,
                 {
                     foreach (a, value; row) u[a] = ldexp(value, peak - retry);
                     peak = retry;
-                    triangularVectorInPlace!(true, TrianglePolicy.lower)(rt, u.sliced);
+                    triangularVectorInPlace!(true, TrianglePolicy.lower)(block, active.sliced);
                     break;
                 }
-        ScaledSquares!(F, true) ss;
-        static if (what == Measure.prediction) ss.put(restoreScale(F(1), -peak));
-        foreach (v; u) ss.put(v);
-        int shift;
-        const fraction = ss.frexpNorm(shift);
-        if (!isFinite(fraction)) return RegressionStatus.numericalFailure;
-        const width = critical * sigma * fraction;
-        bounds(center, base, width, residual.exponent + shift + peak + criticalShift,
-            result[i], result[n+i]);
+        if (r < k)
+        {
+            foreach (v; active) if (!isFinite(v)) return RegressionStatus.numericalFailure;
+            if (!estimable!F(rt, u, r, peak))
+            {
+                result[i] = T.nan;
+                static if (!point) result[n+i] = T.nan;
+                continue;
+            }
+        }
+        if (!isFinite(prediction)) return RegressionStatus.numericalFailure;
+        static if (point) result[i] = prediction;
+        else
+        {
+            if (!df || !sigma)
+            {
+                result[i] = result[n+i] = df ? prediction : T.nan;
+                continue;
+            }
+            ScaledSquares!(F, true) ss;
+            static if (what == Measure.prediction)
+            {
+                // An individual observation adds one variance unit. Delay
+                // this change of scale until after checking estimability.
+                if (peak < 0 && r < k)
+                {
+                    foreach (ref v; active) v = restoreScale(v, peak);
+                    peak = 0;
+                }
+                ss.put(restoreScale(F(1), -peak));
+            }
+            foreach (v; active) ss.put(v);
+            int shift;
+            const fraction = ss.frexpNorm(shift);
+            if (!isFinite(fraction)) return RegressionStatus.numericalFailure;
+            const width = critical * sigma * fraction;
+            bounds(center, base, width, residual.exponent + shift + peak + criticalShift,
+                result[i], result[n+i]);
+        }
     }
     return RegressionStatus.success;
 }

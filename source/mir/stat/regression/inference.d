@@ -17,7 +17,8 @@ Specify a confidence level strictly between zero and one after the other
 arguments. Confidence intervals have two rows. Row zero contains the
 lower bounds and row one the upper bounds. For intervals at new points,
 supply the predictors as for $(D fit.predict), before any workspace
-arguments. Each column corresponds to one new observation. The mean
+arguments. Each column corresponds to one new observation. Non-estimable points
+have NaN in both bounds, as for point prediction. The mean
 interval estimates the conditional mean. The prediction interval also
 includes the variance of one independent new error.
 
@@ -164,7 +165,7 @@ private template Buffers(Measure what)
 {
     import mir.stat.internal.linearAlgebra.types: isObservationSelection, observationColumns;
     import mir.stat.regression.internal.ols: validatePrediction;
-    import mir.stat.regression.internal.inference: intervalsInto;
+    import mir.stat.regression.internal.inference: predictionsInto;
     import mir.ndslice.slice: toSlice;
 
     enum predict = what == Measure.mean || what == Measure.prediction;
@@ -279,7 +280,7 @@ private template Buffers(Measure what)
     private RegressionStatus compute(M, X, T)(scope ref const M fit, scope ref X input,
         scope T[] output, scope T[] work, real level)
     {
-        static if (predict) return intervalsInto!what(fit, input, output, work, level);
+        static if (predict) return predictionsInto!what(fit, input, output, work, level);
         else return coefficientsInto!what(fit, output, work, level);
     }
 }

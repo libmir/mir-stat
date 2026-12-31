@@ -174,7 +174,11 @@ struct OlsFit(T, OlsStorage retention = OlsStorage.standard, Allocation allocati
     Use the training orientation, or pass a rectangular selection of
     observations. A vector represents observations of a single predictor.
     Supply predictor rows in the original order without an intercept row.
-    Constant-only models use only the observation count.
+    Constant-only models use only the observation count. In a deficient
+    model, supply all original predictors. Points inconsistent with the
+    fitted column dependencies return NaN individually. The check uses
+    the transformed design, with allowance for rounding and discarded
+    directions from numerical rank truncation.
 
     Throws: RegressionException for incompatible dimensions, nonfinite
         predictors or numerical failure. Input exceptions propagate.
@@ -222,9 +226,27 @@ struct OlsFit(T, OlsStorage retention = OlsStorage.standard, Allocation allocati
         return allocatePrediction!(Allocation.custom)(allocator, x);
     }
 
+    /// Scratch length in elements for predictWithWorkspace on n new observations.
+    size_t predictWorkspaceSize(size_t n) const scope
+    {
+        return tryPredictWorkspaceSize(n).orThrow();
+    }
+
+    /// Checked sizing query. Empty predictions need no scratch.
+    RegressionResult!size_t tryPredictWorkspaceSize(size_t n) const scope @safe pure nothrow @nogc
+    {
+        alias Result = RegressionResult!size_t;
+        if (!coefficientCount) return Result(RegressionStatus.uninitialized);
+        const extra = n && rankDeficient ? 2*coefficientCount : 0;
+        if (n > size_t.max / T.sizeof - extra) return Result(RegressionStatus.invalidDimensions);
+        return Result(RegressionStatus.success, n + extra);
+    }
+
     /++
-    Predict into caller-owned storage. Supply one output and at least one
-    scratch element per new observation. Both used ranges must be disjoint
+    Predict into caller-owned storage. Supply one output per observation
+    and at least predictWorkspaceSize(n) scratch elements. Nonempty
+    predictions use n elements plus two per original coefficient when
+    rank deficient. Both used ranges must be disjoint
     from each other, the model and all inputs, including any storage hidden
     by computed inputs. The output changes only on success.
     +/
@@ -249,12 +271,14 @@ struct OlsFit(T, OlsStorage retention = OlsStorage.standard, Allocation allocati
         auto status = snapshot.predictionShape(input, n);
         if (status != RegressionStatus.success) return status;
         if (output.length != n) return RegressionStatus.invalidStorage;
-        if (work.length < n) return RegressionStatus.insufficientWorkspace;
         if (!n) return RegressionStatus.success;
+        const size = snapshot.tryPredictWorkspaceSize(n);
+        if (size.status != RegressionStatus.success) return size.status;
+        if (work.length < size.value) return RegressionStatus.insufficientWorkspace;
         status = validatePrediction(input, snapshot.values.lightScope.field, snapshot.order.lightScope.field,
-            output, work[0 .. n]);
+            output, work[0 .. size.value]);
         if (status != RegressionStatus.success) return status;
-        status = snapshot.project(input, work[0 .. n]);
+        status = snapshot.project(input, work[0 .. n], work[n .. size.value]);
         if (status == RegressionStatus.success) output[] = work[0 .. n];
         return status;
     }
@@ -271,20 +295,30 @@ struct OlsFit(T, OlsStorage retention = OlsStorage.standard, Allocation allocati
         if (status != RegressionStatus.success || !n) return Result(status);
         auto output = regressionBuffer!(policy, T)(allocator, n, RegressionStatus.insufficientStorage, status);
         if (status != RegressionStatus.success) return Result(status);
-        static if (policy == Allocation.custom) bool transferred;
-        scope(exit) static if (policy == Allocation.custom)
+        static if (policy == Allocation.custom)
         {
             import std.experimental.allocator: dispose;
-            if (!transferred) allocator.dispose(output.field);
+            bool transferred;
         }
+        scope(exit) static if (policy == Allocation.custom)
+            if (!transferred) allocator.dispose(output.field);
+        AllocatedSlice!(policy, T, 1) scratch;
+        if (snapshot.rankDeficient)
+        {
+            scratch = regressionBuffer!(policy, T)(allocator, 2*snapshot.coefficientCount,
+                RegressionStatus.insufficientWorkspace, status);
+            if (status != RegressionStatus.success) return Result(status);
+        }
+        scope(exit) static if (policy == Allocation.custom)
+            if (scratch.length) allocator.dispose(scratch.field);
         static if (policy == Allocation.custom)
         {
             import mir.stat.regression.internal.ols: validatePrediction;
             status = validatePrediction(input, snapshot.values.lightScope.field, snapshot.order.lightScope.field,
-                output.field);
+                output.field, scratch.field);
             if (status != RegressionStatus.success) return Result(status);
         }
-        status = snapshot.project(input, output.lightScope.field);
+        status = snapshot.project(input, output.lightScope.field, scratch.lightScope.field);
         if (status != RegressionStatus.success) return Result(status);
         static if (policy == Allocation.custom) transferred = true;
         return Result(status, output);
@@ -311,8 +345,10 @@ struct OlsFit(T, OlsStorage retention = OlsStorage.standard, Allocation allocati
     static if (is(T == float)) private alias PredictionType = double;
     else private alias PredictionType = T;
 
-    private RegressionStatus project(X)(scope ref X x, scope T[] output) const scope
+    private RegressionStatus project(X)(scope ref X x, scope T[] output, scope T[] scratch) const scope
     {
+        import mir.stat.regression.internal.inference: Measure, predictionsInto;
+        if (rankDeficient) return predictionsInto!(Measure.point)(this, x, output, scratch, 0);
         import mir.stat.regression.internal.ols: restoreScale;
         import std.math: isFinite;
         foreach (i, ref value; output)
@@ -772,6 +808,71 @@ version(mir_stat_test_regression)
     assert(perfect.standardErrors[2] == 0 && isNaN(perfect.standardErrors[1]));
     auto zero = perfect.covarianceMatrix;
     assert(zero[0, 2] == 0 && isNaN(zero[1, 2]));
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.ndslice.slice: sliced;
+    import mir.stat.regression.inference;
+    import std.math: fabs, isNaN;
+    double[10] data = [1, 2, 3, 4, 5, 3, 5, 7, 9, 11];
+    double[5] response = [2, 5, 5, 8, 9];
+    auto x = data[].sliced(2, 5);
+    auto y = response[];
+    int unused;
+    auto fit = estimateFit!(Allocation.gc, Intercept.include, OlsStorage.compact)(
+        unused, x, y, -1, true).orThrow();
+    double[4] points = [6, 6, 13, 14];
+    auto next = points[].sliced(2, 2);
+    auto values = fit.predict(next);
+    assert(fabs(values[0] - 10.9) < 1e-13 && isNaN(values[1]));
+    auto mean = fit.meanConfidenceIntervals(next, 0.95);
+    auto future = fit.predictionIntervals(next, 0.95);
+    assert(fabs(future[0, 0] - 7.229824) < 1e-6 && fabs(future[1, 0] - 14.57018) < 1e-5);
+    assert(mean[0, 0] > future[0, 0] && mean[1, 0] < future[1, 0]);
+    foreach (i; 0 .. 2) assert(isNaN(mean[i, 1]) && isNaN(future[i, 1]));
+    assert(fit.predictWorkspaceSize(2) == 8 && fit.predictWorkspaceSize(0) == 0);
+    double[8] work;
+    double[2] output = 42;
+    alias S = RegressionStatus;
+    assert(fit.tryPredictWithWorkspace(next, output[], work[0 .. 7]) == S.insufficientWorkspace);
+    assert(output[0] == 42 && output[1] == 42);
+    assert(fit.tryPredictWithWorkspace(next, output[], work[]) == S.success);
+    assert(output[0] == values[0] && isNaN(output[1]));
+    assert(fit.tryPredictWorkspaceSize(size_t.max).status == S.invalidDimensions);
+    points[3] = double.infinity;
+    output[] = 42;
+    assert(fit.tryPredictWithWorkspace(next, output[], work[]) == S.nonfiniteInput);
+    assert(output[0] == 42 && output[1] == 42);
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.ndslice.slice: sliced;
+    import std.math: isNaN;
+    double[9] data = [1, 0, 0, 0, 1, 0, 0, 1, 0];
+    double[3] response = 0;
+    auto x = data[].sliced(3, 3);
+    auto y = response[];
+    int unused;
+    auto model() {
+        return estimateFit!(Allocation.gc, Intercept.exclude, OlsStorage.standard)(
+            unused, x, y, -1, true).orThrow();
+    }
+    double[3] row = [1e16, 1, 2];
+    auto next = row[].sliced(3, 1);
+    assert(isNaN(model().predict(next)[0]));
+    data[7] = 0;
+    row[0] = 1e300;
+    row[2] = 1e-200;
+    assert(isNaN(model().predict(next)[0]));
+    data[6] = 1;
+    data[7] = 1e-17;
+    data[4] = 0;
+    auto near = model();
+    assert(near.rank == 1 && near.predict(x)[1] == 0);
 }
 
 /// Use fully qualified names with a static import.
