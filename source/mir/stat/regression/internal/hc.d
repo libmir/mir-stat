@@ -126,6 +126,20 @@ private struct Scores(C method, bool matrix, T)
             row[intercept] = cast(T) frexp(value, q);
             shifts[intercept] = exponent + p + q;
         }
+        // Bring moderate scores to a common scale once per row instead
+        // of rescaling each of their cross products. A fifth of the
+        // exponent range leaves room for both factors, w^2 and a size_t
+        // number of terms. Keep extreme scores in fraction/exponent form.
+        static if (matrix)
+            foreach (b, ref v; row)
+            {
+                const shift = cast(int) shifts[b];
+                if (shift >= -T.max_exp / 5 && shift <= T.max_exp / 5)
+                {
+                    v = restoreScale(v, shift);
+                    shifts[b] = 0;
+                }
+            }
         foreach (b, j; order)
         {
             const v = w*w * row[b];
