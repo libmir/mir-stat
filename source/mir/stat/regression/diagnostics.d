@@ -36,6 +36,13 @@ deleted variances when subtraction loses precision. Without y, an
 unresolved residual update gives NaN for that row. Comprehensive fits
 already retain y. Recovery can require additional passes over the data.
 
+Cook's distance is z² h/(rank (1-h)), where z is the internally
+studentized residual. It requires positive rank and residual scale,
+and can be defined with one residual degree of freedom. DFFITS is
+the externally studentized residual multiplied by sqrt(h/(1-h)).
+At zero leverage DFFITS is zero for finite studentization and NaN
+for an infinite or undefined studentized residual.
+
 Ordinary results use GC storage. The rc variants share ownership. Pass a
 custom allocator immediately after the fit to a make variant. Dispose an
 individual vector's field once after its final use. Release a combined
@@ -69,7 +76,7 @@ import mir.stat.regression.inference: isFit, Scalar;
 import mir.stat.regression.internal.ols: compatibleOls, validatePrediction, validateResult;
 import mir.stat.regression.internal.diagnostics: visitLeverage;
 
-private enum Diagnostic { leverage, standardized, deleted, press, all, variance, studentized }
+private enum Diagnostic { leverage, standardized, deleted, press, all, variance, studentized, cook, dffits }
 
 /++
 Results of one pass over the training leverages. Vectors share a single
@@ -137,9 +144,12 @@ private struct Collector(Diagnostic what, T, M = void, X = void, Y = void)
             {
                 int b;
                 const c = frexp(root, b);
-                output[i] = df < 2 || !c ? T.nan :
-                    cast(T) restoreScale(e * sqrt(Wide(df - 1)) / (norm.fraction * c),
-                        a - b - norm.exponent);
+                const t = df < 2 || !c ? Wide.nan : e * sqrt(Wide(df - 1)) / (norm.fraction * c);
+                const shift = a - b - norm.exponent;
+                static if (what == Diagnostic.studentized)
+                    output[i] = cast(T) restoreScale(t, shift);
+                else
+                    output[i] = cast(T) restoreScale(t * sqrt(Wide(h)) / c, shift - b);
             }
             return RegressionStatus.success;
         }
@@ -148,7 +158,9 @@ private struct Collector(Diagnostic what, T, M = void, X = void, Y = void)
     enum standardized = all || what == Diagnostic.standardized;
     enum press = all || what == Diagnostic.press;
     static if (what != Diagnostic.leverage) const(T)[] residuals;
-    static if (standardized)
+    enum cook = what == Diagnostic.cook;
+    static if (cook) size_t rank;
+    static if (standardized || cook)
     {
         Wide sigma;
         int scale;
@@ -182,6 +194,15 @@ private struct Collector(Diagnostic what, T, M = void, X = void, Y = void)
             static if (standardized)
                 output[all ? residuals.length + i : i] = !c || !sigma ? T.nan
                     : cast(T) restoreScale(e / (sigma * c), a - scale - b);
+            static if (cook)
+            {
+                import std.math: sqrt;
+                // Square only after dividing by sqrt(rank). Keep both
+                // powers of sqrt(1-h) separate from the exponent.
+                const distance = !rank || !c || !sigma ? Wide.nan :
+                    restoreScale(e * sqrt(Wide(h) / rank) / (sigma * c * c), a - scale - 2*b);
+                output[i] = cast(T) (distance * distance);
+            }
             static if (press || what == Diagnostic.deleted)
             {
                 const d = !c ? Wide.nan : restoreScale(e / (c * c), a - 2*b);
@@ -208,7 +229,8 @@ private template API(Diagnostic what)
     import mir.stat.internal.linearAlgebra.types: isObservationSelection, observationColumns;
     import mir.ndslice.slice: toSlice;
 
-    enum deletion = what == Diagnostic.variance || what == Diagnostic.studentized;
+    enum deletion = what == Diagnostic.variance || what == Diagnostic.studentized ||
+        what == Diagnostic.dffits;
     enum combined = what == Diagnostic.all;
     enum scalar = what == Diagnostic.press;
     enum rows = combined ? 3 : scalar ? 0 : 1;
@@ -326,7 +348,8 @@ private template API(Diagnostic what)
         const n = fit.observations;
         static if (what != Diagnostic.leverage)
             sink.residuals = fit.values.lightScope.field[fit.state.layout.vectors .. fit.state.layout.vectors+n];
-        static if (sink.standardized)
+        static if (sink.cook) sink.rank = fit.rank;
+        static if (sink.standardized || sink.cook)
         {
             alias F = typeof(sink.sigma);
             const df = fit.residualDegreesOfFreedom;
@@ -646,6 +669,48 @@ alias tryStudentizedResidualsWorkspaceSize = API!(Diagnostic.studentized).checke
 alias studentizedResidualsWithWorkspace = API!(Diagnostic.studentized).workspace;
 /// Checked caller-storage calculation.
 alias tryStudentizedResidualsWithWorkspace = API!(Diagnostic.studentized).checkedWorkspace;
+
+/// Cook's distance using the numerical rank and full-model residual scale.
+alias cooksDistance = API!(Diagnostic.cook).get;
+/// Checked calculation.
+alias tryCooksDistance = API!(Diagnostic.cook).checked;
+/// Reference-counted result.
+alias rcCooksDistance = API!(Diagnostic.cook).rc;
+/// Checked reference-counted result.
+alias tryRcCooksDistance = API!(Diagnostic.cook).checkedRc;
+/// Custom-allocated vector.
+alias makeCooksDistance = API!(Diagnostic.cook).make;
+/// Checked custom calculation.
+alias tryMakeCooksDistance = API!(Diagnostic.cook).checkedMake;
+/// Required scratch length in elements.
+alias cooksDistanceWorkspaceSize = API!(Diagnostic.cook).workspaceSize;
+/// Checked scratch length.
+alias tryCooksDistanceWorkspaceSize = API!(Diagnostic.cook).checkedSize;
+/// Supply one output element per observation and scratch.
+alias cooksDistanceWithWorkspace = API!(Diagnostic.cook).workspace;
+/// Checked caller-storage calculation.
+alias tryCooksDistanceWithWorkspace = API!(Diagnostic.cook).checkedWorkspace;
+
+/// Change in fitted value in units of deleted standard error times sqrt(leverage).
+alias dffits = API!(Diagnostic.dffits).get;
+/// Checked calculation.
+alias tryDffits = API!(Diagnostic.dffits).checked;
+/// Reference-counted result.
+alias rcDffits = API!(Diagnostic.dffits).rc;
+/// Checked reference-counted result.
+alias tryRcDffits = API!(Diagnostic.dffits).checkedRc;
+/// Custom-allocated vector.
+alias makeDffits = API!(Diagnostic.dffits).make;
+/// Checked custom calculation.
+alias tryMakeDffits = API!(Diagnostic.dffits).checkedMake;
+/// Required scratch length in elements.
+alias dffitsWorkspaceSize = API!(Diagnostic.dffits).workspaceSize;
+/// Checked scratch length.
+alias tryDffitsWorkspaceSize = API!(Diagnostic.dffits).checkedSize;
+/// Supply one output element per observation and scratch.
+alias dffitsWithWorkspace = API!(Diagnostic.dffits).workspace;
+/// Checked caller-storage calculation.
+alias tryDffitsWithWorkspace = API!(Diagnostic.dffits).checkedWorkspace;
 
 /// Compute all three vectors and PRESS together, sharing the leverage calculation.
 alias olsDiagnostics = API!(Diagnostic.all).get;
@@ -1141,4 +1206,86 @@ unittest
     assertThrown!RegressionException(fit.studentizedResiduals(x[], y[0 .. 3]));
     fit = typeof(fit).init;
     assert(fabs(result[0] - 866.0254) < 1e-3);
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    import std.math: sqrt, fabs, isNaN;
+    double[12] design = [0, 1, 2, 3, 4, 5, 0, 2, 4, 6, 8, 10];
+    double[6] y = [0, 1, 0, 4, 6, 3];
+    auto x = design[].sliced(2, 6);
+    auto fit = ols!(OlsStorage.comprehensive)(x, y[]);
+    assert(fit.rank == 2 && fit.rankDeficient);
+    static assert(!__traits(compiles, fit.cooksDistance(x, y[])));
+    auto h = fit.leverage;
+    auto cook = fit.cooksDistance;
+    auto change = fit.dffits(x, y[]);
+    auto t = fit.studentizedResiduals;
+    foreach (i; 0 .. 6)
+    {
+        double[5] z, v;
+        size_t k;
+        foreach (j; 0 .. 6)
+            if (j != i) { z[k] = design[j]; v[k++] = y[j]; }
+        auto deleted = ols(z[], v[]);
+        auto predictions = deleted.predict(design[0 .. 6]);
+        double sum = 0;
+        foreach (j, p; predictions.field)
+        {
+            const diff = fit.fittedValues[j] - p;
+            sum += diff*diff;
+        }
+        const diff = fit.fittedValues[i] - predictions[i];
+        assert(fabs(cook[i] - sum/(2*fit.residualVariance)) < 1e-12);
+        assert(fabs(change[i] - diff/sqrt(h[i]*deleted.residualVariance)) < 1e-12);
+        assert(fabs(t[i] - (y[i] - predictions[i])*sqrt((1-h[i])/deleted.residualVariance)) < 1e-12);
+    }
+    auto one = ols(design[0 .. 3], y[0 .. 3]);
+    assert(one.cooksDistance(design[0 .. 3])[1] > 0);
+    assert(isNaN(one.dffits(design[0 .. 3])[1]));
+    assert(isNaN(one.deletedResidualVariances(design[0 .. 3])[1]));
+    auto saturated = ols(design[0 .. 2], y[0 .. 2]);
+    assert(isNaN(saturated.cooksDistance(design[0 .. 2])[0]));
+    assert(isNaN(saturated.dffits(design[0 .. 2])[0]));
+    y[] = 2;
+    auto exact = ols!(OlsStorage.comprehensive)(x, y[]);
+    assert(isNaN(exact.cooksDistance[0]) && isNaN(exact.dffits[0]));
+    assert(exact.deletedResidualVariances[0] == 0);
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import std.math: fabs, isNaN, sqrt;
+    import std.meta: AliasSeq;
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        T[4] x = [1, 0, 0, 0], y = [0, -1, 0, 0];
+        auto fit = ols!(Intercept.exclude, OlsStorage.comprehensive)(x[], y[]);
+        assert(isNaN(fit.cooksDistance[0]));
+        assert(isNaN(fit.dffits[0]));
+        assert(fit.studentizedResiduals[1] == -T.infinity && isNaN(fit.dffits[1]));
+        assert(fit.cooksDistance[1] == 0 && fit.dffits[2] == 0);
+        x[] = 0;
+        y[] = [1, 2, 3, 4];
+        fit = ols!(Intercept.exclude, OlsStorage.comprehensive)(x[], y[]);
+        assert(!fit.rank && isNaN(fit.cooksDistance[0]) && fit.dffits[0] == 0);
+        y[] = [1, 0, 0, 0];
+        fit = ols!("~ 1", OlsStorage.comprehensive)(x[], y[]);
+        assert(fit.dffits[0] == T.infinity);
+        const d = T.epsilon / 32;
+        x[] = [d, 1, 0, 0];
+        y[] = [1, 0, d, d];
+        fit = ols!(Intercept.exclude, OlsStorage.comprehensive)(x[], y[]);
+        assert(fit.leverage[1] == 1);
+        assert(fabs(fit.dffits[1]*d*d + 1) < 50*T.epsilon);
+        assert(fabs(fit.cooksDistance[1]*d*d - 3) < 50*T.epsilon);
+    }}
+    double[2] zeros = 0, response = [0x1p900, 0x1p-300];
+    auto zero = ols!(Intercept.exclude)(zeros[], response[]);
+    assert(zero.deletedResidualVariances(zeros[])[0] == 0x1p-600);
 }
