@@ -96,6 +96,98 @@ auto lower(M)(return scope ref const M model)
         .sliced(k, stride)[0 .. k, 0 .. k];
 }
 
+// Consume the scaled standard error before rounding to the output type.
+// Classical and robust inference use the same estimates and tail handling.
+struct CoefficientWriter(Measure what, F)
+{
+    static if (what == Measure.confidence)
+    {
+        F critical;
+        int criticalShift;
+    }
+
+    void prepare(real level, size_t df) @safe pure nothrow @nogc
+    {
+        static if (what == Measure.confidence)
+            critical = criticalValue!F(level, df, criticalShift);
+    }
+
+    void put(M, T)(scope ref const M model, scope T[] result, size_t i, F se, int shift) const
+    {
+        static if (what == Measure.errors)
+            result[i] = cast(T) restoreScale(se, shift);
+        else
+        {
+            const k = model.coefficientCount;
+            const df = model.residualDegreesOfFreedom;
+            auto data = model.values.lightScope.field;
+            // A summary reuses the standard error for all three inference rows.
+            static if (what == Measure.report)
+                result[i] = cast(T) restoreScale(se, shift);
+            // Use the coefficient before conversion back to its original
+            // units. A subnormal estimate can still give an accurate test.
+            const base = power(model.state.responseUnit) - power(data[3*k+i]);
+            F estimate = data[k+i];
+            if (model.hasIntercept && !i)
+            {
+                // Undo predictor shifts in the same order as the solver.
+                import mir.math.sum: Summator, Summation;
+                Summator!(F, Summation.kbn) constant;
+                constant.put(F(model.state.responseOrigin) / model.state.responseUnit);
+                constant.put(estimate);
+                foreach (j; 1 .. k)
+                    constant.put(-(F(data[2*k+j]) / data[3*k+j]) * data[k+j]);
+                estimate = constant.sum;
+            }
+            static if (what == Measure.confidence)
+                bounds(estimate, base, critical * se, shift + criticalShift,
+                    result[i], result[k+i]);
+            else
+            {
+                const scale = shift - base;
+                const t = statistic(estimate, se, scale);
+                static if (what == Measure.t) result[i] = cast(T) t;
+                else
+                {
+                    static if (what == Measure.report)
+                    {
+                        result[k+i] = cast(T) t;
+                        const index = 2*k + i;
+                    }
+                    else alias index = i;
+                    import mir.stat.distribution.students_t: studentsTCCDF;
+                    import std.math: fabs, PI;
+                    if (fabs(t) < F(0.5))
+                        result[index] = cast(T) centralTestPValue(t*t, df);
+                    else if (df == 1 && fabs(t) > 1 / sqrt(F.epsilon) && se)
+                    {
+                        // A Cauchy tail can survive overflow of t.
+                        int exp;
+                        const f = frexp(fabs(estimate), exp);
+                        result[index] = cast(T) restoreScale((2 / F(PI)) * se / f, scale - exp);
+                    }
+                    else if (df == 2 && fabs(t) > 1 / sqrt(F.min_normal))
+                    {
+                        // The two-sided tail is 1/t² to working precision.
+                        // Squaring t first would overflow.
+                        const inverse = 1 / t;
+                        result[index] = cast(T)(inverse * inverse);
+                    }
+                    else
+                    {
+                        const probability = 2 * studentsTCCDF(fabs(t), F(df));
+                        // Recover the final bit when the one-sided tail
+                        // rounded to a subnormal before doubling.
+                        import mir.stat.distribution.f: fCCDF;
+                        result[index] = cast(T)(probability < F.min_normal && df > 2 ?
+                            fCCDF(t*t, F(1), F(df)) : probability);
+                    }
+                }
+            }
+        }
+    }
+}
+
 RegressionStatus coefficientsInto(Measure what, M, T)(scope ref const M model,
     scope T[] result, scope T[] work, real level = 0)
 {
@@ -132,10 +224,10 @@ RegressionStatus coefficientsInto(Measure what, M, T)(scope ref const M model,
             }
             return RegressionStatus.success;
         }
-    static if (what == Measure.confidence)
+    static if (what != Measure.covariance)
     {
-        int criticalShift;
-        const critical = criticalValue!F(level, df, criticalShift);
+        CoefficientWriter!(what, F) writer;
+        writer.prepare(level, df);
     }
     auto data = model.values.lightScope.field;
     auto rt = lower(model)[0 .. r, 0 .. r];
@@ -199,74 +291,7 @@ RegressionStatus coefficientsInto(Measure what, M, T)(scope ref const M model,
                 result[i*k+j] = result[j*k+i] = cast(T) restoreScale(fraction, shift);
             }
         }
-        else static if (what == Measure.errors)
-            result[i] = cast(T) restoreScale(se, e + extra);
-        else
-        {
-            // A summary reuses this solve for all three inference rows.
-            static if (what == Measure.report)
-                result[i] = cast(T) restoreScale(se, e + extra);
-            // Use the coefficient before conversion back to its original
-            // units. A subnormal estimate can still give an accurate test.
-            const base = power(model.state.responseUnit) - power(data[3*k+i]);
-            F estimate = data[k+i];
-            if (model.hasIntercept && !i)
-            {
-                // Undo predictor shifts in the same order as the solver.
-                import mir.math.sum: Summator, Summation;
-                Summator!(F, Summation.kbn) constant;
-                constant.put(F(model.state.responseOrigin) / model.state.responseUnit);
-                constant.put(estimate);
-                foreach (j; 1 .. k)
-                    constant.put(-(F(data[2*k+j]) / data[3*k+j]) * data[k+j]);
-                estimate = constant.sum;
-            }
-            static if (what == Measure.confidence)
-                bounds(estimate, base, critical * se, e + extra + criticalShift,
-                    result[i], result[k+i]);
-            else
-            {
-                const scale = e + extra - base;
-                const t = statistic(estimate, se, scale);
-                static if (what == Measure.t) result[i] = cast(T) t;
-                else
-                {
-                    static if (what == Measure.report)
-                    {
-                        result[k+i] = cast(T) t;
-                        const index = 2*k + i;
-                    }
-                    else alias index = i;
-                    import mir.stat.distribution.students_t: studentsTCCDF;
-                    import std.math: fabs, PI;
-                    if (fabs(t) < F(0.5))
-                        result[index] = cast(T) centralTestPValue(t*t, df);
-                    else if (df == 1 && fabs(t) > 1 / sqrt(F.epsilon) && se)
-                    {
-                        // A Cauchy tail can survive overflow of t.
-                        int exp;
-                        const f = frexp(fabs(estimate), exp);
-                        result[index] = cast(T) restoreScale((2 / F(PI)) * se / f, scale - exp);
-                    }
-                    else if (df == 2 && fabs(t) > 1 / sqrt(F.min_normal))
-                    {
-                        // The two-sided tail is 1/t² to working precision.
-                        // Squaring t first would overflow.
-                        const inverse = 1 / t;
-                        result[index] = cast(T)(inverse * inverse);
-                    }
-                    else
-                    {
-                        const probability = 2 * studentsTCCDF(fabs(t), F(df));
-                        // Recover the final bit when the one-sided tail
-                        // rounded to a subnormal before doubling.
-                        import mir.stat.distribution.f: fCCDF;
-                        result[index] = cast(T)(probability < F.min_normal && df > 2 ?
-                            fCCDF(t*t, F(1), F(df)) : probability);
-                    }
-                }
-            }
-        }
+        else writer.put(model, result, i, se, e + extra);
     }
     return RegressionStatus.success;
 }

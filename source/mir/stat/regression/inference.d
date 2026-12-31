@@ -13,14 +13,18 @@ For an exact zero residual norm, a nonzero estimate has an infinite
 t-statistic and zero p-value. A zero estimate then gives NaN for both.
 Coefficient intervals collapse to their estimates in this case.
 
-Coefficient covariance and standard errors default to classical inference.
+Coefficient inference defaults to classical standard errors.
 Select CovarianceEstimator.hc0 through hc3 explicitly for independent
 errors with unequal variance. HC0 weights each observation by its squared
 residual. HC1 multiplies HC0 by n/(n-rank). HC2 and HC3 divide the HC0
 weights by 1-h and (1-h) squared, respectively, using training leverage h.
 If any complement is zero or unresolved, all HC2 and HC3 entries are NaN.
 
-A standard fit requires the original predictors in training order, including
+Robust coefficient tests and intervals use an approximate Student t
+reference with n-rank degrees of freedom. This choice does not change
+the fitted values, classical overall F-test or prediction intervals.
+
+For robust inference a standard fit requires the original predictors in training order, including
 aliased predictors and excluding the implicit intercept. A comprehensive
 fit can omit the predictors. Compact fits lack residuals and support only
 classical inference. The supplied design must be repeatable because near-unit
@@ -161,70 +165,68 @@ private template CoefficientAPI(Measure what)
         return Buffers!what.into(fit, null, output, work);
     }
 
-    static if (what == Measure.covariance || what == Measure.errors)
+
+    auto get(C method, M, X = typeof(null))(scope auto ref const M fit, scope auto ref X x = X.init)
+        if (accepts!(method, M, X))
     {
-        auto get(C method, M, X = typeof(null))(scope auto ref const M fit, scope auto ref X x = X.init)
-            if (accepts!(method, M, X))
-        {
-            return checked!method(fit, x).orThrow();
-        }
+        return checked!method(fit, x).orThrow();
+    }
 
-        auto checked(C method, M, X = typeof(null))(scope auto ref const M fit, scope auto ref X x = X.init)
-            if (accepts!(method, M, X))
-        {
-            int unused;
-            return Buffers!(what, method).allocateResult!(Allocation.gc)(fit, unused, x);
-        }
+    auto checked(C method, M, X = typeof(null))(scope auto ref const M fit, scope auto ref X x = X.init)
+        if (accepts!(method, M, X))
+    {
+        int unused;
+        return Buffers!(what, method).allocateResult!(Allocation.gc)(fit, unused, x);
+    }
 
-        auto rc(C method, M, X = typeof(null))(scope auto ref const M fit, scope auto ref X x = X.init)
-            if (accepts!(method, M, X))
-        {
-            return checkedRc!method(fit, x).orThrow();
-        }
+    auto rc(C method, M, X = typeof(null))(scope auto ref const M fit, scope auto ref X x = X.init)
+        if (accepts!(method, M, X))
+    {
+        return checkedRc!method(fit, x).orThrow();
+    }
 
-        auto checkedRc(C method, M, X = typeof(null))(scope auto ref const M fit, scope auto ref X x = X.init)
-            if (accepts!(method, M, X))
-        {
-            int unused;
-            return Buffers!(what, method).allocateResult!(Allocation.rc)(fit, unused, x);
-        }
+    auto checkedRc(C method, M, X = typeof(null))(scope auto ref const M fit, scope auto ref X x = X.init)
+        if (accepts!(method, M, X))
+    {
+        int unused;
+        return Buffers!(what, method).allocateResult!(Allocation.rc)(fit, unused, x);
+    }
 
-        auto make(C method, M, A, X = typeof(null))(scope auto ref const M fit, auto ref A allocator,
-            scope auto ref X x = X.init) if (accepts!(method, M, X))
-        {
-            return checkedMake!method(fit, allocator, x).orThrow();
-        }
+    auto make(C method, M, A, X = typeof(null))(scope auto ref const M fit, auto ref A allocator,
+        scope auto ref X x = X.init) if (accepts!(method, M, X))
+    {
+        return checkedMake!method(fit, allocator, x).orThrow();
+    }
 
-        auto checkedMake(C method, M, A, X = typeof(null))(scope auto ref const M fit, auto ref A allocator,
-            scope auto ref X x = X.init) if (accepts!(method, M, X))
-        {
-            return Buffers!(what, method).allocateResult!(Allocation.custom)(fit, allocator, x);
-        }
+    auto checkedMake(C method, M, A, X = typeof(null))(scope auto ref const M fit, auto ref A allocator,
+        scope auto ref X x = X.init) if (accepts!(method, M, X))
+    {
+        return Buffers!(what, method).allocateResult!(Allocation.custom)(fit, allocator, x);
+    }
 
-        void workspace(C method, M, T)(scope auto ref const M fit, scope T[] output, scope T[] work)
-            if (accepts!(method, M, typeof(null)) && is(T == Scalar!M))
-        {
-            checkedWorkspace!method(fit, output, work).orThrow();
-        }
+    void workspace(C method, M, T)(scope auto ref const M fit, scope T[] output, scope T[] work)
+        if (accepts!(method, M, typeof(null)) && is(T == Scalar!M))
+    {
+        checkedWorkspace!method(fit, output, work).orThrow();
+    }
 
-        RegressionStatus checkedWorkspace(C method, M, T)(scope auto ref const M fit,
-            scope T[] output, scope T[] work) if (accepts!(method, M, typeof(null)) && is(T == Scalar!M))
-        {
-            return Buffers!(what, method).into(fit, null, output, work);
-        }
+    RegressionStatus checkedWorkspace(C method, M, T)(scope auto ref const M fit,
+        scope T[] output, scope T[] work) if (accepts!(method, M, typeof(null)) && is(T == Scalar!M))
+    {
+        return Buffers!(what, method).into(fit, null, output, work);
+    }
 
-        void workspace(C method, M, X, T)(scope auto ref const M fit, scope auto ref X x,
-            scope T[] output, scope T[] work) if (accepts!(method, M, X) && is(T == Scalar!M))
-        {
-            checkedWorkspace!method(fit, x, output, work).orThrow();
-        }
+    void workspace(C method, M, X, T)(scope auto ref const M fit, scope auto ref X x,
+        scope T[] output, scope T[] work) if (accepts!(method, M, X) && is(T == Scalar!M))
+    {
+        checkedWorkspace!method(fit, x, output, work).orThrow();
+    }
 
-        RegressionStatus checkedWorkspace(C method, M, X, T)(scope auto ref const M fit,
-            scope auto ref X x, scope T[] output, scope T[] work)
-            if (accepts!(method, M, X) && is(T == Scalar!M))
-        {
-            return Buffers!(what, method).into(fit, x, output, work);
-        }
+    RegressionStatus checkedWorkspace(C method, M, X, T)(scope auto ref const M fit,
+        scope auto ref X x, scope T[] output, scope T[] work)
+        if (accepts!(method, M, X) && is(T == Scalar!M))
+    {
+        return Buffers!(what, method).into(fit, x, output, work);
     }
 }
 
@@ -429,7 +431,7 @@ private template Buffers(Measure what, C method = C.classical)
         {
             static if (is(X == typeof(null))) auto design = fit.design.lightScope;
             else alias design = input;
-            return hcInto!(method, what)(fit, design, output, work);
+            return hcInto!(method, what)(fit, design, output, work, level);
         }
         else return coefficientsInto!what(fit, output, work, level);
     }
@@ -518,6 +520,11 @@ alias tStatisticsWithWorkspace = CoefficientAPI!(Measure.t).workspace;
 /// ditto
 alias tryTStatisticsWithWorkspace = CoefficientAPI!(Measure.t).checkedWorkspace;
 
+/// Scratch elements for the corresponding workspace call, including staged output.
+alias tStatisticsWorkspaceSize = Sizes!(Measure.t).get;
+/// ditto
+alias tryTStatisticsWorkspaceSize = Sizes!(Measure.t).checked;
+
 /// Two-sided Student t probabilities for the coefficient tests.
 alias pValues = CoefficientAPI!(Measure.probability).get;
 /// ditto
@@ -534,6 +541,11 @@ alias tryMakePValues = CoefficientAPI!(Measure.probability).checkedMake;
 alias pValuesWithWorkspace = CoefficientAPI!(Measure.probability).workspace;
 /// ditto
 alias tryPValuesWithWorkspace = CoefficientAPI!(Measure.probability).checkedWorkspace;
+
+/// Scratch elements for the corresponding workspace call, including staged output.
+alias pValuesWorkspaceSize = Sizes!(Measure.probability).get;
+/// ditto
+alias tryPValuesWorkspaceSize = Sizes!(Measure.probability).checked;
 
 /// Pointwise confidence intervals. Pass the confidence level last. Rows are lower and upper bounds.
 auto confidenceIntervals(M)(scope auto ref const M fit, real level)
@@ -594,6 +606,137 @@ RegressionStatus tryConfidenceIntervalsWithWorkspace(M, T)(scope auto ref const 
 {
     return Buffers!(Measure.confidence).into(fit, null, output, work, level);
 }
+
+/// ditto
+auto confidenceIntervals(CovarianceEstimator method, M)(scope auto ref const M fit, real level)
+    if (accepts!(method, M, typeof(null)))
+{
+    return tryConfidenceIntervals!method(fit, level).orThrow();
+}
+
+/// ditto
+auto tryConfidenceIntervals(CovarianceEstimator method, M)(scope auto ref const M fit, real level)
+    if (accepts!(method, M, typeof(null)))
+{
+    int unused;
+    return Buffers!(Measure.confidence, method).allocateResult!(Allocation.gc)(fit, unused, null, level);
+}
+
+/// ditto
+auto rcConfidenceIntervals(CovarianceEstimator method, M)(scope auto ref const M fit, real level)
+    if (accepts!(method, M, typeof(null)))
+{
+    return tryRcConfidenceIntervals!method(fit, level).orThrow();
+}
+
+/// ditto
+auto tryRcConfidenceIntervals(CovarianceEstimator method, M)(scope auto ref const M fit, real level)
+    if (accepts!(method, M, typeof(null)))
+{
+    int unused;
+    return Buffers!(Measure.confidence, method).allocateResult!(Allocation.rc)(fit, unused, null, level);
+}
+
+/// ditto
+auto makeConfidenceIntervals(CovarianceEstimator method, M, A)(scope auto ref const M fit, auto ref A allocator, real level)
+    if (accepts!(method, M, typeof(null)))
+{
+    return tryMakeConfidenceIntervals!method(fit, allocator, level).orThrow();
+}
+
+/// ditto
+auto tryMakeConfidenceIntervals(CovarianceEstimator method, M, A)(scope auto ref const M fit, auto ref A allocator, real level)
+    if (accepts!(method, M, typeof(null)))
+{
+    return Buffers!(Measure.confidence, method).allocateResult!(Allocation.custom)(fit, allocator, null, level);
+}
+
+/// ditto
+void confidenceIntervalsWithWorkspace(CovarianceEstimator method, M, T)(scope auto ref const M fit,
+    scope T[] output, scope T[] work, real level)
+    if (accepts!(method, M, typeof(null)) && is(T == Scalar!M))
+{
+    tryConfidenceIntervalsWithWorkspace!method(fit, output, work, level).orThrow();
+}
+
+/// ditto
+RegressionStatus tryConfidenceIntervalsWithWorkspace(CovarianceEstimator method, M, T)(scope auto ref const M fit,
+    scope T[] output, scope T[] work, real level)
+    if (accepts!(method, M, typeof(null)) && is(T == Scalar!M))
+{
+    return Buffers!(Measure.confidence, method).into(fit, null, output, work, level);
+}
+
+/// ditto
+auto confidenceIntervals(CovarianceEstimator method, M, X)(scope auto ref const M fit,
+    scope auto ref X x, real level)
+    if (accepts!(method, M, X))
+{
+    return tryConfidenceIntervals!method(fit, x, level).orThrow();
+}
+
+/// ditto
+auto tryConfidenceIntervals(CovarianceEstimator method, M, X)(scope auto ref const M fit,
+    scope auto ref X x, real level)
+    if (accepts!(method, M, X))
+{
+    int unused;
+    return Buffers!(Measure.confidence, method).allocateResult!(Allocation.gc)(fit, unused, x, level);
+}
+
+/// ditto
+auto rcConfidenceIntervals(CovarianceEstimator method, M, X)(scope auto ref const M fit,
+    scope auto ref X x, real level)
+    if (accepts!(method, M, X))
+{
+    return tryRcConfidenceIntervals!method(fit, x, level).orThrow();
+}
+
+/// ditto
+auto tryRcConfidenceIntervals(CovarianceEstimator method, M, X)(scope auto ref const M fit,
+    scope auto ref X x, real level)
+    if (accepts!(method, M, X))
+{
+    int unused;
+    return Buffers!(Measure.confidence, method).allocateResult!(Allocation.rc)(fit, unused, x, level);
+}
+
+/// ditto
+auto makeConfidenceIntervals(CovarianceEstimator method, M, A, X)(scope auto ref const M fit, auto ref A allocator,
+    scope auto ref X x, real level)
+    if (accepts!(method, M, X))
+{
+    return tryMakeConfidenceIntervals!method(fit, allocator, x, level).orThrow();
+}
+
+/// ditto
+auto tryMakeConfidenceIntervals(CovarianceEstimator method, M, A, X)(scope auto ref const M fit, auto ref A allocator,
+    scope auto ref X x, real level)
+    if (accepts!(method, M, X))
+{
+    return Buffers!(Measure.confidence, method).allocateResult!(Allocation.custom)(fit, allocator, x, level);
+}
+
+/// ditto
+void confidenceIntervalsWithWorkspace(CovarianceEstimator method, M, X, T)(scope auto ref const M fit,
+    scope auto ref X x, scope T[] output, scope T[] work, real level)
+    if (accepts!(method, M, X) && is(T == Scalar!M))
+{
+    tryConfidenceIntervalsWithWorkspace!method(fit, x, output, work, level).orThrow();
+}
+
+/// ditto
+RegressionStatus tryConfidenceIntervalsWithWorkspace(CovarianceEstimator method, M, X, T)(scope auto ref const M fit,
+    scope auto ref X x, scope T[] output, scope T[] work, real level)
+    if (accepts!(method, M, X) && is(T == Scalar!M))
+{
+    return Buffers!(Measure.confidence, method).into(fit, x, output, work, level);
+}
+
+/// Scratch elements for the corresponding workspace call, including staged output.
+alias confidenceIntervalsWorkspaceSize = Sizes!(Measure.confidence).get;
+/// ditto
+alias tryConfidenceIntervalsWorkspaceSize = Sizes!(Measure.confidence).checked;
 
 /// Pointwise confidence intervals for the conditional mean. Pass new predictors, then the level.
 alias meanConfidenceIntervals = PredictionAPI!(Measure.mean).get;
@@ -813,6 +956,13 @@ version(mir_stat_test_regression)
     auto robust = fit.makeCovarianceMatrix!(C.hc2)(stack, x[]);
     assert(stack.live == 1 && robust == fit.covarianceMatrix!(C.hc2)(x[]));
     stack.dispose(robust.field);
+    auto robustCI = fit.makeConfidenceIntervals!(C.hc2)(stack, x[], 0.95);
+    assert(stack.live == 1 && robustCI == fit.rcConfidenceIntervals!(C.hc2)(x[], 0.95));
+    stack.dispose(robustCI.field);
+    auto stored = ols!(OlsStorage.comprehensive)(x[], y[]);
+    auto storedCI = stored.makeConfidenceIntervals!(C.hc2)(stack, 0.95);
+    assert(stack.live == 1 && storedCI == stored.rcConfidenceIntervals!(C.hc2)(0.95));
+    stack.dispose(storedCI.field);
     try
     {
         cast(void) fit.tryMakeStandardErrors!(C.hc0)(stack, x[].sliced.map!fail);
@@ -1386,4 +1536,94 @@ version(mir_stat_test_regression)
     fit = typeof(fit).init;
     assert(fit.tryStandardErrorsWorkspaceSize!hc.status == S.uninitialized);
     assert(fit.tryRcStandardErrors!hc(x[]).status == S.uninitialized);
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import std.math: fabs;
+    enum hc = CovarianceEstimator.hc3;
+    double[4] x = [0, 1, 2, 3], y = [1, 3, 2, 5];
+    auto fit = ols(x[], y[]);
+    auto full = ols!(OlsStorage.comprehensive)(x[], y[]);
+    auto t = fit.tStatistics!hc(x[]);
+    auto p = full.pValues!hc;
+    auto ci = fit.confidenceIntervals!hc(x[], 0.95);
+    // R lm, HC3, pt and qt with two residual degrees of freedom.
+    assert(fabs(t[0] - 1.6255517648356963) < 1e-13);
+    assert(fabs(t[1] - 1.7023070998987206) < 1e-13);
+    assert(fabs(p[0] - 0.24555313549544022) < 1e-14);
+    assert(fabs(p[1] - 0.23080722883684099) < 1e-14);
+    assert(fabs(ci[0, 0] + 1.8115763060321806) < 1e-12);
+    assert(fabs(ci[1, 1] - 3.8802962244626684) < 1e-12);
+    assert(full.confidenceIntervals!hc(0.95) == ci);
+    assert(fit.tryConfidenceIntervals!hc(x[], 1).status == RegressionStatus.invalidConfidenceLevel);
+    double[4] output;
+    double[14] work;
+    assert(fit.confidenceIntervalsWorkspaceSize!hc == work.length);
+    fit.confidenceIntervalsWithWorkspace!hc(x[], output[], work[], 0.95);
+    assert(output[] == ci.field);
+    full.confidenceIntervalsWithWorkspace!hc(output[], work[], 0.95);
+    assert(output[] == ci.field);
+    assert(full.pValuesWorkspaceSize!hc == 12 && fit.tStatisticsWorkspaceSize!hc == 12);
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    import std.math: fabs, isNaN;
+    double[8] rows = [0, 1, 2, 3, 0, 1, 2, 3];
+    double[4] y = [1, 3, 2, 5];
+    auto x = rows[].sliced(2, 4);
+    auto fit = ols(x, y[]);
+    auto simple = ols(rows[0 .. 4], y[]);
+    auto v = fit.covarianceMatrix!(C.hc1)(x);
+    auto reference = simple.covarianceMatrix!(C.hc1)(rows[0 .. 4]);
+    auto ci = fit.confidenceIntervals!(C.hc1)(x, 0.9);
+    foreach (i; 1 .. 3)
+    {
+        if (fit.isAliased(i))
+        {
+            assert(isNaN(ci[0, i]) && isNaN(ci[1, i]));
+            foreach (j; 0 .. 3) assert(isNaN(v[i, j]) && isNaN(v[j, i]));
+        }
+        else
+        {
+            assert(fabs(v[i, i] - reference[1, 1]) < 1e-14);
+            assert(fabs(v[0, i] - reference[0, 1]) < 1e-14);
+        }
+    }
+    auto flat = ols!("~ 1", OlsStorage.comprehensive)(x, y[]);
+    // HC1 and HC2 both reduce to the usual variance of the sample mean.
+    assert(fabs(flat.standardErrors!(C.hc2)[0] / flat.standardErrors[0] - 1) < 1e-14);
+    auto saturated = ols(rows[0 .. 2], y[0 .. 2]);
+    assert(isNaN(saturated.standardErrors!(C.hc0)(rows[0 .. 2])[0]));
+    rows[1] = double.infinity;
+    assert(saturated.tryStandardErrors!(C.hc0)(rows[0 .. 2]).status == RegressionStatus.nonfiniteInput);
+    rows[] = 0;
+    auto zero = ols!(Intercept.exclude)(rows[0 .. 4], y[]);
+    assert(isNaN(zero.pValues!(C.hc1)(rows[0 .. 4])[0]));
+    rows[0] = 1;
+    auto unit = ols(rows[0 .. 4], y[]);
+    assert(isNaN(unit.covarianceMatrix!(C.hc2)(rows[0 .. 4])[0, 0]));
+    assert(!isNaN(unit.standardErrors!(C.hc0)(rows[0 .. 4])[0]));
+
+    y[] = 3;
+    auto exact = ols!("~ 1", OlsStorage.comprehensive)(x, y[]);
+    assert(exact.tStatistics!(C.hc3)[0] == double.infinity);
+    assert(exact.pValues!(C.hc3)[0] == 0);
+    assert(exact.confidenceIntervals!(C.hc3)(0.95).field == [3.0, 3.0]);
+
+    // A finite SE and test can survive an unrepresentable variance.
+    foreach (scale; [0x1p600, 0x1p-600])
+    {
+        double[4] a = [0, 1, 2, 3], b = [scale, 3*scale, 2*scale, 5*scale];
+        auto model = ols(a[], b[]);
+        auto covariance = model.covarianceMatrix!(C.hc3)(a[]);
+        assert(covariance[0, 0] == (scale > 1 ? double.infinity : 0));
+        assert(fabs(model.tStatistics!(C.hc3)(a[])[0] - 1.6255517648356963) < 1e-13);
+    }
 }

@@ -7,7 +7,7 @@ Copyright: 2026 Mir Stat Authors.
 module mir.stat.regression.internal.hc;
 
 import mir.stat.regression.errors: RegressionStatus;
-import mir.stat.regression.internal.inference: Measure, lower;
+import mir.stat.regression.internal.inference: Measure, lower, CoefficientWriter;
 import mir.stat.regression.internal.ols: restoreScale;
 import std.math: fabs, frexp, isFinite, sqrt;
 import mir.stat.regression.inference: CovarianceEstimator;
@@ -147,7 +147,7 @@ package(mir.stat.regression) size_t hcScratch(Measure what)(size_t k, size_t ran
 }
 
 package(mir.stat.regression) S hcInto(C method, Measure what, M, X, T)(
-    scope ref const M fit, scope ref X input, scope T[] result, scope T[] work)
+    scope ref const M fit, scope ref X input, scope T[] result, scope T[] work, real level = 0)
 {
     import mir.stat.regression.internal.diagnostics: tinyPivot, visitScores;
     static assert(method != C.classical);
@@ -177,12 +177,18 @@ package(mir.stat.regression) S hcInto(C method, Measure what, M, X, T)(
     static if (method == C.hc1) const factor = F(fit.observations) / df;
     else enum F factor = 1;
 
+    static if (!matrix)
+    {
+        CoefficientWriter!(what, F) writer;
+        writer.prepare(level, df);
+    }
     if (r < k)
         foreach (i; 0 .. k)
             if (fit.isAliased(i))
             {
                 static if (matrix)
                     foreach (j; 0 .. k) result[i*k+j] = result[j*k+i] = T.nan;
+                else static if (what == Measure.confidence) result[i] = result[k+i] = T.nan;
                 else result[i] = T.nan;
             }
     auto order = fit.order.lightScope.field[0 .. r];
@@ -201,7 +207,8 @@ package(mir.stat.regression) S hcInto(C method, Measure what, M, X, T)(
             const value = (F(sums[j]) + correction[j]) * factor;
             const p = cast(int) powers[j];
             const se = sqrt(value);
-            result[j] = cast(T) restoreScale(se, p / 2);
+            // Diagonal contributions always have an even binary exponent.
+            writer.put(fit, result, j, se, p / 2);
         }
     }
     return S.success;
