@@ -1510,3 +1510,27 @@ version(mir_stat_test_regression)
         assert(fabs(fit.deletedResidualVariances(x[], y[])[i] / (noise*noise) - 1) < 1e-14);
     }
 }
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import std.math: fabs, sqrt;
+    // Normalizing two equal surviving entries by sqrt(2) twice can
+    // swamp the residual at the observation with a zero predictor.
+    foreach (scale; [1.0, 0x1p-600, 0x1p600])
+    foreach (noise; [0.0, 0x1p-70])
+    {
+        double[4] x = [scale, scale, scale, 0], y = [3, 1, 1, noise];
+        auto full = ols!(Intercept.exclude, OlsStorage.comprehensive)(x[], y[]);
+        auto standard = ols!(Intercept.exclude)(x[], y[]);
+        auto direct = full.olsInfluence;
+        auto supplied = standard.olsInfluence(x[], y[]);
+        foreach (report; [direct, supplied])
+        {
+            assert(report.deletedResidualVariances[0] == noise*noise/2);
+            if (noise) assert(fabs(report.dffits[0]*noise - 2*sqrt(2.0/3)) < 1e-14);
+            else assert(report.studentizedResiduals[0] == double.infinity);
+        }
+    }
+}

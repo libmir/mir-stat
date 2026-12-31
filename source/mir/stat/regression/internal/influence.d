@@ -95,37 +95,47 @@ private RegressionStatus coordinates(M, X, R, T)(scope ref const M fit,
 private RegressionStatus singlePredictor(M, X, Y, T, F)(scope ref const M fit,
     scope ref X x, scope ref Y y, size_t i, scope T[] work, out OlsNorm!F norm)
 {
+    import mir.stat.regression.internal.fit: PredictionSum;
     const n = fit.observations;
     auto row = work[0 .. 1];
-    F origin;
+    // A power of two preserves equal entries exactly. Normalizing
+    // twice by a rounded Euclidean norm can introduce a residual
+    // even when all nonzero predictor entries fit exactly.
+    F largest = 0;
+    foreach (j; 0 .. n)
+    {
+        if (j == i) continue;
+        auto status = readRow(fit, x, j, row);
+        if (status != RegressionStatus.success) return status;
+        if (fabs(row[0]) > largest) largest = fabs(row[0]);
+    }
+    int scale;
+    frexp(largest, scale);
+    --scale;
+    Sum!F xx;
+    PredictionSum!F xy;
+    foreach (j; 0 .. n)
+    {
+        if (j == i) continue;
+        auto status = readRow(fit, x, j, row);
+        if (status != RegressionStatus.success) return status;
+        const v = restoreScale(F(row[0]), -scale);
+        xx.put(v * v);
+        xy.put(v, 0, 1, y[j]);
+    }
     int shift;
-    units!T(y, i, false, origin, shift);
-    ScaledSquares!(F, true) direction, residual;
+    const slope = xy.scaledValue(1, shift) / xx.sum;
+    ScaledSquares!(F, true) residual;
     foreach (j; 0 .. n)
     {
         if (j == i) continue;
         auto status = readRow(fit, x, j, row);
         if (status != RegressionStatus.success) return status;
-        direction.put(row[0]);
-    }
-    const length = direction.norm;
-    Sum!F projection;
-    foreach (j; 0 .. n)
-    {
-        if (j == i) continue;
-        auto status = readRow(fit, x, j, row);
-        if (status != RegressionStatus.success) return status;
-        projection.put((row[0] / length) * restoreScale(F(y[j]), -shift));
-    }
-    foreach (j; 0 .. n)
-    {
-        if (j == i) continue;
-        auto status = readRow(fit, x, j, row);
-        if (status != RegressionStatus.success) return status;
-        residual.put(restoreScale(F(y[j]), -shift) - (row[0] / length) * projection.sum);
+        int power;
+        const fraction = frexp(F(row[0]), power);
+        residual.put(F(y[j]) - restoreScale(fraction * slope, power - scale + shift));
     }
     norm.fraction = residual.frexpNorm(norm.exponent);
-    norm.exponent += shift;
     return RegressionStatus.success;
 }
 
