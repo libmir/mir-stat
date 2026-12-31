@@ -527,7 +527,7 @@ private auto estimateFit(Allocation allocation, alias spec, OlsStorage storage, 
         if (status != RegressionStatus.success) return Result(status);
     }
     status = solve!constant(predictors, response, dims, threshold, fit.values.lightScope.field,
-        work.lightScope.field, fit.order.lightScope.field, fit.state);
+        work.lightScope.field, fit.order.lightScope.field, false, fit.state);
     if (status != RegressionStatus.success) return Result(status);
     static if (allocation == Allocation.custom) transferred = true;
     return Result(status, fit);
@@ -641,7 +641,7 @@ auto tryOrdinaryLeastSquaresWithWorkspace(alias spec = Intercept.include,
         fit.state.layout.result, fit.state.layout.work, 2*k);
     if (status != RegressionStatus.success) return Result(status);
     status = solve!constant(predictors, response, dims, threshold, result,
-        work, order[k .. 2*k], fit.state);
+        work, order[k .. 2*k], false, fit.state);
     if (status != RegressionStatus.success) return Result(status);
     order[0 .. k] = order[k .. 2*k];
     fit.order = order[0 .. k].sliced;

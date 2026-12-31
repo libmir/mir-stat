@@ -249,7 +249,7 @@ private int exponentOf(T)(T unit)
 RegressionStatus solve(bool intercept, X, Y, T, Capture = typeof(null))(scope auto ref X predictors,
     scope auto ref Y response, OlsDimensions dims, T tolerance,
     scope T[] output, scope T[] work, scope size_t[] permutation,
-    scope auto ref Capture fit = Capture.init)
+    bool allowAliased = false, scope auto ref Capture fit = Capture.init)
 {
     import mir.math.sum: Summator, Summation;
     import mir.ndslice.dynamic: transposed;
@@ -298,12 +298,26 @@ RegressionStatus solve(bool intercept, X, Y, T, Capture = typeof(null))(scope au
 
     auto factor = qrStorage(columns.universal.transposed, tau.sliced, permutation[0 .. k].sliced);
     if (tryQrDecomposeInPlace(factor, intercept)) return RegressionStatus.numericalFailure;
-    if (qrRank(factor, tolerance, scratch) != k) return RegressionStatus.rankDeficient;
+    const rank = qrRank(factor, tolerance, scratch);
+    if (rank != k && !allowAliased) return RegressionStatus.rankDeficient;
     auto beta = scratch[0 .. k];
-    static if (fitting) auto projected = work[dims.workspace .. dims.workspace + k];
+    static if (fitting) auto projected = work[dims.workspace .. dims.workspace + rank];
     else enum projected = null;
-    if (!tryQrSolveInto(factor, rhs.sliced, beta.sliced, projected))
-        return RegressionStatus.numericalFailure;
+    if (rank == k)
+    {
+        if (!tryQrSolveInto(factor, rhs.sliced, beta.sliced, projected))
+            return RegressionStatus.numericalFailure;
+    }
+    else
+    {
+        // Reuse the second half of the rank scratch for the reduced solution.
+        auto leading = factor.leading(rank);
+        auto active = scratch[k .. k + rank];
+        if (!tryQrSolveInto(leading, rhs.sliced, active.sliced, projected))
+            return RegressionStatus.numericalFailure;
+        beta[] = 0;
+        foreach (i, value; active) beta[permutation[i]] = value;
+    }
     static if (fitting) scratch[k .. $] = beta[];
 
     const yExponent = exponentOf(yUnit);
@@ -337,6 +351,9 @@ RegressionStatus solve(bool intercept, X, Y, T, Capture = typeof(null))(scope au
             yOrigin, yUnit))
             return RegressionStatus.numericalFailure;
     }
+    // Keep omitted terms zero during back-transformation and prediction.
+    // Mark only the published estimates as unavailable.
+    foreach (j; permutation[rank .. k]) beta[j] = T.nan;
     output[0 .. k] = beta[];
     return RegressionStatus.success;
 }

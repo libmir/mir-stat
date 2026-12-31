@@ -5,7 +5,7 @@ Copyright: 2026 Mir Stat Authors.
 +/
 module mir.stat.regression.internal.formula;
 
-import mir.stat.regression.coefficients: Intercept;
+import mir.stat.regression.coefficients: Intercept, RankPolicy;
 import std.traits: Unqual;
 
 private string compact(string formula) @safe pure
@@ -19,7 +19,33 @@ private string compact(string formula) @safe pure
 
 // Resolve the specification before instantiating the numerical solver.
 // No formula or variable names are evaluated at run time.
-package(mir.stat.regression) template OlsSpec(alias spec)
+package(mir.stat.regression) template OlsSpec(alias option, RankPolicy policy = RankPolicy.requireFull,
+    RankPolicy fallback = RankPolicy.requireFull)
+{
+    static if (is(typeof(option)) && is(Unqual!(typeof(option)) == RankPolicy))
+    {
+        enum spec = Intercept.include;
+        enum selected = option;
+        enum suppliedOnce = policy == fallback;
+    }
+    else
+    {
+        alias spec = option;
+        enum selected = policy;
+        enum suppliedOnce = true;
+    }
+    alias formula = OlsFormula!spec;
+    enum valid = suppliedOnce && formula.valid &&
+        (selected == RankPolicy.allowAliased || selected == RankPolicy.requireFull);
+    static if (valid)
+    {
+        enum constant = formula.constant;
+        enum only = formula.only;
+        enum allowAliased = selected == RankPolicy.allowAliased;
+    }
+}
+
+private template OlsFormula(alias spec)
 {
     static if (is(typeof(spec)) && is(Unqual!(typeof(spec)) == Intercept))
     {
