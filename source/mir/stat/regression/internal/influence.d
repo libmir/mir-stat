@@ -139,105 +139,205 @@ private RegressionStatus singlePredictor(M, X, Y, T, F)(scope ref const M fit,
     return RegressionStatus.success;
 }
 
-// Reconstruct Hji from two rows of the retained basis. With original y,
-// project the shifted response (zero at i) and then remove the indicator.
-// Without y we can only update the retained, rounded residuals.
-private RegressionStatus projected(M, X, Y, T, F)(scope ref const M fit,
-    scope ref X x, scope ref Y y, size_t i, F root, F ratio, scope T[] work, out OlsNorm!F norm)
+private void accumulate(T, F)(scope T[] high, scope T[] low, scope T[] row, F value)
 {
-    const n = fit.observations;
-    const r = fit.rank;
-    auto ui = work[0 .. r];
-    auto u = work[r .. 2*r];
-    auto rt = lower(fit);
-    const tiny = tinyPivot(rt, r);
-    auto status = coordinates(fit, x, i, rt, ui, tiny);
-    if (status != RegressionStatus.success) return status;
-    static if (!is(Y == typeof(null)))
+    foreach (a, v; row)
     {
-        F origin;
-        int shift;
-        units!T(y, i, fit.hasIntercept, origin, shift);
-        auto b = work[2*r .. 3*r];
-        auto low = work[3*r .. 4*r];
-        b[] = 0;
-        low[] = 0;
-        Sum!F correction;
-        foreach (j; 0 .. n)
-        {
-            if (j == i) continue;
-            status = coordinates(fit, x, j, rt, u, tiny);
-            if (status != RegressionStatus.success) return status;
-            const v = restoreScale(F(y[j]) - origin, -shift);
-            Sum!F h;
-            foreach (a, value; u)
-            {
-                h.put(F(value) * ui[a]);
-                const term = value * v;
-                const next = cast(T) (b[a] + term);
-                low[a] += cast(T) (fabs(b[a]) >= fabs(term)
-                    ? (b[a] - next) + term : (term - next) + b[a]);
-                b[a] = next;
-            }
-            correction.put((h.sum / root) * v);
-        }
-        ratio = -correction.sum;
+        const term = F(v) * value;
+        const next = cast(T) (high[a] + term);
+        low[a] += cast(T) (fabs(high[a]) >= fabs(term)
+            ? (high[a] - next) + term : (term - next) + high[a]);
+        high[a] = next;
     }
-    else auto errors = fit.residuals.lightScope;
-    ScaledSquares!(F, true) residual;
-    foreach (j; 0 .. n)
+}
+
+private F dot(F, T)(scope T[] x, scope T[] y)
+{
+    Sum!F sum;
+    foreach (j, v; x) sum.put(F(v) * y[j]);
+    return sum.sum;
+}
+
+// Let B be the retained orthonormal basis without row i and Z the
+// corresponding transformed design. The vector w = B u_i = Z R^-1 u_i
+// is tiny at high leverage. Form it in design coordinates, where a
+// dominant predictor can be small on every remaining row. Remove any
+// leakage into the other directions with (I - B B') w = h_i w.
+// Only the direction matters, so the caller normalizes it separately.
+private RegressionStatus refineDirection(M, X, R, T, F)(scope ref const M fit,
+    scope ref X x, size_t i, scope R rt, const F root, scope T[] weights,
+    scope T[] row, scope T[] high, scope T[] low, bool tiny)
+{
+    import mir.ndslice.dynamic: transposed;
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: universal;
+    import mir.stat.internal.linearAlgebra.qr: scaledBackSubstitution;
+    const r = weights.length;
+    auto upper = rt[0 .. r, 0 .. r].universal.transposed;
+    if (!scaledBackSubstitution(upper, weights.sliced)) return RegressionStatus.numericalFailure;
+    high[] = 0;
+    low[] = 0;
+    foreach (j; 0 .. fit.observations)
     {
         if (j == i) continue;
-        status = coordinates(fit, x, j, rt, u, tiny);
+        auto status = readRow(fit, x, j, row);
         if (status != RegressionStatus.success) return status;
-        Sum!F h, value;
-        foreach (a, v; u)
-        {
-            h.put(F(v) * ui[a]);
-            static if (!is(Y == typeof(null)))
-            {
-                value.put(-F(v) * b[a]);
-                value.put(-F(v) * low[a]);
-            }
-        }
-        static if (is(Y == typeof(null)))
-            value.put(restoreScale(F(errors[j]), -fit.state.residual.exponent));
-        else value.put(restoreScale(F(y[j]) - origin, -shift));
-        value.put((h.sum / root) * ratio);
-        residual.put(value.sum);
+        const w = dot!F(row, weights) / root;
+        if (!solveContrast(rt, row, tiny)) return RegressionStatus.numericalFailure;
+        accumulate(high, low, row, w);
     }
-    norm.fraction = residual.frexpNorm(norm.exponent);
-    static if (is(Y == typeof(null)))
-    {
-        if (residual.norm <= 32 * (r + 1) * T.epsilon) norm.fraction = F.nan;
-        norm.exponent += fit.state.residual.exponent;
-    }
-    else norm.exponent += shift;
+    foreach (a; 0 .. r) high[a] = cast(T) ((F(high[a]) + low[a]) * root);
+    if (!scaledBackSubstitution(upper, high.sliced)) return RegressionStatus.numericalFailure;
+    foreach (a; 0 .. r) weights[a] -= high[a];
     return RegressionStatus.success;
 }
 
-// e * 2^^a is the possibly recovered residual. Preserve the exponent
+// For high leverage, project onto B B' plus its missing component
+// h_i q q' / (q' q), where q is the refined direction above. At
+// ordinary leverage use q = B u_i / sqrt(1-h_i), so q'q = h_i.
+// Either the original response or the full-model residuals have
+// the same projection error on the surviving rows.
+private RegressionStatus projected(M, X, Y, T, F)(scope ref const M fit,
+    scope ref X x, scope ref Y y, size_t i, bool refine, scope T[] work, ref Deletion!F result)
+{
+    import std.math: isFinite;
+    const r = fit.rank;
+    auto weights = work[0 .. r];
+    auto row = work[r .. 2*r];
+    auto b = work[2*r .. 3*r];
+    auto low = work[3*r .. 4*r];
+    auto rt = lower(fit);
+    const tiny = tinyPivot(rt, r);
+    const root = result.root;
+    auto status = coordinates(fit, x, i, rt, weights, tiny);
+    if (status != RegressionStatus.success) return status;
+    if (refine)
+    {
+        status = refineDirection(fit, x, i, rt, root, weights, row, b, low, tiny);
+        if (status != RegressionStatus.success) return status;
+    }
+
+    auto errors = fit.residuals.lightScope;
+    const base = fit.state.residual.exponent;
+    static if (is(Y == typeof(null)))
+    {
+        alias response = errors;
+        const shift = base;
+        const origin = F(0);
+    }
+    else
+    {
+        alias response = y;
+        F origin;
+        int shift;
+        units!T(y, i, fit.hasIntercept, origin, shift);
+    }
+    b[] = 0;
+    low[] = 0;
+    Sum!F qq, qy, qe;
+    ScaledSquares!(F, true) residual;
+    F correction;
+    foreach (pass; 0 .. 2)
+    {
+        foreach (j; 0 .. fit.observations)
+        {
+            if (j == i) continue;
+            status = readRow(fit, x, j, row);
+            if (status != RegressionStatus.success) return status;
+            // Refined weights act on the design, ordinary ones on B.
+            F q;
+            if (refine) q = dot!F(row, weights) / root;
+            if (!solveContrast(rt, row, tiny)) return RegressionStatus.numericalFailure;
+            if (!refine) q = dot!F(row, weights) / root;
+            const v = restoreScale(F(response[j]) - origin, -shift);
+            if (!pass)
+            {
+                if (refine)
+                {
+                    qq.put(q * q);
+                    qe.put(q * restoreScale(F(errors[j]), -base));
+                }
+                qy.put(q * v);
+                accumulate(b, low, row, v);
+            }
+            else
+            {
+                Sum!F value;
+                value.put(v);
+                value.put(-q * correction);
+                // Split h = 1 - root². Rounding it to one first can
+                // leave a spurious term from B B' in a near-exact fit.
+                if (refine) value.put(q * correction * result.root * result.root);
+                foreach (a, u; row)
+                {
+                    value.put(-F(u) * b[a]);
+                    value.put(-F(u) * low[a]);
+                }
+                residual.put(value.sum);
+            }
+        }
+        if (pass) break;
+        correction = qy.sum;
+        if (refine)
+        {
+            // The ratio of surviving to omitted direction lengths is
+            // sqrt((1-h)/h). Use orthogonality to recover the residual
+            // at i instead of dividing its rounded value by a tiny root.
+            status = readRow(fit, x, i, row);
+            if (status != RegressionStatus.success) return status;
+            const omitted = dot!F(row, weights);
+            const length = sqrt(qq.sum);
+            const ratio = root * length / omitted;
+            if (!(ratio > 0) || !isFinite(ratio)) return RegressionStatus.numericalFailure;
+            const h = 1 / (1 + ratio * ratio);
+            result.root = ratio * sqrt(h);
+            result.e = -ratio * (qe.sum / length);
+            result.exponent = base;
+            correction /= qq.sum;
+        }
+    }
+    result.norm.fraction = residual.frexpNorm(result.norm.exponent);
+    static if (is(Y == typeof(null)))
+        if (residual.norm <= 32 * (r + 1) * T.epsilon) result.norm.fraction = F.nan;
+    result.norm.exponent += shift;
+    return RegressionStatus.success;
+}
+
+package(mir.stat.regression) struct Deletion(F)
+{
+    F root;
+    F e;
+    int exponent;
+    OlsNorm!F norm;
+}
+
+// e * 2^^exponent is the possibly recovered residual. Preserve the exponent
 // of the deleted norm through studentization even when its square rounds
 // to zero or infinity. NaN represents an unavailable row, not a failed fit.
 package(mir.stat.regression) RegressionStatus deletedNorm(M, X, Y, T, F)(
     scope ref const M fit, scope ref X x, scope ref Y y, size_t i,
-    F root, F e, int a, scope T[] work, out OlsNorm!F norm)
+    scope T[] work, ref Deletion!F result)
 {
+    const root = result.root;
+    result.norm = OlsNorm!F.init;
     if (!root || fit.residualDegreesOfFreedom < 2)
     {
-        norm.fraction = F.nan;
+        result.norm.fraction = F.nan;
         return RegressionStatus.success;
     }
     const total = fit.state.residual;
     if (!total.fraction) return RegressionStatus.success;
     int b;
     const c = frexp(root, b);
-    const ratio = restoreScale(e / (c * F(total.fraction)), a - b - total.exponent);
+    const ratio = restoreScale(result.e / (c * F(total.fraction)), result.exponent - b - total.exponent);
     const remaining = (1 - fabs(ratio)) * (1 + fabs(ratio));
-    // Below this threshold the subtraction loses about half the digits.
-    if (remaining > 4 * sqrt(T.epsilon))
+    // Error in h is magnified by 1/(1-h), then again by subtraction.
+    // A single predictor already uses the surviving column norm.
+    const threshold = 4 * sqrt(T.epsilon);
+    const sensitive = fit.rank > 1 && root < 0.5;
+    if (remaining * (sensitive ? root * root : 1) > threshold)
     {
-        norm = OlsNorm!F(total.fraction * sqrt(remaining), total.exponent);
+        result.norm = OlsNorm!F(total.fraction * sqrt(remaining), total.exponent);
         return RegressionStatus.success;
     }
     if (!fit.rank)
@@ -245,7 +345,7 @@ package(mir.stat.regression) RegressionStatus deletedNorm(M, X, Y, T, F)(
         ScaledSquares!(F, true) remainingErrors;
         foreach (j, v; fit.residuals.lightScope.field)
             if (j != i) remainingErrors.put(v);
-        norm.fraction = remainingErrors.frexpNorm(norm.exponent);
+        result.norm.fraction = remainingErrors.frexpNorm(result.norm.exponent);
         return RegressionStatus.success;
     }
     static if (is(Y == typeof(null)) && __traits(hasMember, M, "response"))
@@ -254,16 +354,22 @@ package(mir.stat.regression) RegressionStatus deletedNorm(M, X, Y, T, F)(
         {
             auto design = fit.design.lightScope;
             auto response = fit.response.lightScope;
-            return singlePredictor(fit, design, response, i, work, norm);
+            return singlePredictor(fit, design, response, i, work, result.norm);
         }
-        return orthogonal(fit, i, work, norm);
+        if (sensitive)
+        {
+            auto design = fit.design.lightScope;
+            auto response = fit.response.lightScope;
+            return projected(fit, design, response, i, true, work, result);
+        }
+        return orthogonal(fit, i, work, result.norm);
     }
     else
     {
         static if (!is(Y == typeof(null)))
             if (fit.rank == 1 && !fit.hasIntercept)
-                return singlePredictor(fit, x, y, i, work, norm);
-        return projected(fit, x, y, i, root, ratio * total.fraction, work, norm);
+                return singlePredictor(fit, x, y, i, work, result.norm);
+        return projected(fit, x, y, i, sensitive, work, result);
     }
 }
 
@@ -287,38 +393,39 @@ version(mir_stat_test_regression)
         auto input = x[].sliced;
         auto response = y[].sliced;
         const root = sqrt(0.75);
-        OlsNorm!double scale;
-        assert(deletedNorm(standard, input, response, 0, root, 0.75, 0, work[], scale)
+        auto sample = Deletion!double(root, 0.75, 0);
+        assert(deletedNorm(standard, input, response, 0, work[], sample)
             == RegressionStatus.success);
-        assert(fabs(scale.residualScale(2, true) / (d*d) - 1) < 1e-9);
-        assert(deletedNorm(full, none, none, 0, root, 0.75, 0, work[], scale)
+        assert(fabs(sample.norm.residualScale(2, true) / (d*d) - 1) < 1e-9);
+        assert(deletedNorm(full, none, none, 0, work[], sample)
             == RegressionStatus.success);
-        assert(fabs(scale.residualScale(2, true) / (d*d) - 1) < 1e-9);
-        assert(deletedNorm(standard, input, none, 0, root, 0.75, 0, work[], scale)
+        assert(fabs(sample.norm.residualScale(2, true) / (d*d) - 1) < 1e-9);
+        assert(deletedNorm(standard, input, none, 0, work[], sample)
             == RegressionStatus.success);
-        if (d < double.epsilon) assert(isNaN(scale.fraction));
-        else assert(fabs(scale.residualScale(2, true) / (d*d) - 1) < 1e-6);
+        if (d < double.epsilon) assert(isNaN(sample.norm.fraction));
+        else assert(fabs(sample.norm.residualScale(2, true) / (d*d) - 1) < 1e-6);
     }
 
     const double tiny = 0x1p-70;
     double[3] design = [tiny, 1, 0], response = [1, 0, tiny];
     auto model = ols!(Intercept.exclude, OlsStorage.comprehensive)(design[], response[]);
-    OlsNorm!double norm;
-    assert(deletedNorm(model, none, none, 1, tiny, -tiny, 0, work[], norm)
+    auto sample = Deletion!double(tiny, -tiny, 0);
+    assert(deletedNorm(model, none, none, 1, work[], sample)
         == RegressionStatus.success);
-    assert(norm.squared == tiny*tiny);
+    assert(sample.norm.squared == tiny*tiny);
 
     design[] = [1, 0, 0];
     response[] = [0x1p900, 1, 0x1p-600];
     model = ols!(Intercept.exclude, OlsStorage.comprehensive)(design[], response[]);
-    assert(deletedNorm(model, none, none, 1, 1.0, 1.0, 0, work[], norm)
+    sample = Deletion!double(1.0, 1.0, 0);
+    assert(deletedNorm(model, none, none, 1, work[], sample)
         == RegressionStatus.success);
-    assert(norm.residualScale(1, false) == 0x1p-600);
+    assert(sample.norm.residualScale(1, false) == 0x1p-600);
 
     // The indicator is in the retained subspace. Also exercise the
     // checked transform's rejection of a nonfinite factor.
-    assert(orthogonal(model, 0, work[], norm) == RegressionStatus.success);
-    assert(isNaN(norm.fraction));
+    assert(orthogonal(model, 0, work[], sample.norm) == RegressionStatus.success);
+    assert(isNaN(sample.norm.fraction));
     model.values[model.state.layout.weights] = double.nan;
-    assert(orthogonal(model, 0, work[], norm) == RegressionStatus.numericalFailure);
+    assert(orthogonal(model, 0, work[], sample.norm) == RegressionStatus.numericalFailure);
 }

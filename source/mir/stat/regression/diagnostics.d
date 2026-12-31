@@ -58,7 +58,7 @@ With ordinary arrays the native workspace calls allocate no memory.
 Workspace size queries cover all supported argument lists. In addition
 to staging the output, deleted scale recovery uses up to two vectors of
 observation length with stored reflectors or four vectors of rank length
-with explicit predictors and response.
+for projection recovery. The same scratch is reused for both.
 
 License: $(HTTP www.apache.org/licenses/LICENSE-2.0, Apache-2.0)
 Copyright: 2026 Mir Stat Authors.
@@ -173,14 +173,14 @@ private struct Collector(Diagnostic what, T)
     T[] output;
     static if (needsDeletedScale!what)
     {
-        import mir.stat.regression.internal.influence: deletedNorm;
-        import mir.stat.regression.internal.fit: OlsNorm;
+        import mir.stat.regression.internal.influence: deletedNorm, Deletion;
         import std.math: sqrt;
         RegressionStatus finish(M, X, Y)(size_t i, Wide weight, Wide root, Wide e, int a,
             scope ref const M model, scope ref X input, scope ref Y response, scope T[] scratch)
         {
-            OlsNorm!Wide norm;
-            auto status = deletedNorm(model, input, response, i, root, e, a, scratch, norm);
+            auto sample = Deletion!Wide(root, e, a);
+            auto status = deletedNorm(model, input, response, i, scratch, sample);
+            const norm = sample.norm;
             if (status != RegressionStatus.success) return status;
             const df = model.residualDegreesOfFreedom;
             static if (influence || what == Diagnostic.variance)
@@ -189,9 +189,10 @@ private struct Collector(Diagnostic what, T)
             static if (what != Diagnostic.variance)
             {
                 int b;
-                const c = frexp(root, b);
-                const t = df < 2 || !c ? Wide.nan : e * sqrt(Wide(df - 1)) / (norm.fraction * c);
-                const shift = a - b - norm.exponent;
+                const c = frexp(sample.root, b);
+                const t = df < 2 || !c ? Wide.nan :
+                    sample.e * sqrt(Wide(df - 1)) / (norm.fraction * c);
+                const shift = sample.exponent - b - norm.exponent;
                 static if (influence || what == Diagnostic.studentized)
                     output[influence ? 4*residuals.length + i : i] = cast(T) restoreScale(t, shift);
                 static if (influence || what == Diagnostic.dffits)
@@ -300,16 +301,17 @@ private template API(Diagnostic what)
 
     RegressionResult!size_t checkedSize(M)(scope auto ref const M fit) if (available!M)
     {
-        return required!(M.storage == OlsStorage.comprehensive, true, deletion)(fit);
+        return required!(M.storage == OlsStorage.comprehensive, true)(fit);
     }
 
-    private auto required(bool reflectors, bool supplied, bool response, M)(scope ref const M fit)
+    private auto required(bool reflectors, bool supplied, M)(scope ref const M fit)
     {
         import std.algorithm.comparison: max;
         if (!fit.coefficientCount) return RegressionResult!size_t(RegressionStatus.uninitialized);
         // A comprehensive fit already owns at least two n-element vectors.
         const basis = reflectors ? (scalar || deletion ? 2 : 1) * fit.observations : 0;
-        const solves = supplied ? max(size_t(1), (response ? 4 : 2)*fit.rank) : 0;
+        const solves = deletion ? max(size_t(1), 4*fit.rank)
+            : supplied ? max(size_t(1), 2*fit.rank) : 0;
         return bufferSize!(Scalar!M)(fit.observations, rows, max(basis, solves));
     }
 
@@ -439,7 +441,7 @@ private template API(Diagnostic what)
         scope auto fit = model;
         enum stored = is(X == typeof(null)) ||
             (deletion && M.storage == OlsStorage.comprehensive && is(Y == typeof(null)));
-        auto size = required!(stored, !is(X == typeof(null)), !is(Y == typeof(null)))(fit);
+        auto size = required!(stored, !is(X == typeof(null)))(fit);
         if (size.status != RegressionStatus.success) return Result(size.status);
         static if (is(X == typeof(null))) alias input = x;
         else static if (isObservationSelection!X) auto input = observationColumns(x);
@@ -485,7 +487,7 @@ private template API(Diagnostic what)
         scope auto fit = model;
         enum stored = is(X == typeof(null)) ||
             (deletion && M.storage == OlsStorage.comprehensive && is(Y == typeof(null)));
-        auto size = required!(stored, !is(X == typeof(null)), !is(Y == typeof(null)))(fit);
+        auto size = required!(stored, !is(X == typeof(null)))(fit);
         if (size.status != RegressionStatus.success) return size.status;
         static if (is(X == typeof(null))) alias input = x;
         else static if (isObservationSelection!X) auto input = observationColumns(x);
@@ -1556,4 +1558,73 @@ version(mir_stat_test_regression)
     assert(fit.cooksDistance[1] == 0x1p-149f);
     assert(fit.cooksDistance(x[])[1] == 0x1p-149f);
     assert(fit.olsInfluence.cooksDistance[1] == 0x1p-149f);
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import std.math: fabs, sqrt;
+    import std.meta: AliasSeq;
+    // The observation at the extreme end of x absorbs almost all of
+    // the RSS. Deleting it leaves five points with a small middle error.
+    static foreach (T; AliasSeq!(float, double))
+    {{
+        T[6] x = [T(T.sizeof == 4 ? 1e4 : 1e11), 1, 2, 3, 4, 5];
+        T[6] y = [0, 1, 2, T(3.001), 4, 5];
+        const error = y[3] - 3;
+        const expected = 4*error*error/15;
+        // The deleted line has slope 1, intercept error/5 and Sxx = 10.
+        const dx = x[0] - 3;
+        const root = 1 / sqrt(1.2 + dx*dx/10);
+        const t = -(x[0] + error/5) * root / sqrt(expected);
+        const change = t * sqrt(1-root*root) / root;
+        auto full = ols!(OlsStorage.comprehensive)(x[], y[]);
+        auto fit = ols(x[], y[]);
+        auto refit = ols(x[1 .. $], y[1 .. $]);
+        const tolerance = T.sizeof == 4 ? 0.002 : 1e-10;
+        assert(fabs(refit.residualVariance / expected - 1) < tolerance);
+        foreach (report; [full.olsInfluence, fit.olsInfluence(x[], y[]), fit.olsInfluence(x[])])
+        {
+            assert(fabs(report.deletedResidualVariances[0] / expected - 1) < tolerance);
+            assert(fabs(report.studentizedResiduals[0] / t - 1) < tolerance);
+            assert(fabs(report.dffits[0] / change - 1) < tolerance);
+        }
+    }}
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    import std.math: fabs;
+    // Four independent directions in six observations need more
+    // projection scratch than the two vectors used for reflectors.
+    const double d = 0x1p-32;
+    double[24] rows = [
+        0, 0, 0, 1, 0, 0,
+        1, d, 0, 0, 0, 0,
+        0, 0, 0, 0, 1, 0,
+        0, 0, 0, 0, 0, 1];
+    double[6] y = [0, 1, 0.001, 0, 0, 0];
+    auto x = rows[].sliced(4, 6);
+    auto full = ols!(Intercept.exclude, OlsStorage.comprehensive)(x, y[]);
+    auto standard = ols!(Intercept.exclude)(x, y[]);
+    double[6] output;
+    double[22] work;
+    assert(full.deletedResidualVariancesWorkspaceSize == work.length);
+    full.deletedResidualVariancesWithWorkspace(output[], work[]);
+    assert(fabs(output[0] / 1e-6 - 1) < 1e-12);
+    standard.deletedResidualVariancesWithWorkspace(x, output[], work[]);
+    assert(fabs(output[0] / 1e-6 - 1) < 1e-12);
+    assert(fabs(full.deletedResidualVariances[0] / 1e-6 - 1) < 1e-12);
+
+    // h rounds to one, but the complementary term is larger than
+    // the remaining noise and must survive the projection.
+    y[2] = 0x1p-74;
+    full = ols!(Intercept.exclude, OlsStorage.comprehensive)(x, y[]);
+    standard = ols!(Intercept.exclude)(x, y[]);
+    assert(full.deletedResidualVariances[0] == 0x1p-148);
+    assert(standard.deletedResidualVariances(x, y[])[0] == 0x1p-148);
 }
