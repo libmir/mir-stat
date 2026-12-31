@@ -1490,3 +1490,23 @@ version(mir_stat_test_regression)
     model = typeof(model).init;
     assert(residuals == borrowed.studentizedResiduals);
 }
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import std.math: fabs;
+    const double d = 0x1p-30, noise = 0x1p-70;
+    double[3] x = [1, d, 0];
+    // After deleting either outlier only one nonzero predictor remains.
+    // The residual norm must not include the squared predictor ratio.
+    foreach (i; 0 .. 2)
+    {
+        double[3] y = [1, 1, noise];
+        if (!i) y[0] = 0;
+        auto full = ols!(Intercept.exclude, OlsStorage.comprehensive)(x[], y[]);
+        auto fit = ols!(Intercept.exclude)(x[], y[]);
+        assert(fabs(full.deletedResidualVariances[i] / (noise*noise) - 1) < 1e-14);
+        assert(fabs(fit.deletedResidualVariances(x[], y[])[i] / (noise*noise) - 1) < 1e-14);
+    }
+}

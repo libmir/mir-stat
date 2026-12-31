@@ -13,7 +13,7 @@ import mir.stat.regression.internal.diagnostics: readRow;
 import mir.stat.regression.internal.fit: OlsNorm;
 import mir.stat.regression.internal.inference: lower, solveContrast;
 import mir.stat.regression.internal.ols: restoreScale;
-import std.math: fabs, frexp, isFinite, sqrt;
+import std.math: fabs, frexp, sqrt;
 
 private alias Sum(F) = Summator!(F, Summation.kbn);
 
@@ -87,6 +87,46 @@ private RegressionStatus coordinates(M, X, R, T)(scope ref const M fit,
     if (status != RegressionStatus.success) return status;
     return solveContrast(rt, u, tiny)
         ? RegressionStatus.success : RegressionStatus.numericalFailure;
+}
+
+// With one nonconstant direction, project directly onto the surviving
+// entries. Subtracting both the original projection and the indicator
+// correction can leave a spurious residual of order (x_small/x_large)².
+private RegressionStatus singlePredictor(M, X, Y, T, F)(scope ref const M fit,
+    scope ref X x, scope ref Y y, size_t i, scope T[] work, out OlsNorm!F norm)
+{
+    const n = fit.observations;
+    auto row = work[0 .. 1];
+    F origin;
+    int shift;
+    units!T(y, i, false, origin, shift);
+    ScaledSquares!(F, true) direction, residual;
+    foreach (j; 0 .. n)
+    {
+        if (j == i) continue;
+        auto status = readRow(fit, x, j, row);
+        if (status != RegressionStatus.success) return status;
+        direction.put(row[0]);
+    }
+    const length = direction.norm;
+    Sum!F projection;
+    foreach (j; 0 .. n)
+    {
+        if (j == i) continue;
+        auto status = readRow(fit, x, j, row);
+        if (status != RegressionStatus.success) return status;
+        projection.put((row[0] / length) * restoreScale(F(y[j]), -shift));
+    }
+    foreach (j; 0 .. n)
+    {
+        if (j == i) continue;
+        auto status = readRow(fit, x, j, row);
+        if (status != RegressionStatus.success) return status;
+        residual.put(restoreScale(F(y[j]), -shift) - (row[0] / length) * projection.sum);
+    }
+    norm.fraction = residual.frexpNorm(norm.exponent);
+    norm.exponent += shift;
+    return RegressionStatus.success;
 }
 
 // Reconstruct Hji from two rows of the retained basis. With original y,
@@ -222,19 +262,21 @@ package(mir.stat.regression) RegressionStatus deletedNorm(M, X, Y, T, F)(
     }
     static if (is(Y == typeof(null)) && __traits(hasMember, M, "response"))
     {
-        // A dominant entry away from the first row can round the
-        // Householder tail of the indicator to zero. The original row
-        // coordinates still retain its tiny complement.
-        if (fit.rank == 1 && !fit.hasIntercept && root < sqrt(T.epsilon))
+        if (fit.rank == 1 && !fit.hasIntercept)
         {
             auto design = fit.design.lightScope;
             auto response = fit.response.lightScope;
-            return projected(fit, design, response, i, root, ratio, work, norm);
+            return singlePredictor(fit, design, response, i, work, norm);
         }
         return orthogonal(fit, i, work, norm);
     }
     else
+    {
+        static if (!is(Y == typeof(null)))
+            if (fit.rank == 1 && !fit.hasIntercept)
+                return singlePredictor(fit, x, y, i, work, norm);
         return projected(fit, x, y, i, root, ratio * total.fraction, work, norm);
+    }
 }
 
 version(mir_stat_test) version = mir_stat_test_regression;
