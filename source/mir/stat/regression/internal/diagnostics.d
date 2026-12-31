@@ -35,19 +35,20 @@ private auto uncertainty(T, R)(scope R rt, size_t rank)
     return min(F(0.125), 8 * T.epsilon * rank * ratio);
 }
 
-private RegressionStatus emit(T, Sink, F)(ref Sink sink, size_t i, F tolerance, F h, F root)
+private RegressionStatus emit(T, Sink, F, Args...)(ref Sink sink, size_t i, F tolerance, F h, F root,
+    scope ref Args args)
 {
     // Preserve the measured leverage even if the uncertainty in the
     // fitted directions makes division by its complement unreliable.
     const value = cast(T) (root < 0.5 ? 1 - root * root : h);
-    return sink.put(i, value, root <= tolerance ? F(0) : root);
+    return sink.put(i, value, root <= tolerance ? F(0) : root, args);
 }
 
 // Stream the first r columns of Q through a single vector. Later
 // reflectors fix basis vector j, so only j+1 reflectors are needed.
 // The accumulator may overlap the result. Consume its entries in order.
-private RegressionStatus reflectors(M, T, Sink)(scope ref const M fit,
-    scope T[] h, scope T[] v, scope ref Sink sink)
+private RegressionStatus reflectors(M, T, Sink, Args...)(scope ref const M fit,
+    scope T[] h, scope T[] v, scope ref Sink sink, scope ref Args args)
 {
     import mir.stat.internal.linearAlgebra.qr: qrView, tryQrApplyInPlace;
     alias F = Accumulator!T;
@@ -58,7 +59,7 @@ private RegressionStatus reflectors(M, T, Sink)(scope ref const M fit,
         const value = F(r) / n;
         foreach (i; 0 .. n)
         {
-            auto status = sink.put(i, cast(T) value, sqrt(1 - value));
+            auto status = sink.put(i, cast(T) value, sqrt(1 - value), args);
             if (status != RegressionStatus.success) return status;
         }
         return RegressionStatus.success;
@@ -83,7 +84,7 @@ private RegressionStatus reflectors(M, T, Sink)(scope ref const M fit,
         else if (r == 1)
         {
             auto x = fit.design.lightScope;
-            auto status = singleDirection(fit, x, i, sink);
+            auto status = singleDirection(fit, x, i, sink, args);
             if (status != RegressionStatus.success) return status;
             continue;
         }
@@ -97,7 +98,7 @@ private RegressionStatus reflectors(M, T, Sink)(scope ref const M fit,
             foreach (x; v[r .. $]) tail.put(x);
             root = tail.norm;
         }
-        auto status = emit!T(sink, i, tolerance, F(value), root);
+        auto status = emit!T(sink, i, tolerance, F(value), root, args);
         if (status != RegressionStatus.success) return status;
     }
     return RegressionStatus.success;
@@ -111,8 +112,8 @@ private auto entry(X)(scope ref X x, size_t j, size_t i, bool intercept)
 
 // With one direction and no intercept, the omitted column norm gives
 // the complement without any cancellation or numerical-zero threshold.
-private RegressionStatus singleDirection(M, X, Sink)(scope ref const M fit,
-    scope ref X input, size_t i, scope ref Sink sink)
+private RegressionStatus singleDirection(M, X, Sink, Args...)(scope ref const M fit,
+    scope ref X input, size_t i, scope ref Sink sink, scope ref Args args)
 {
     import mir.stat.regression.internal.fit: PredictionSum;
     import std.traits: Unqual;
@@ -142,9 +143,9 @@ private RegressionStatus singleDirection(M, X, Sink)(scope ref const M fit,
         if (!isFinite(dominant)) return RegressionStatus.nonfiniteInput;
         int exponent;
         const fraction = -dot.scaledValue(1, exponent) / (F(dominant) / unit);
-        return sink.putScaled(i, h, root, fraction, exponent);
+        return sink.putScaled(i, h, root, fraction, exponent, args);
     }
-    else return sink.put(i, h, root);
+    else return sink.put(i, h, root, args);
 }
 
 package(mir.stat.regression) RegressionStatus readRow(M, X, T)(scope ref const M fit, scope ref X input,
@@ -194,12 +195,14 @@ private RegressionStatus offDiagonal(M, X, R, T, F)(scope ref const M fit,
     return RegressionStatus.success;
 }
 
-package(mir.stat.regression) RegressionStatus visitLeverage(M, X, T, Sink)(
+// Forward any recovery inputs by scoped reference. This keeps the
+// traversal independent of their types and avoids copying owning views.
+package(mir.stat.regression) RegressionStatus visitLeverage(M, X, T, Sink, Args...)(
     scope ref const M fit, scope ref X input, scope T[] accumulator,
-    scope T[] scratch, scope ref Sink sink)
+    scope T[] scratch, scope ref Sink sink, scope ref Args args)
 {
     static if (is(X == typeof(null)))
-        return reflectors(fit, accumulator, scratch, sink);
+        return reflectors(fit, accumulator, scratch, sink, args);
     else
     {
         import mir.math.sum: Summator, Summation;
@@ -219,7 +222,7 @@ package(mir.stat.regression) RegressionStatus visitLeverage(M, X, T, Sink)(
             if (!r || r == n || (fit.hasIntercept && r == 1))
             {
                 const value = F(r) / n;
-                status = sink.put(i, cast(T) value, sqrt(1 - value));
+                status = sink.put(i, cast(T) value, sqrt(1 - value), args);
                 if (status != RegressionStatus.success) return status;
                 continue;
             }
@@ -235,14 +238,14 @@ package(mir.stat.regression) RegressionStatus visitLeverage(M, X, T, Sink)(
             {
                 if (r == 1)
                 {
-                    status = singleDirection(fit, input, i, sink);
+                    status = singleDirection(fit, input, i, sink, args);
                     if (status != RegressionStatus.success) return status;
                     continue;
                 }
                 status = offDiagonal(fit, input, i, rt, u, scratch[r .. 2*r], tiny, h, root);
                 if (status != RegressionStatus.success) return status;
             }
-            status = emit!T(sink, i, tolerance, h, root);
+            status = emit!T(sink, i, tolerance, h, root, args);
             if (status != RegressionStatus.success) return status;
         }
         return RegressionStatus.success;

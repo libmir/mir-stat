@@ -156,7 +156,10 @@ void disposeOlsInfluence(A, T)(auto ref A allocator, ref OlsInfluence!(T, Alloca
     result = typeof(result).init;
 }
 
-private struct Collector(Diagnostic what, T, M = void, X = void, Y = void)
+private enum needsDeletedScale(Diagnostic what) = what == Diagnostic.influence ||
+    what == Diagnostic.variance || what == Diagnostic.studentized || what == Diagnostic.dffits;
+
+private struct Collector(Diagnostic what, T)
 {
     import mir.stat.internal.linearAlgebra.norms: ScaledSquares;
     import mir.stat.regression.internal.ols: restoreScale;
@@ -168,17 +171,13 @@ private struct Collector(Diagnostic what, T, M = void, X = void, Y = void)
     // The traversal borrows a single collector and updates it in place.
     @disable this(this);
     T[] output;
-    static if (!is(M == void))
+    static if (needsDeletedScale!what)
     {
-        const(M) model;
-        X input;
-        Y response;
-        T[] scratch;
-
         import mir.stat.regression.internal.influence: deletedNorm;
         import mir.stat.regression.internal.fit: OlsNorm;
         import std.math: sqrt;
-        RegressionStatus finish(size_t i, T h, Wide root, Wide e, int a)
+        RegressionStatus finish(M, X, Y)(size_t i, T h, Wide root, Wide e, int a,
+            scope ref const M model, scope ref X input, scope ref Y response, scope T[] scratch)
         {
             OlsNorm!Wide norm;
             auto status = deletedNorm(model, input, response, i, root, e, a, scratch, norm);
@@ -226,7 +225,7 @@ private struct Collector(Diagnostic what, T, M = void, X = void, Y = void)
     }
     static if (press) ScaledSquares!(Wide, true) squares;
 
-    RegressionStatus put(F)(size_t i, T h, F root)
+    RegressionStatus put(F, Args...)(size_t i, T h, F root, scope ref Args args)
     {
         static if (what == Diagnostic.leverage)
         {
@@ -237,13 +236,13 @@ private struct Collector(Diagnostic what, T, M = void, X = void, Y = void)
         {
             int a;
             const e = frexp(Wide(residuals[i]), a);
-            return putScaled(i, h, root, e, a);
+            return putScaled(i, h, root, e, a, args);
         }
     }
 
     static if (what != Diagnostic.leverage)
     {
-        RegressionStatus putScaled(size_t i, T h, Wide root, Wide e, int a)
+        RegressionStatus putScaled(Args...)(size_t i, T h, Wide root, Wide e, int a, scope ref Args args)
         {
             static if (all) output[i] = h;
             // Divide significands before restoring exponents. The squared
@@ -269,8 +268,8 @@ private struct Collector(Diagnostic what, T, M = void, X = void, Y = void)
                 static if (what != Diagnostic.press)
                     output[all ? 2*residuals.length + i : i] = cast(T) d;
             }
-            static if (is(M == void)) return RegressionStatus.success;
-            else return finish(i, h, root, e, a);
+            static if (needsDeletedScale!what) return finish(i, h, root, e, a, args);
+            else return RegressionStatus.success;
         }
     }
 }
@@ -291,8 +290,7 @@ private template API(Diagnostic what)
     enum influence = what == Diagnostic.influence;
     static if (influence) alias Report = OlsInfluence;
     else alias Report = OlsDiagnostics;
-    enum deletion = influence || what == Diagnostic.variance || what == Diagnostic.studentized ||
-        what == Diagnostic.dffits;
+    enum deletion = needsDeletedScale!what;
     enum combined = influence || what == Diagnostic.all;
     enum scalar = what == Diagnostic.press;
     enum rows = influence ? 7 : combined ? 3 : scalar ? 0 : 1;
@@ -404,9 +402,8 @@ private template API(Diagnostic what)
         scope T[] output, scope T[] work, out T score)
     {
         import std.math: sqrt;
-        static if (deletion)
-            scope auto sink = Collector!(what, T, M, X, Y)(output, fit, input, response, work);
-        else auto sink = Collector!(what, T)(output);
+        auto sink = Collector!(what, T)(output);
+        static if (deletion) auto scratch = work;
         const n = fit.observations;
         static if (what != Diagnostic.leverage)
             sink.residuals = fit.values.lightScope.field[fit.state.layout.vectors .. fit.state.layout.vectors+n];
@@ -429,7 +426,9 @@ private template API(Diagnostic what)
             work = work[0 .. n];
         }
         else T[] h;
-        auto status = visitLeverage(fit, input, h, work, sink);
+        static if (deletion)
+            auto status = visitLeverage(fit, input, h, work, sink, fit, input, response, scratch);
+        else auto status = visitLeverage(fit, input, h, work, sink);
         static if (sink.press) score = cast(T) sink.squares.squaredNorm;
         return status;
     }
