@@ -180,7 +180,7 @@ and per-round CSV output follow the existing scheduler.
 | Function | Algorithms |
 | --- | --- |
 | `qr` | `copy`, `unpivoted`, `pivoted`, `into`, `gc`, `fixedFirst` |
-| `ols` | `copy`, `workspace`, `gc`, `rc`, `custom`, `compact`, `standard`, `comprehensive`, `fitWorkspace`, `predict`, `standardErrors`, `covarianceMatrix`, `predictionIntervals`, `summary`, `individual`, `formatSummary`, `aliasedFit`, `aliasedPredict` |
+| `ols` | `copy`, `workspace`, `gc`, `rc`, `custom`, `compact`, `standard`, `comprehensive`, `fitWorkspace`, `predict`, `standardErrors`, `covarianceMatrix`, `predictionIntervals`, `summary`, `individual`, `formatSummary`, `aliasedFit`, `aliasedPredict`, `leverage`, `reflectorLeverage`, `diagnostics`, `diagnosticsGC`, `separateDiagnostics`, `press` |
 | `triangularLeft` | `dense`, `triangular`, `packed` |
 | `triangularRight` | `dense`, `triangular`, `packed` |
 | `quadratic` | `composed`, `general`, `symmetric`, `singleTriangle`, `generalFast`, `symmetricFast`, `packedSymmetric`, `packedFast` |
@@ -471,6 +471,18 @@ count and checks every byte against `std.format.format`.
 
 Use at least `p + 2` observations for these six inference and summary
 cases. The default set skips them for a saturated fit (`n = p + 1`).
+
+Training diagnostics keep the first noisy sample and its original layout
+outside timing. Compare `leverage` on a standard fit with the original
+predictors against `reflectorLeverage` on a comprehensive fit. Both reuse
+caller buffers, report the first leverage and check the projection trace.
+
+The `diagnostics` and `diagnosticsGC` cases compute leverage, standardized
+residuals, deleted residuals and PRESS together with caller and GC storage,
+respectively. The `separateDiagnostics` case makes four individual calls
+using caller storage. The `press` case reduces directly into a score. All
+four report PRESS and compare results outside timing. They require at least
+`p + 2` observations and the default set skips them for saturated fits.
 
 Each iteration generates a seeded normal design with intercept 0.5 and
 slope `1 / j` for predictor `j` starting at 1. Estimation cases verify every

@@ -69,6 +69,37 @@ package(mir.stat) struct QrFactor(A, W, P)
     }
 }
 
+/// Borrow an existing compact factor for orthogonal updates. Its columns
+/// are already in pivot order. The view never reorders a solve result.
+package(mir.stat) auto qrView(A, W)(return scope A a, return scope W tau)
+    if (matrix!A && isSlice!A && vector!W && isSlice!W && is(Element!A == Element!W))
+{
+    assert(tau.length == min(a.length!0, a.length!1));
+    auto data = a.lightConst;
+    auto weights = tau.lightConst;
+    return QrFactor!(typeof(data), typeof(weights), typeof(null))(data, weights);
+}
+
+version(mir_stat_test_qr)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+    // First reflector interchanges the first two axes with a sign change.
+    const double[6] a = [3, 2, 1, 4, 0, 1];
+    const double[2] w = [1, 1];
+    auto factor = qrView(a[].sliced(3, 2), w[].sliced);
+    static assert(!__traits(compiles, tryQrDecomposeInPlace(factor)));
+    auto first = factor.leading(1);
+    double[3] x = [1, 0, 0];
+    assert(tryQrApplyInPlace!false(first, x[].sliced));
+    assert(x[] == [0, -1, 0]);
+    assert(tryQrApplyInPlace!true(factor, x[].sliced));
+    assert(x[] == [1, 0, 0]);
+    auto empty = factor.leading(0);
+    assert(tryQrApplyInPlace!true(empty, x[].sliced));
+    assert(x[] == [1, 0, 0]);
+}
+
 /// Group the writable buffers without copying their elements.
 package(mir.stat) auto qrStorage(A, W, P = typeof(null))(return scope A a, return scope W tau,
     return scope P permutation = P.init)

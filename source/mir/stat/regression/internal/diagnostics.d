@@ -1,0 +1,311 @@
+/++
+Training leverages and residual diagnostics for a fitted OLS subspace.
+
+License: $(HTTP www.apache.org/licenses/LICENSE-2.0, Apache-2.0)
+Copyright: 2026 Mir Stat Authors.
++/
+module mir.stat.regression.internal.diagnostics;
+
+import mir.stat.regression.errors: RegressionStatus;
+import mir.stat.regression.internal.inference: lower, solveContrast;
+import mir.stat.internal.linearAlgebra.norms: ScaledSquares;
+import mir.ndslice.slice: sliced;
+import mir.ndslice.dynamic: transposed;
+import mir.ndslice.topology: universal;
+import std.math: fabs, sqrt, isFinite;
+
+private template Accumulator(T)
+{
+    static if (is(T == float)) alias Accumulator = double;
+    else alias Accumulator = T;
+}
+
+// A nearly dependent column magnifies roundoff when reconstructing
+// the projection. Estimate cancellation from the size of its earlier
+// components compared with the surviving diagonal. A small diagonal
+// alone (e.g. an orthogonal column in different units) is harmless.
+private auto uncertainty(T, R)(scope R rt, size_t rank)
+{
+    import std.algorithm.comparison: min, max;
+    alias F = Accumulator!T;
+    F ratio = 1;
+    foreach (j; 1 .. rank)
+        foreach (a; 0 .. j)
+            ratio = max(ratio, fabs(F(rt[j, a]) / rt[j, j]));
+    return min(F(0.125), 8 * T.epsilon * rank * ratio);
+}
+
+private void emit(T, Sink, F)(ref Sink sink, size_t i, F tolerance, F h, F root)
+{
+    // Preserve the measured leverage even if the uncertainty in the
+    // fitted directions makes division by its complement unreliable.
+    const value = cast(T) (root < 0.5 ? 1 - root * root : h);
+    sink.put(i, value, root <= tolerance ? F(0) : root);
+}
+
+// Stream the first r columns of Q through a single vector. Later
+// reflectors fix basis vector j, so only j+1 reflectors are needed.
+// The accumulator may overlap the result. Consume its entries in order.
+private RegressionStatus reflectors(M, T, Sink)(scope ref const M fit,
+    scope T[] h, scope T[] v, scope ref Sink sink)
+{
+    import mir.stat.internal.linearAlgebra.qr: qrView, tryQrApplyInPlace;
+    alias F = Accumulator!T;
+    const n = fit.observations;
+    const r = fit.rank;
+    if (!r || r == n || (fit.hasIntercept && r == 1))
+    {
+        const value = F(r) / n;
+        foreach (i; 0 .. n) sink.put(i, cast(T) value, sqrt(1 - value));
+        return RegressionStatus.success;
+    }
+    auto factor = qrView(fit.factorStorage.lightScope, fit.reflectorWeights.lightScope);
+    h[] = 0;
+    foreach (j; 0 .. r)
+    {
+        v[] = 0;
+        v[j] = 1;
+        auto prefix = factor.leading(j + 1);
+        if (!tryQrApplyInPlace!false(prefix, v.sliced)) return RegressionStatus.numericalFailure;
+        foreach (i, x; v) h[i] = cast(T) (h[i] + F(x) * x);
+    }
+    auto leading = factor.leading(r);
+    const tolerance = r == 1 ? F(0) : uncertainty!T(lower(fit), r);
+    foreach (i, value; h)
+    {
+        F root;
+        if (1 - value > sqrt(T.epsilon) + tolerance)
+            root = sqrt(1 - F(value));
+        else if (r == 1)
+        {
+            auto x = fit.design.lightScope;
+            auto status = singleDirection(fit, x, i, sink);
+            if (status != RegressionStatus.success) return status;
+            continue;
+        }
+        else
+        {
+            // ||(Q' e_i)[r..n]|| = sqrt(1-h_i), even when h_i rounds to one.
+            v[] = 0;
+            v[i] = 1;
+            if (!tryQrApplyInPlace!true(leading, v.sliced)) return RegressionStatus.numericalFailure;
+            ScaledSquares!(F, true) tail;
+            foreach (x; v[r .. $]) tail.put(x);
+            root = tail.norm;
+        }
+        emit!T(sink, i, tolerance, F(value), root);
+    }
+    return RegressionStatus.success;
+}
+
+private auto entry(X)(scope ref X x, size_t j, size_t i, bool intercept)
+{
+    static if (X.N == 1) return intercept && !j ? typeof(x[i])(1) : x[i];
+    else return intercept && !j ? typeof(x[j, i])(1) : x[j - intercept, i];
+}
+
+// With one direction and no intercept, the omitted column norm gives
+// the complement without any cancellation or numerical-zero threshold.
+private RegressionStatus singleDirection(M, X, Sink)(scope ref const M fit,
+    scope ref X input, size_t i, scope ref Sink sink)
+{
+    import mir.stat.regression.internal.fit: PredictionSum;
+    import std.traits: Unqual;
+    alias T = Unqual!(typeof(fit.residualSumOfSquares));
+    alias F = Accumulator!T;
+    enum recover = __traits(hasMember, Sink, "residuals");
+    static if (recover) PredictionSum!F dot;
+    const c = fit.order.lightScope[0];
+    const unit = fit.values.lightScope[3*fit.coefficientCount+c];
+    ScaledSquares!(F, true) squares;
+    foreach (j; 0 .. fit.observations)
+        if (j != i)
+        {
+            const value = entry(input, c, j, false);
+            if (!isFinite(value)) return RegressionStatus.nonfiniteInput;
+            squares.put(F(value) / unit);
+            static if (recover) dot.put(value, 0, unit, sink.residuals[j]);
+        }
+    const root = squares.norm / fabs(lower(fit)[0, 0]);
+    const h = cast(T) (1 - root * root);
+    static if (recover)
+    {
+        // Reapplying Q can round the high-leverage residual to zero.
+        // Recover it from x' e = 0, keeping the exponent separate until
+        // division by the complement. Both x_j * e_j and e_i may underflow.
+        const dominant = entry(input, c, i, false);
+        if (!isFinite(dominant)) return RegressionStatus.nonfiniteInput;
+        int exponent;
+        const fraction = -dot.scaledValue(1, exponent) / (F(dominant) / unit);
+        sink.putScaled(i, h, root, fraction, exponent);
+    }
+    else sink.put(i, h, root);
+    return RegressionStatus.success;
+}
+
+private RegressionStatus readRow(M, X, T)(scope ref const M fit, scope ref X input,
+    size_t i, scope T[] u)
+{
+    const k = fit.coefficientCount;
+    auto data = fit.values.lightScope.field;
+    foreach (a, j; fit.order.lightScope.field)
+    {
+        const v = entry(input, j, i, fit.hasIntercept);
+        if (!isFinite(v)) return RegressionStatus.nonfiniteInput;
+        if (a < u.length) u[a] = (v - data[2*k+j]) / data[3*k+j];
+    }
+    return RegressionStatus.success;
+}
+
+// For h near one recover the complement from the off-diagonal part of
+// column i of H. Since H is a projector, sum(j != i, Hji²) = h(1-h).
+// Solve R v = u_i once, then Hji = z_j' v. At a tiny pivot or if v
+// loses range, use Hji = u_j' u_i with bounded coordinates instead.
+private RegressionStatus offDiagonal(M, X, R, T, F)(scope ref const M fit,
+    scope ref X input, size_t i, scope R rt, scope T[] u, scope T[] other,
+    bool tiny, F h, out F root)
+{
+    import mir.math.sum: Summator, Summation;
+    import mir.stat.internal.linearAlgebra.qr: scaledBackSubstitution;
+    const r = u.length;
+    other[] = u[];
+    const direct = !tiny &&
+        scaledBackSubstitution(rt[0 .. r, 0 .. r].universal.transposed, other.sliced);
+    // The successful solve releases u for each row of the design.
+    auto row = direct ? u : other;
+    auto weights = direct ? other : u;
+    ScaledSquares!(F, true) squares;
+    foreach (j; 0 .. fit.observations)
+    {
+        if (j == i) continue;
+        auto status = readRow(fit, input, j, row);
+        if (status != RegressionStatus.success) return status;
+        if (!direct && !solveContrast(rt, row, tiny)) return RegressionStatus.numericalFailure;
+        Summator!(F, Summation.kbn) sum;
+        foreach (a, value; weights) sum.put(F(value) * row[a]);
+        squares.put(sum.sum);
+    }
+    root = squares.norm / sqrt(h);
+    if (!(root <= 1)) return RegressionStatus.numericalFailure;
+    return RegressionStatus.success;
+}
+
+package(mir.stat.regression) RegressionStatus visitLeverage(M, X, T, Sink)(
+    scope ref const M fit, scope ref X input, scope T[] accumulator,
+    scope T[] scratch, scope ref Sink sink)
+{
+    static if (is(X == typeof(null)))
+        return reflectors(fit, accumulator, scratch, sink);
+    else
+    {
+        import mir.math.sum: Summator, Summation;
+        alias F = Accumulator!T;
+        const n = fit.observations;
+        const r = fit.rank;
+        auto rt = lower(fit);
+        const tolerance = r == 1 ? F(0) : uncertainty!T(rt, r);
+        auto u = scratch[0 .. r];
+        bool tiny;
+        foreach (a; 0 .. r)
+            if (fabs(rt[a, a]) < T.min_normal / T.epsilon) tiny = true;
+        foreach (i; 0 .. n)
+        {
+            auto status = readRow(fit, input, i, u);
+            if (status != RegressionStatus.success) return status;
+            if (!r || r == n || (fit.hasIntercept && r == 1))
+            {
+                const value = F(r) / n;
+                sink.put(i, cast(T) value, sqrt(1 - value));
+                continue;
+            }
+            if (!solveContrast(rt, u, tiny)) return RegressionStatus.numericalFailure;
+            Summator!(F, Summation.kbn) sum;
+            foreach (v; u) sum.put(F(v) * v);
+            const h = sum.sum;
+            if (!(h >= 0 && h <= 1 + sqrt(T.epsilon) + tolerance))
+                return RegressionStatus.numericalFailure;
+            F root;
+            if (1 - h > sqrt(T.epsilon) + tolerance) root = sqrt(1 - h);
+            else
+            {
+                if (r == 1)
+                {
+                    status = singleDirection(fit, input, i, sink);
+                    if (status != RegressionStatus.success) return status;
+                    continue;
+                }
+                status = offDiagonal(fit, input, i, rt, u, scratch[r .. 2*r], tiny, h, root);
+                if (status != RegressionStatus.success) return status;
+            }
+            emit!T(sink, i, tolerance, h, root);
+        }
+        return RegressionStatus.success;
+    }
+}
+
+version(mir_stat_test) version = mir_stat_test_regression;
+version(mir_stat_test_blas) version = mir_stat_test_regression;
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import std.math: ldexp;
+    import std.meta: AliasSeq;
+
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        struct Capture
+        {
+            T[3] h, root;
+            void put(size_t i, T value, Accumulator!T complement)
+            {
+                h[i] = value;
+                root[i] = cast(T) complement;
+            }
+        }
+        const d = ldexp(T(1), 3 - T.mant_dig);
+        T[6] x = [1, d, 0, 1, d, 0];
+        T[3] y = [0, 1, 1], work, buffer;
+        auto input = x[].sliced(2, 3);
+        auto full = ols!(Intercept.exclude, OlsStorage.comprehensive)(input, y[]);
+        assert(full.rank == 1);
+        Capture a, b;
+        typeof(null) none;
+        assert(visitLeverage(full, none, buffer[], work[], a) == RegressionStatus.success);
+        assert(visitLeverage(full, input, buffer[], work[], b) == RegressionStatus.success);
+        foreach (v; [a, b])
+        {
+            assert(v.h[0] == 1 && v.h[2] == 0);
+            assert(fabs(v.root[0] / d - 1) < 8 * T.epsilon);
+            assert(v.root[2] == 1);
+        }
+    }}
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import std.math: ldexp;
+    struct Capture
+    {
+        double[4] root;
+        void put(size_t i, double h, double complement) { root[i] = complement; }
+    }
+    double[4] y = [0, 0, 1, 1], work, buffer;
+    foreach (e; [-10, -24, -1024])
+    {
+        const d = ldexp(1.0, e);
+        double[8] x = [1, 1, 1, 1, 1+d, 1, 1, 1];
+        if (e == -1024) x[] = [1, 0, 0, 0, 1, d, 0, 0];
+        auto input = x[].sliced(2, 4);
+        auto full = ols!(Intercept.exclude, OlsStorage.comprehensive)(input, y[], 0);
+        Capture a, b;
+        typeof(null) none;
+        assert(visitLeverage(full, none, buffer[], work[], a) == RegressionStatus.success);
+        assert(visitLeverage(full, input, buffer[], work[], b) == RegressionStatus.success);
+        assert(a.root[0] == 0 && b.root[0] == 0);
+        if (e == -1024) assert(a.root[1] == 0 && b.root[1] == 0);
+    }
+}

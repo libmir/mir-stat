@@ -28,7 +28,8 @@ string[] algebraAlgorithms(string name)
     case "ols": return ["copy", "workspace", "gc", "rc", "custom",
         "compact", "standard", "comprehensive", "fitWorkspace", "predict",
         "standardErrors", "covarianceMatrix", "predictionIntervals", "summary", "individual", "formatSummary",
-        "aliasedFit", "aliasedPredict"];
+        "aliasedFit", "aliasedPredict", "leverage", "reflectorLeverage", "diagnostics",
+        "diagnosticsGC", "separateDiagnostics", "press"];
     case "crossprod", "tcrossprod": return ["general", "specialized", "triangleOnly"];
     case "covarianceMatrix", "correlationMatrix":
         return ["defaultGC", "defaultInto", "fastGC", "fastInto", "workspace"];
