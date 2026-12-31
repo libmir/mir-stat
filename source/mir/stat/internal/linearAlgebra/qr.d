@@ -47,6 +47,19 @@ package(mir.stat) struct QrFactor(A, W, P)
     @property auto storage() const { return data.lightConst; }
     /// One scalar per reflector, including zero for identity operations.
     @property auto tau() const { return weights.lightConst; }
+    /++
+    View the first count factor columns and their reflectors without copying.
+    A solve on this view returns count entries in pivot order. For a pivoted
+    factor, scatter them using the parent permutation after the solve.
+    +/
+    auto leading(size_t count) const return scope
+    {
+        assert(count <= weights.length);
+        auto a = data.lightConst[0 .. data.length!0, 0 .. count];
+        auto w = weights.lightConst[0 .. count];
+        return QrFactor!(typeof(a), typeof(w), typeof(null))(a, w);
+    }
+
     /// Leading square triangular block. The full R can have extra columns.
     @property auto upper() const
     {
@@ -768,6 +781,30 @@ package(mir.stat) bool tryQrSolveInto(A, W, P, B, X, Z = typeof(null))(
         else foreach (j; 0 .. x.length!1) output[dest, j] = x[i, j];
     }
     return true;
+}
+
+version(mir_stat_test_qr)
+@safe pure nothrow @nogc unittest
+{
+    import mir.ndslice.slice: sliced;
+    // The third column pivots into the first position. The remaining
+    // direction is excluded, so its reflector must not touch the RHS.
+    double[9] a = [0, 0, 4, 0, 0, 0, 1, 0, 0];
+    double[3] w;
+    size_t[3] order;
+    auto factor = qrStorage(a[].sliced(3, 3), w[].sliced, order[].sliced);
+    assert(!tryQrDecomposeInPlace(factor));
+    assert(order[0] == 2 && order[1] == 0);
+    auto first = factor.leading(1);
+    double[3] y = [8, 2, 3];
+    double[1] x, projected;
+    assert(tryQrSolveInto(first, y[].sliced, x[].sliced, projected[]));
+    assert(x[0] == 2 && y[1] == 2 && y[2] == 3);
+    assert(projected[0] == a[0] * x[0]);
+
+    auto empty = factor.leading(0);
+    assert(tryQrSolveInto(empty, y[].sliced, x[0 .. 0].sliced));
+    assert(y[] == [2, 2, 3]);
 }
 
 /// Throw on a zero diagonal or a nonfinite solution.
