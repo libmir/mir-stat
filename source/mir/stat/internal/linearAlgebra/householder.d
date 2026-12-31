@@ -142,11 +142,15 @@ package bool applyHouseholder(V, T, X)(scope V v, const T tau, scope X x)
     {
         x[0] = cast(T)(x[0] - projection);
         if (!isFinite(x[0])) return false;
+        // Check every stored result without a loop exit on each element.
+        // A failed update already permits partial output.
+        bool finite = true;
         foreach (i; 1 .. x.length)
         {
             x[i] = cast(T)(x[i] - v[i] * projection);
-            if (!isFinite(x[i])) return false;
+            finite &= isFinite(x[i]);
         }
+        return finite;
     }
     return true;
 }
@@ -190,6 +194,13 @@ version(mir_stat_test_qr)
         T[2] v = [T.nan, 0];
         x[1] = 0;
         assert(applyHouseholder(v[], T(2), x[]) && x[0] == -T.max);
+
+        // Only the middle entry overflows. The final finite entry must
+        // not mask the failure, including after narrowing back to float.
+        T[3] direction = [T.nan, T(0.5), 0];
+        T[3] large = [-T.max, T.max, 1];
+        assert(!applyHouseholder(direction[], T(1.6), large[]));
+        assert(isFinite(large[0]) && large[1] == T.infinity);
     }}
 }
 
