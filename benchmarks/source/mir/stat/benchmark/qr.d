@@ -26,7 +26,7 @@ package(mir.stat) Result[] measureQr(size_t iterations, size_t p, size_t n, ulon
 
     enforce(n > 0 && n <= size_t.max / double.sizeof / p, "Invalid QR observation count");
     auto labels = algebraAlgorithms("qr");
-    bool[5] enabled;
+    bool[6] enabled;
     foreach (i, label; labels) enabled[i] = !selected.length || selected.canFind(label);
     const active = enabled[].count(true);
     auto x = transpose ? uninitSlice!double(n, p).universal.transposed
@@ -36,7 +36,7 @@ package(mir.stat) Result[] measureQr(size_t iterations, size_t p, size_t n, ulon
     auto normal = NormalVariable!double(0, 1);
     // Only one prepared factor is needed. Restore it after the untimed
     // reconstruction check so rotating the algorithms never reuses a factor.
-    const prepared = enabled[1] || enabled[2];
+    const prepared = enabled[1] || enabled[2] || enabled[5];
     const verifyFactors = prepared || enabled[3] || enabled[4];
     auto work = uninitSlice!double(prepared ? p : 0, n);
     auto copied = uninitSlice!double(enabled[0] ? p : 0, n);
@@ -70,6 +70,7 @@ package(mir.stat) Result[] measureQr(size_t iterations, size_t p, size_t n, ulon
     double copy() { copied[] = x; return copied[0, 0]; }
     double unpivoted() { qrDecomposeInPlace(plain); return work[0, 0]; }
     double pivoted() { qrDecomposeInPlace(pivot); return work[0, 0]; }
+    double fixedFirst() { qrDecomposeInPlace(pivot, 1); return work[0, 0]; }
     double into() { qrDecomposeInto(design, intoFactor); return destination[0, 0]; }
     double gc() { allocated = qrDecompose(design); return allocated.storage[0, 0]; }
 
@@ -102,11 +103,15 @@ package(mir.stat) Result[] measureQr(size_t iterations, size_t p, size_t n, ulon
         else if (index == 1) verify(plain);
         else if (index == 3) verify(intoFactor);
         else if (index == 4) verify(allocated);
-        else verify(pivot);
+        else
+        {
+            if (index == 5) enforce(order[0] == 0, "QR moved the fixed column");
+            verify(pivot);
+        }
         resetWork();
     }
 
-    alias functions = AliasSeq!(copy, unpivoted, pivoted, into, gc);
+    alias functions = AliasSeq!(copy, unpivoted, pivoted, into, gc, fixedFirst);
     static assert(functions.length == enabled.length);
     const id = "qr_" ~ n.to!string ~ (transpose ? "_transposed" : "_rowMajor");
     Result[] results;
@@ -135,9 +140,17 @@ unittest
         assertThrown!Exception(runAlgebra("qr", 1, 3, 5489, [], 1, 0, false, n));
     foreach (n; [2, 7])
     {
-        auto a = runAlgebra("qr", 2, 3, 5489, [], 5, 1, false, n);
-        auto b = runAlgebra("qr", 2, 3, 5489, [], 5, 1, true, n);
-        assert(a.length == 25 && b.length == 25);
+        auto a = runAlgebra("qr", 2, 3, 5489, [], 6, 1, false, n);
+        auto b = runAlgebra("qr", 2, 3, 5489, [], 6, 1, true, n);
+        assert(a.length == 36 && b.length == 36);
         foreach (i, row; a) assert(row.value == b[i].value);
+    }
+    foreach (p; [1, 2, 8])
+    {
+        auto fixed = runAlgebra("qr", 2, p, 5489, ["fixedFirst"], 2, 1, false, 16);
+        auto plain = runAlgebra("qr", 2, p, 5489, ["unpivoted"], 2, 1, false, 16);
+        assert(fixed.length == 2);
+        // R[0,0] depends only on the first input column in both cases.
+        foreach (i, row; fixed) assert(row.value == plain[i].value);
     }
 }

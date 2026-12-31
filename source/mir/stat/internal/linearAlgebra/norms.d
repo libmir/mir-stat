@@ -24,11 +24,15 @@ package(mir.stat) struct ScaledSquares(T, bool compensated = false) if (isFloati
     {
         private T correction = 0;
 
-        // For a new maximum the previous sum may be smaller than one.
-        private void add(T term) @safe pure nothrow @nogc
+        // The ordered case assumes sum >= term. Only a change of scale
+        // can reduce the running sum below one.
+        private void add(bool ordered)(T term) @safe pure nothrow @nogc
         {
             const next = sum + term;
-            correction += sum >= term ? (sum - next) + term : (term - next) + sum;
+            static if (ordered)
+                correction += (sum - next) + term;
+            else
+                correction += sum >= term ? (sum - next) + term : (term - next) + sum;
             sum = next;
         }
     }
@@ -41,26 +45,31 @@ package(mir.stat) struct ScaledSquares(T, bool compensated = false) if (isFloati
 
     void put(T value) @safe pure nothrow @nogc
     {
-        import std.math: fabs;
+        import std.math: fabs, isFinite, isNaN;
+        if (!isFinite(value))
+        {
+            // Preserve a previous NaN even when an infinity follows it.
+            if (!isNaN(scale)) scale = fabs(value);
+            return;
+        }
         const v = fabs(value);
-        if (v != v)
-            scale = T.nan;
-        else if (v > scale)
+        if (v > scale)
         {
             const ratio = scale / v;
             static if (compensated)
             {
                 sum = sum * ratio * ratio;
                 correction = correction * ratio * ratio;
-                add(1);
+                add!false(1);
             }
             else sum = 1 + sum * ratio * ratio;
             scale = v;
         }
-        else if (v != 0 && v != T.infinity)
+        else if (v != 0)
         {
             const ratio = v / scale;
-            static if (compensated) add(ratio * ratio);
+            // Each new maximum contributes one, so sum >= 1 >= ratio * ratio.
+            static if (compensated) add!true(ratio * ratio);
             else sum += ratio * ratio;
         }
     }
@@ -129,6 +138,24 @@ version(mir_stat_test_linearAlgebra)
         assert(scaledNorm!false(data[0 .. 0]) == 0);
         assert(scaledNorm!true(data[1 .. 2]) == 0);
         import std.math: sqrt, ldexp;
+        // Each square is 1/4 ulp for odd precision or 1/8 ulp for even.
+        // Losing just the first correction would leave a tie at one.
+        const small = ldexp(T(1), -(T.mant_dig / 2 + 1));
+        enum count = T.mant_dig % 2 ? 3 : 5;
+        foreach (first; 0 .. 2)
+        {
+            ScaledSquares!(T, true) squares;
+            foreach (i; 0 .. count + 1) squares.put(i == first ? T(1) : small);
+            assert(squares.squaredNorm == T(1) + T.epsilon);
+        }
+        ScaledSquares!(T, true) exceptional;
+        exceptional.put(-T.infinity);
+        exceptional.put(T.infinity);
+        exceptional.put(1);
+        assert(exceptional.norm == T.infinity);
+        exceptional.put(T.nan);
+        exceptional.put(T.infinity);
+        assert(isNaN(exceptional.norm));
         foreach (unit; [T.min_normal * T.epsilon, ldexp(T(1), T.max_exp - 1)])
         {
             ScaledSquares!(T, true) squares;
