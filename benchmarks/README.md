@@ -179,7 +179,7 @@ and per-round CSV output follow the existing scheduler.
 
 | Function | Algorithms |
 | --- | --- |
-| `qr` | `copy`, `unpivoted`, `pivoted`, `into`, `gc` |
+| `qr` | `copy`, `unpivoted`, `pivoted`, `into`, `gc`, `fixedFirst` |
 | `ols` | `copy`, `workspace`, `gc`, `rc`, `custom`, `compact`, `standard`, `comprehensive`, `fitWorkspace`, `predict`, `standardErrors`, `covarianceMatrix`, `predictionIntervals`, `summary`, `individual`, `formatSummary` |
 | `triangularLeft` | `dense`, `triangular`, `packed` |
 | `triangularRight` | `dense`, `triangular`, `packed` |
@@ -487,6 +487,7 @@ Both runs use contiguous columns in the mutable n by p factor.
 | `copy` | Copy into separate column-contiguous storage |
 | `unpivoted` | Validate and factor prepared storage without pivoting |
 | `pivoted` | Validate and factor prepared storage with column pivoting |
+| `fixedFirst` | Keep the first column in place and pivot the remaining columns in prepared storage |
 | `into` | Copy, validate and pivot into reusable caller storage |
 | `gc` | Allocate the factor, copy, validate and pivot |
 
@@ -495,3 +496,11 @@ workspace outside timing. It checks the copy, permutation and reconstruction
 of every column after each applicable call. These are native factorization
 benchmarks even when linked with BLAS. They do not include model fitting,
 response transformation, rank estimation or solves.
+
+To measure the pivot policy used by OLS with an intercept, compare
+`--algorithms=unpivoted,fixedFirst,pivoted` on the same random input.
+`fixedFirst` keeps the first random column unchanged in the permutation.
+For `--size=2` only one candidate remains after that column, so QR can skip
+the pivot search. For larger sizes the cost includes recomputing the
+remaining column norms and any swaps. Use `--function=ols` with one fewer
+predictor to measure the full solve with an actual column of ones.

@@ -24,7 +24,7 @@ string[] algebraAlgorithms(string name)
 {
     switch (name)
     {
-    case "qr": return ["copy", "unpivoted", "pivoted", "into", "gc"];
+    case "qr": return ["copy", "unpivoted", "pivoted", "into", "gc", "fixedFirst"];
     case "ols": return ["copy", "workspace", "gc", "rc", "custom",
         "compact", "standard", "comprehensive", "fitWorkspace", "predict",
         "standardErrors", "covarianceMatrix", "predictionIntervals", "summary", "individual", "formatSummary"];
