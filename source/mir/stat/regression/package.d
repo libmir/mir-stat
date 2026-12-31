@@ -16,6 +16,7 @@ $(BOOKTABLE ,
     $(TR $(TDNW $(MREF mir,stat,regression,coefficients)) $(TD Ordinary least squares coefficients))
     $(TR $(TDNW $(MREF mir,stat,regression,fit)) $(TD Fitted ordinary least squares models))
     $(TR $(TDNW $(MREF mir,stat,regression,inference)) $(TD Classical ordinary least squares inference))
+    $(TR $(TDNW $(MREF mir,stat,regression,diagnostics)) $(TD Training leverage and residual diagnostics))
     $(TR $(TDNW $(MREF mir,stat,regression,summaries)) $(TD Ordinary least squares summaries))
     $(TR $(TDNW $(MREF mir,stat,regression,errors)) $(TD Checked results, status codes and exceptions))
 )
@@ -33,5 +34,7 @@ public import mir.stat.regression.coefficients;
 public import mir.stat.regression.fit;
 ///
 public import mir.stat.regression.inference;
+///
+public import mir.stat.regression.diagnostics;
 ///
 public import mir.stat.regression.summaries;
