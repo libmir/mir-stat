@@ -141,6 +141,7 @@ sources_list = [
     'mir/stat/regression/errors',
     'mir/stat/regression/fit',
     'mir/stat/regression/inference',
+    'mir/stat/regression/linear_combination',
     'mir/stat/regression/internal/diagnostics',
     'mir/stat/regression/internal/fit',
     'mir/stat/regression/internal/hc',
