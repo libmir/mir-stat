@@ -26,7 +26,8 @@ import mir.stat.regression.inference: CovarianceEstimator, Scalar, isFit;
 import mir.stat.regression.internal.linear_combination: Combination, prepareCombination;
 import mir.stat.regression.internal.inference: statistic, testProbability, bounds, criticalValue, validLevel;
 import mir.stat.regression.internal.ols: restoreScale;
-import mir.stat.internal.linearAlgebra.types: vector, Element, asView;
+import mir.stat.internal.linearAlgebra.types: vector, Element;
+import mir.stat.internal.linearAlgebra.allocation: Allocation;
 import std.math: frexp, isFinite, isNaN, sqrt;
 
 private alias S = RegressionStatus;
@@ -175,13 +176,92 @@ version(mir_stat_test_regression)
 auto tryLinearCombination(M, W)(scope auto ref const M model, scope auto ref W weights)
     if (compatible!(M, W))
 {
-    alias T = Scalar!M;
+    int unused;
+    return run!(Allocation.gc, false)(model, unused, weights);
+}
+
+/// Number of temporary scalar elements required for one combination.
+size_t linearCombinationWorkspaceSize(M)(scope auto ref const M fit) if (isFit!M)
+{
+    return tryLinearCombinationWorkspaceSize(fit).orThrow();
+}
+
+/// Checked workspace query. The scratch may be reused between calls.
+RegressionResult!size_t tryLinearCombinationWorkspaceSize(M)(scope auto ref const M fit)
+    if (isFit!M)
+{
+    if (!fit.coefficientCount) return typeof(return)(S.uninitialized);
+    return typeof(return)(S.success, 2*fit.coefficientCount);
+}
+
+/// Allocate temporary storage with allocator and release it before returning.
+auto makeLinearCombination(M, A, W)(scope auto ref const M fit, auto ref A allocator,
+    scope auto ref W weights) if (compatible!(M, W))
+{
+    return tryMakeLinearCombination(fit, allocator, weights).orThrow();
+}
+
+/// Checked custom allocation. Allocator and input exceptions propagate.
+auto tryMakeLinearCombination(M, A, W)(scope auto ref const M fit, auto ref A allocator,
+    scope auto ref W weights) if (compatible!(M, W))
+{
+    return run!(Allocation.custom, false)(fit, allocator, weights);
+}
+
+/++
+Use caller scratch disjoint from the fit and inputs. For computed inputs,
+the caller must also ensure that hidden dependencies do not overlap.
+The used prefix is unspecified after a failed computation.
++/
+auto linearCombinationWithWorkspace(M, W, T)(scope auto ref const M fit, scope auto ref W weights,
+    scope T[] work) if (compatible!(M, W) && is(T == Scalar!M))
+{
+    return tryLinearCombinationWithWorkspace(fit, weights, work).orThrow();
+}
+
+/// Checked caller-storage form. No internal allocations.
+auto tryLinearCombinationWithWorkspace(M, W, T)(scope auto ref const M fit, scope auto ref W weights,
+    scope T[] work) if (compatible!(M, W) && is(T == Scalar!M))
+{
+    int unused;
+    return run!(Allocation.gc, true)(fit, unused, weights, work);
+}
+
+private auto run(Allocation policy, bool supplied, M, A, W, T = Scalar!M)(scope ref const M model,
+    ref A allocator, scope ref W weights, scope T[] workspace = null)
+{
+    import mir.ndslice.slice: toSlice;
+    import mir.stat.regression.coefficients: regressionBuffer;
+    import mir.stat.regression.internal.ols: validatePrediction;
     alias Result = RegressionResult!(OlsLinearCombination!T);
+    // Retain owners across conversions, allocations and computed inputs.
     scope auto fit = model;
-    if (!fit.coefficientCount) return Result(S.uninitialized);
-    auto c = weights.asView;
+    const size = tryLinearCombinationWorkspaceSize(fit);
+    if (size.status != S.success) return Result(size.status);
+    auto c = weights.toSlice;
     if (c.length != fit.coefficientCount) return Result(S.invalidDimensions);
-    auto work = new T[2*c.length];
+    auto status = S.success;
+    static if (supplied)
+    {
+        if (workspace.length < size.value) return Result(S.insufficientWorkspace);
+        auto work = workspace[0 .. size.value];
+    }
+    else
+    {
+        auto buffer = regressionBuffer!(policy, T)(allocator, size.value, S.insufficientWorkspace, status);
+        if (status != S.success) return Result(status);
+        auto work = buffer.field;
+    }
+    scope(exit) static if (policy == Allocation.custom)
+    {
+        import std.experimental.allocator: dispose;
+        allocator.dispose(buffer.field);
+    }
+    static if (supplied || policy == Allocation.custom)
+    {
+        status = validatePrediction(c, fit.values.lightScope.field, fit.order.lightScope.field, work);
+        if (status != S.success) return Result(status);
+    }
     return calculate(fit, c, work);
 }
 
@@ -221,4 +301,79 @@ version(mir_stat_test_regression)
     assert(line.linearCombination(c[]).estimate == 0.125);
     c[] = [2, 2*h + 2];
     assert(line.linearCombination(c[]).estimate == 2*h + 2);
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    import std.math: fabs;
+    double[4] x = [0,1,2,3], y = [1,3,2,5];
+    auto fit = ols(x[], y[]);
+    auto empty = typeof(fit).init;
+    double[2] c = [1,1.5];
+    assert(empty.tryLinearCombination(c[]).status == S.uninitialized);
+    assert(fit.tryLinearCombination(x[]).status == S.invalidDimensions);
+    assert(fit.linearCombinationWorkspaceSize == 4);
+    auto evaluate(scope ref const typeof(fit) model, scope const(double)[] w)
+        @safe pure nothrow @nogc
+    {
+        double[5] scratch;
+        scratch[4] = 7;
+        auto result = model.tryLinearCombinationWithWorkspace(w, scratch[]);
+        assert(result.status == S.success && scratch[4] == 7);
+        assert(result.value.tryPValue.status == S.success);
+        assert(result.value.tryConfidenceInterval(0.95).status == S.success);
+        return result.value;
+    }
+    auto independent = evaluate(fit, c[]);
+    assert(fabs(independent.estimate - 2.75) < 1e-14);
+    double[4] work;
+    assert(fit.tryLinearCombinationWithWorkspace(c[], work[0..3]).status == S.insufficientWorkspace);
+    assert(fit.tryLinearCombinationWithWorkspace(work[1..3], work[]).status == S.invalidStorage);
+    assert(fit.linearCombinationWithWorkspace(c[], work[]).estimate == independent.estimate);
+    c[1] = double.infinity;
+    assert(fit.tryLinearCombination(c[]).status == S.nonfiniteInput);
+    assert(fabs(independent.estimate - 2.75) < 1e-14);
+}
+
+version(mir_stat_test_regression)
+unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: map;
+    import std.experimental.allocator.mallocator: Mallocator;
+    import std.exception: assertThrown;
+    static struct Allocator
+    {
+        size_t live;
+        bool reject;
+        void[] allocate(size_t bytes)
+        {
+            if (reject) return null;
+            ++live;
+            return Mallocator.instance.allocate(bytes);
+        }
+        bool deallocate(void[] block)
+        {
+            --live;
+            return Mallocator.instance.deallocate(block);
+        }
+    }
+    Allocator allocator;
+    double[4] x = [0,1,2,3], y = [1,3,2,5];
+    double[2] c = [1,0];
+    auto fit = ols(x[], y[]);
+    auto result = fit.makeLinearCombination(allocator, c[]);
+    assert(result.estimate == fit.linearCombination(c[]).estimate && !allocator.live);
+    static double fail(double v) { throw new Exception("weights"); }
+    assertThrown!Exception(cast(void) fit.tryMakeLinearCombination(allocator, c[].sliced.map!fail));
+    assert(!allocator.live);
+    c[1] = double.nan;
+    assert(fit.tryMakeLinearCombination(allocator, c[]).status == S.nonfiniteInput);
+    assert(!allocator.live);
+    allocator.reject = true;
+    assert(fit.tryMakeLinearCombination(allocator, c[]).status == S.insufficientWorkspace);
 }
