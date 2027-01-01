@@ -554,6 +554,37 @@ version(mir_stat_test_regression)
 {
     import mir.stat.regression;
     import mir.ndslice.slice: sliced;
+    import std.meta: AliasSeq;
+    import std.math: fabs;
+    // Four copies of each axis and two copies of v = d*(1+e,1)
+    // give X'X = 4I + 2vv'. Only the last two residuals are nonzero.
+    // For weights (1-e,-1), w'v = -d*e² even though rounding the
+    // products before subtraction gives zero. Each HC0 score has
+    // magnitude m*d*e²/(4 + 2v'v), or one to working precision.
+    foreach (d; [0x1p-40, 0x1p-600])
+    {
+        const e = 0x1p-27, m = 0x1p56/d;
+        double[20] x = [1,0,1,1,1,0,0,0,(1+e)*d,(1+e)*d,
+                        0,1,0,0,0,1,1,1,d,d];
+        double[10] y = [0,0,0,0,0,0,0,0,m,-m];
+        auto fit = ols!(Intercept.exclude, OlsStorage.comprehensive)(x[].sliced(2,10), y[]);
+        double[2] w = [1-e,-1];
+        double[6] work;
+        static foreach (method; AliasSeq!(C.hc0, C.hc1, C.hc2, C.hc3))
+        {{
+            const v = fit.linearCombinationWithWorkspace!method(w[], work[]);
+            const expected = method == C.hc1 ? 2.5 : 2.0;
+            assert(fabs(v.variance - expected) < 1e-13);
+            assert(v.pValue(1) > 0.49 && v.pValue(1) < 0.55);
+        }}
+    }
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
     import mir.ndslice.dynamic: transposed, strided;
     import mir.ndslice.topology: universal;
     import std.math: fabs;

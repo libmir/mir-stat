@@ -8,36 +8,11 @@ module mir.stat.regression.internal.linear_combination;
 import mir.stat.regression.errors: RegressionStatus;
 import mir.stat.regression.internal.ols: restoreScale;
 import mir.stat.regression.internal.inference: lower, power, estimable, solveContrast;
-import mir.stat.regression.internal.fit: PredictionSum;
+import mir.stat.regression.internal.fit: PredictionSum, productError;
 import std.math: fabs, frexp, isFinite;
 import std.algorithm.comparison: min, max;
 
 private alias S = RegressionStatus;
-
-// Dekker product error for two normalized fractions. Neither the
-// splitting multiplication nor the low product approaches range limits.
-private F productError(F)(F a, F b, F product) @safe pure nothrow @nogc
-{
-    enum F splitter = 2.0L ^^ ((F.mant_dig + 1) / 2) + 1;
-    const x = splitter * a;
-    const y = splitter * b;
-    const ah = x - (x - a), al = a - ah;
-    const bh = y - (y - b), bl = b - bh;
-    return (((ah * bh - product) + ah * bl) + al * bh) + al * bl;
-}
-
-// A weighted origin can cancel a term of the same magnitude. Keep
-// the product's low part as a separate contribution until summation.
-private void addProduct(F)(ref PredictionSum!(F, true) sum, F x, F y, int shift)
-    @safe pure nothrow @nogc
-{
-    if (!x || !y) return;
-    int a, b;
-    const h = frexp(x, a), k = frexp(y, b);
-    const product = h*k;
-    sum.putScaled(product, F(1), shift+a+b);
-    sum.putScaled(productError(h, k, product), F(1), shift+a+b);
-}
 
 // Return (weight - constant * origin) / unit as a signed fraction
 // and exponent. Add its contribution to the estimate before narrowing.
@@ -49,7 +24,7 @@ private F coordinate(F)(F weight, F constant, F origin, F unit, F beta,
     const scale = power(unit);
     if (!constant || !origin)
     {
-        addProduct(sum, weight, beta, -scale);
+        sum.putProduct(weight, beta, -scale);
         exponent = a - scale;
         return w;
     }
@@ -64,9 +39,9 @@ private F coordinate(F)(F weight, F constant, F origin, F unit, F beta,
     delta -= restoreScale(tail, e-common);
     // The larger term may cancel another coefficient, exposing
     // a small weight lost by subtracting the offset first.
-    addProduct(sum, weight, beta, -scale);
-    addProduct(sum, -product, beta, e-scale);
-    addProduct(sum, -tail, beta, e-scale);
+    sum.putProduct(weight, beta, -scale);
+    sum.putProduct(-product, beta, e-scale);
+    sum.putProduct(-tail, beta, e-scale);
     int d;
     const fraction = frexp(delta, d);
     exponent = common + d - scale;
@@ -112,8 +87,8 @@ private bool affine(F)(F a0, F a1, F b0, F b1, F wa, F wb, F constant,
     if (constant)
     {
         PredictionSum!(F, true) determinant;
-        addProduct(determinant, a1, b0, 0);
-        addProduct(determinant, -a0, b1, 0);
+        determinant.putProduct(a1, b0, 0);
+        determinant.putProduct(-a0, b1, 0);
         int e, f, g;
         const value = determinant.scaledValue(1, e);
         // Decimal multiples can differ by a rounding error at the
@@ -308,13 +283,13 @@ private bool consistentSlopes(F, P, T)(scope T[] d, scope P order, size_t col,
         F scale = smallestOrigin ? integerScale!F(d[first .. $], largest, tolerance) : 0;
         if (smallestOrigin*T.epsilon/2 <= tolerance * largest * scale) scale = 0;
         PredictionSum!(F, true) sum;
-        addProduct(sum, F(d[0]), scale ? scale : F(1), 0);
+        sum.putProduct(F(d[0]), scale ? scale : F(1), 0);
         foreach (i; first .. d.length)
         {
             if (!d[i]) continue;
             const j = i+1 == d.length ? col : order[i];
             const origin = F(data[2*k+j]) / data[3*k+j];
-            addProduct(sum, -origin, scale ? nearest(F(d[i]) * scale) : F(d[i]), 0);
+            sum.putProduct(-origin, scale ? nearest(F(d[i]) * scale) : F(d[i]), 0);
         }
         int exponent;
         const fraction = sum.scaledValue(1, exponent);
@@ -381,7 +356,7 @@ S prepareCombination(M, V, T, F)(scope ref const M fit, scope ref V weights,
 
     const constant = fit.hasIntercept ? F(row[0]) : F(0);
     PredictionSum!(F, true) sum;
-    if (constant) addProduct(sum, F(fit.state.responseOrigin), constant, -power(fit.state.responseUnit));
+    if (constant) sum.putProduct(F(fit.state.responseOrigin), constant, -power(fit.state.responseUnit));
     int peak = int.min, least = int.max;
     auto rt = lower(fit);
     if (r < k && !consistentDependencies!F(rt, order, r, data, row, fit.hasIntercept,

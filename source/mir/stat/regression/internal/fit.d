@@ -59,6 +59,18 @@ struct OlsNorm(T)
     }
 }
 
+// Dekker product error for two bounded factors. Neither the
+// splitting multiplication nor the low product approaches range limits.
+F productError(F)(F a, F b, F product) @safe pure nothrow @nogc
+{
+    enum F splitter = 2.0L ^^ ((F.mant_dig + 1) / 2) + 1;
+    const x = splitter * a;
+    const y = splitter * b;
+    const ah = x - (x - a), al = a - ah;
+    const bh = y - (y - b), bl = b - bh;
+    return (((ah * bh - product) + ah * bl) + al * bh) + al * bl;
+}
+
 // Dot product in transformed response units. The usual path is a
 // compensated sum. Split extreme products into fraction and exponent
 // before multiplying, keeping enough headroom for a size_t count of terms.
@@ -107,6 +119,30 @@ struct PredictionSum(F, bool secondOrder = false)
         putScaled(x, coefficient, 1 - c);
     }
 
+    // Cancellation in a coefficient estimate or projected HC score can
+    // expose the full product error. Accumulate both parts separately.
+    static if (secondOrder)
+    void putProduct(F x, F y, int shift = 0) @safe pure nothrow @nogc
+    {
+        if (!x || !y) return;
+        // In the central half of the middle bin both factors can be
+        // split directly and even the low product stays normal.
+        enum F limit = 2.0L ^^ (step / 4);
+        if (!shift && fabs(x) >= 1 / limit && fabs(x) < limit &&
+                      fabs(y) >= 1 / limit && fabs(y) < limit)
+        {
+            const product = x*y;
+            sums[2].put(product);
+            sums[2].put(productError(x, y, product));
+            return;
+        }
+        int a, b;
+        const h = frexp(x, a), k = frexp(y, b);
+        const product = h*k;
+        putScaled(product, F(1), shift+a+b);
+        putScaled(productError(h, k, product), F(1), shift+a+b);
+    }
+
     // Accumulate x * coefficient * 2^shift without rounding either
     // operand to the final scale. Both operands must be finite.
     void putScaled(F x, F coefficient, int shift) @safe pure nothrow @nogc
@@ -121,25 +157,37 @@ struct PredictionSum(F, bool secondOrder = false)
         extended = true;
     }
 
+    // The leading sum may cancel its first correction. Combine those
+    // before adding the smaller correction, including in the last bin.
+    private static Sum normalized(Sum total) @safe pure nothrow @nogc
+    {
+        Sum carry;
+        carry.put(total.s);
+        static if (secondOrder)
+        {
+            carry.put(total.cs);
+            carry.put(total.ccs);
+        }
+        else carry.put(total.c);
+        return carry;
+    }
+
     F scaledValue(F unit, out int exponent) @safe pure nothrow @nogc
     {
         frexp(unit, exponent);
         --exponent;
-        if (!extended) return sums[2].sum;
+        if (!extended)
+        {
+            static if (secondOrder) return normalized(sums[2]).sum;
+            else return sums[2].sum;
+        }
 
         // Carry the rounded sum and its correction into the next smaller
         // scale before rounding that scale. Adjacent scales can cancel.
         auto total = sums[$ - 1];
         foreach_reverse (i; 1 .. 5)
         {
-            Sum carry;
-            carry.put(total.s);
-            static if (secondOrder)
-            {
-                carry.put(total.cs);
-                carry.put(total.ccs);
-            }
-            else carry.put(total.c);
+            auto carry = normalized(total);
             // At this magnitude even a size_t count of smaller terms
             // cannot affect the result. Avoid overflow on rescaling.
             enum F cutoff = 2.0L ^^ (F.max_exp - step - 1);
@@ -158,7 +206,8 @@ struct PredictionSum(F, bool secondOrder = false)
             else if (carry.c) total.put(ldexp(carry.c, step));
         }
         exponent -= 2 * step;
-        return total.sum;
+        static if (secondOrder) return normalized(total).sum;
+        else return total.sum;
     }
 }
 
