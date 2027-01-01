@@ -29,7 +29,7 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
     auto size = tryOlsCoefficientsWorkspaceSize!double(p, n);
     enforce(size.status == RegressionStatus.success, "Invalid OLS dimensions including intercept");
     auto labels = algebraAlgorithms("ols");
-    bool[38] enabled;
+    bool[45] enabled;
     foreach (i, label; labels) enabled[i] = !selected.length || selected.canFind(label);
     const k = p + 1;
     if (n == k)
@@ -98,6 +98,9 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
     OlsFit!double standard;
     OlsFit!(double, OlsStorage.comprehensive) comprehensive;
     enum hc = CovarianceEstimator.hc3;
+    enum hc0 = CovarianceEstimator.hc0;
+    double[] weights, combinationWork, matrixData, matrixWork;
+    double classicalVariance, hc0Variance, hc3Variance;
     double[] robustData, robustWork, robustReference;
     typeof(standard.covarianceMatrix!hc(training)) allocatedRobust;
     double[] hcReport, hcWork, hcReference;
@@ -112,6 +115,14 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
     double deletedVariance;
     auto rng = Mt19937_64(seed);
     auto normal = NormalVariable!double(0, 1);
+
+    double quadratic(const(double)[] matrix)
+    {
+        double sum = 0;
+        foreach (i, a; weights)
+            foreach (j, b; weights) sum += a * matrix[i*k+j] * b;
+        return sum;
+    }
 
     // Construct a known full model. The same logical sample is generated in
     // either physical layout, and every coefficient is checked outside timing.
@@ -154,7 +165,7 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
             auto noisy = y.field.dup;
             foreach (i, ref v; noisy) v += i % 2 ? 0.25 : -0.25;
             standard = ols(training, noisy);
-            if (enabled[19] || enabled[27] || enabled[33] || enabled[37])
+            if (enabled[19] || enabled[27] || enabled[33] || enabled[37] || enabled[44])
                 comprehensive = ols!(OlsStorage.comprehensive)(training, noisy);
             if (enabled[30 .. 34].canFind(true))
             {
@@ -164,12 +175,29 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
                 robustWork = new double[matrix ? standard.covarianceMatrixWorkspaceSize!hc
                     : standard.standardErrorsWorkspaceSize!hc];
             }
-            if (enabled[34 .. $].canFind(true))
+            if (enabled[34 .. 38].canFind(true))
             {
                 hcReport = new double[4*k];
                 hcWork = new double[standard.summaryWorkspaceSize!hc];
                 hcReference = standard.coefficients.field ~ standard.standardErrors!hc(training).field
                     ~ standard.tStatistics!hc(training).field ~ standard.pValues!hc(training).field;
+            }
+            if (enabled[38 .. $].canFind(true))
+            {
+                weights = new double[k];
+                foreach (i, ref w; weights) w = (i % 2 ? -1.0 : 1.0) / (i+1);
+                combinationWork = new double[standard.linearCombinationWorkspaceSize!hc];
+                if (enabled[40] || enabled[43])
+                {
+                    matrixData = new double[k*k];
+                    matrixWork = new double[enabled[43] ? standard.covarianceMatrixWorkspaceSize!hc
+                        : standard.covarianceMatrixWorkspaceSize];
+                }
+                if (enabled[38 .. 41].canFind(true))
+                    classicalVariance = quadratic(standard.covarianceMatrix.field);
+                if (enabled[41]) hc0Variance = quadratic(standard.covarianceMatrix!hc0(training).field);
+                if (enabled[42 .. $].canFind(true))
+                    hc3Variance = quadratic(standard.covarianceMatrix!hc(training).field);
             }
             const all = enabled[20 .. 24].canFind(true);
             if (all)
@@ -414,8 +442,45 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
         return comprehensive.summaryWithWorkspace!hc(hcReport, hcWork).fTest.statistic;
     }
 
+    double combination()
+    {
+        return standard.linearCombinationWithWorkspace(weights, combinationWork).variance;
+    }
+    double combinationGC()
+    {
+        return standard.linearCombination(weights).variance;
+    }
+    double combinationMatrix()
+    {
+        standard.covarianceMatrixWithWorkspace(matrixData, matrixWork);
+        return quadratic(matrixData);
+    }
+    double combinationHC0()
+    {
+        return standard.linearCombinationWithWorkspace!hc0(weights, training, combinationWork).variance;
+    }
+    double combinationHC3()
+    {
+        return standard.linearCombinationWithWorkspace!hc(weights, training, combinationWork).variance;
+    }
+    double combinationHC3Matrix()
+    {
+        standard.covarianceMatrixWithWorkspace!hc(training, matrixData, matrixWork);
+        return quadratic(matrixData);
+    }
+    double combinationStored()
+    {
+        return comprehensive.linearCombinationWithWorkspace!hc(weights, combinationWork).variance;
+    }
+
     void check(size_t index, double value)
     {
+        if (index >= 38)
+        {
+            const expected = index < 41 ? classicalVariance : index == 41 ? hc0Variance : hc3Variance;
+            enforce(fabs(value / expected - 1) <= 1e-9, "Incorrect linear combination variance");
+            return;
+        }
         if (index >= 34)
         {
             if (index == 36)
@@ -572,7 +637,9 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
         coefficientErrors, coefficientCovariance, predictionBounds, summarized, individual, formatSummary,
         aliasedFit, aliasedPredict, leverageSolve, leverageReflectors, together, togetherGC, separate, score,
         influence, influenceGC, separateInfluence, influenceQR, recovery, recoveryQR,
-        hcErrors, hcMatrix, hcGC, hcStored, hcSummary, hcIndividual, hcSummaryGC, hcSummaryStored);
+        hcErrors, hcMatrix, hcGC, hcStored, hcSummary, hcIndividual, hcSummaryGC, hcSummaryStored,
+        combination, combinationGC, combinationMatrix, combinationHC0, combinationHC3,
+        combinationHC3Matrix, combinationStored);
     static assert(functions.length == enabled.length);
     const id = "ols_" ~ n.to!string ~ (transpose ? "_transposed" : "_rowMajor");
     Result[] results;
@@ -601,9 +668,9 @@ unittest
         assertThrown!Exception(runAlgebra("ols", 1, 3, 5489, [], 1, 0, false, n));
     auto a = runAlgebra("ols", 2, 3, 5489, [], 5, 1, false, 8);
     auto b = runAlgebra("ols", 2, 3, 5489, [], 5, 1, true, 8);
-    assert(a.length == 190 && b.length == 190);
+    assert(a.length == 225 && b.length == 225);
     foreach (i, row; a) assert(row.value == b[i].value);
-    assert(runAlgebra("ols", 1, 3, 5489, [], 1, 0, false, 5).length == 32);
+    assert(runAlgebra("ols", 1, 3, 5489, [], 1, 0, false, 5).length == 39);
     assertThrown!Exception(runAlgebra("ols", 1, 3, 5489, ["influence"], 1, 0, false, 5));
     auto limited = runAlgebra("ols", 3, 3, 5489, ["fitWorkspace", "predict"], 2, 1, false, 8);
     assert(limited.length == 4);
@@ -616,7 +683,9 @@ unittest
     foreach (name; ["leverage", "reflectorLeverage", "diagnostics", "diagnosticsGC", "separateDiagnostics", "press",
             "influence", "influenceGC", "separateInfluence", "influenceQR", "recovery", "recoveryQR",
             "hc3Errors", "hc3Covariance", "hc3CovarianceGC", "hc3CovarianceStored",
-            "hc3Summary", "hc3Individual", "hc3SummaryGC", "hc3SummaryStored"])
+            "hc3Summary", "hc3Individual", "hc3SummaryGC", "hc3SummaryStored",
+            "linearCombination", "linearCombinationGC", "linearCombinationMatrix", "hc0Combination",
+            "hc3Combination", "hc3CombinationMatrix", "hc3CombinationStored"])
         assert(runAlgebra("ols", 2, 1, 5489, [name], 2, 1, true, 6).length == 2);
     assertThrown!Exception(runAlgebra("ols", 1, 3, 5489, ["press"], 1, 0, false, 4));
     foreach (name; ["aliasedFit", "aliasedPredict"])
