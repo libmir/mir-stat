@@ -73,36 +73,53 @@ private F coordinate(F)(F weight, F constant, F origin, F unit, F beta,
     return fraction;
 }
 
-// An aliased column can duplicate an active column after power-of-two
-// scaling. Compare their original weights before subtracting a common
-// intercept offset. Otherwise arbitrarily large intercept weights can
-// mask a violation of this dependency in the triangular solve.
+// Compare two coordinates after column scaling without overflowing
+// either one. Normalized copies can differ by a nonbinary factor.
+private bool proportional(T)(T w, T v, int base, T ratio, T tolerance)
+{
+    if (!w || !v) return w == v;
+    int a, b, c;
+    const lhs = frexp(w, a);
+    const rhs = frexp(frexp(v, b) * ratio, c);
+    const gap = b + c - a - base;
+    return gap >= -1 && gap <= 1 && fabs(lhs - restoreScale(rhs, gap)) <= tolerance;
+}
+
+// Compare proportional predictors before subtracting a common intercept
+// offset. Otherwise a large intercept weight can mask inconsistent slopes.
+// Use the column scale to ignore QR noise below the last significant entry.
 private bool consistentCopies(R, P, T)(scope R rt, scope P order, size_t rank,
     scope const(T)[] data, scope const(T)[] weights)
 {
     const k = weights.length;
+    const tolerance = T(16) * k * T.epsilon;
     foreach (j; rank .. k)
     {
         const col = order[j];
-        // In triangular storage a copy has the same last nonzero row.
+        T scale = 0;
+        foreach (b; 0 .. rank) scale = max(scale, fabs(rt[j,b]));
         size_t end = rank;
-        while (end && !rt[j, end-1]) --end;
+        while (end && fabs(rt[j, end-1]) <= tolerance * scale) --end;
         if (end <= 1) continue;
         const i = end - 1, other = order[i];
-        const sign = (rt[i,i] > 0) == (rt[j,i] > 0) ? 1 : -1;
+        T ratio = rt[j,i] / rt[i,i];
+        if (!isFinite(ratio) || !ratio) continue;
         bool copy = true;
         foreach (b; 0 .. end)
-            if (fabs(rt[j,b] - sign * rt[i,b]) > 8*T.epsilon*fabs(rt[i,b]))
+            if (fabs(rt[j,b] - ratio * rt[i,b]) > tolerance * scale)
             {
                 copy = false;
                 break;
             }
         if (!copy) continue;
         const base = power(data[3*k+other]) - power(data[3*k+col]);
-        if (restoreScale(data[2*k+col], base) != sign * data[2*k+other]) continue;
-        const w = weights[col], v = sign * weights[other];
-        if (base < 0 ? restoreScale(v, -base) != w : restoreScale(w, base) != v)
-            return false;
+        // Distinguish exact duplicates from equal slopes separated by
+        // a small but representable offset at a large common origin.
+        const binary = fabs(fabs(ratio) - 1) <= tolerance;
+        if (binary) ratio = ratio < 0 ? -1 : 1;
+        const bound = binary ? T(0) : tolerance;
+        if (!proportional(data[2*k+col], data[2*k+other], base, ratio, bound)) continue;
+        if (!proportional(weights[col], weights[other], base, ratio, bound)) return false;
     }
     return true;
 }
@@ -159,7 +176,8 @@ S prepareCombination(M, V, T, F)(scope ref const M fit, scope ref V weights,
     foreach (a, j; order)
     {
         int e;
-        const d = coordinate!F(row[j], constant, data[2*k+j], data[3*k+j], data[k+j], sum, e);
+        const weight = row[j];
+        const d = coordinate!F(weight, constant, data[2*k+j], data[3*k+j], data[k+j], sum, e);
         row[j] = e;
         u[a] = cast(T) d;
         if (a < r && fabs(rt[a,a]) < T.min_normal / T.epsilon) tiny = true;
@@ -171,6 +189,13 @@ S prepareCombination(M, V, T, F)(scope ref const M fit, scope ref V weights,
             while (b <= a && !rt[a,b]) ++b;
             if (b > a)
             {
+                // An exactly constant predictor can be multiplied by
+                // a nonbinary weight only to working precision.
+                if (weight && weight == cast(T)(constant * data[2*k+j]))
+                {
+                    u[a] = 0;
+                    continue;
+                }
                 value.identified = false;
                 return S.success;
             }
@@ -265,4 +290,41 @@ version(mir_stat_test_regression)
     Combination!double v;
     assert(prepareCombination(fit, c, work[], v) == S.success && v.identified);
     assert(restoreScale(v.center, v.base) == -0x1p44);
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression: ols, Intercept;
+    import mir.ndslice.slice: sliced;
+    const h = 0x1p52;
+    double[12] x = [h,h+5,h+6,h+3, h,h+5,h+6,h+3, 1,2,3,4];
+    double[4] y = [1,2,3,4], c = [1,1,0,0];
+    double[8] work;
+    Combination!double v;
+    auto fit = ols(x[].sliced(3,4), y[]);
+    assert(prepareCombination(fit, c, work[], v) == S.success && !v.identified);
+    c[2] = 1;
+    assert(prepareCombination(fit, c, work[], v) == S.success && v.identified);
+
+    x[0 .. 8] = [1,2,3,4,3,6,9,12];
+    fit = ols(x[0 .. 8].sliced(2,4), y[]);
+    c[] = [h,1,0,0];
+    assert(prepareCombination(fit, c, work[], v) == S.success && !v.identified);
+    c[2] = 3;
+    assert(prepareCombination(fit, c, work[], v) == S.success && v.identified);
+    x[0 .. 4] = 0.1;
+    fit = ols(x[0 .. 4], y[]);
+    c[0] = 3;
+    c[1] = 3*x[0];
+    assert(prepareCombination(fit, c, work[], v) == S.success && v.identified);
+
+    x[] = [0,1,0,1, 0,0,1,1, 0,1,1,2];
+    fit = ols(x[].sliced(3,4), y[]);
+    c[] = [1,2,3,5];
+    assert(prepareCombination(fit, c, work[], v) == S.success && v.identified);
+    x[0..8] = [1,0,0,0,0,1,0,0];
+    auto axes = ols!(Intercept.exclude)(x[0 .. 8].sliced(2,4), y[]);
+    c[] = [double.max, 0x1p-1074,0,0];
+    assert(prepareCombination(axes, c, work[], v) == S.numericalFailure);
 }
