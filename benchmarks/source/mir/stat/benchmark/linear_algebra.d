@@ -31,7 +31,8 @@ string[] algebraAlgorithms(string name)
         "aliasedFit", "aliasedPredict", "leverage", "reflectorLeverage", "diagnostics",
         "diagnosticsGC", "separateDiagnostics", "press",
         "influence", "influenceGC", "separateInfluence", "influenceQR", "recovery", "recoveryQR",
-        "hc3Errors", "hc3Covariance", "hc3CovarianceGC", "hc3CovarianceStored"];
+        "hc3Errors", "hc3Covariance", "hc3CovarianceGC", "hc3CovarianceStored",
+        "hc3Summary", "hc3Individual", "hc3SummaryGC", "hc3SummaryStored"];
     case "crossprod", "tcrossprod": return ["general", "specialized", "triangleOnly"];
     case "covarianceMatrix", "correlationMatrix":
         return ["defaultGC", "defaultInto", "fastGC", "fastInto", "workspace"];

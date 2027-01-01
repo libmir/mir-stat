@@ -1721,6 +1721,9 @@ version(mir_stat_test_regression)
     auto v = fit.covarianceMatrix!(C.hc3)(x);
     assert(fit.covarianceMatrix!(C.hc3)(xt) == v);
     assert(fit.covarianceMatrix!(C.hc3)(xt.map!"a") == v);
+    auto report = fit.summary!(C.hc3)(x);
+    assert(report.tStatistics == fit.tStatistics!(C.hc3)(xt));
+    assert(report.pValues == fit.summary!(C.hc3)(xt.map!"a").pValues);
     auto shifted = x[0].map!"a - 100";
     double[12] centered;
     foreach (i; 0 .. 6)

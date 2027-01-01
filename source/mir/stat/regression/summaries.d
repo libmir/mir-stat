@@ -499,6 +499,50 @@ version(mir_stat_test_regression)
     assert(aliased.isAliased(1) && isNaN(aliased.pValues[1]) && !isNaN(aliased.pValues[0]));
 }
 
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import std.math: fabs, isNaN, ldexp;
+
+    // The estimate is one subnormal unit. HC1 has a positive standard
+    // error that rounds to zero, while the scaled test is finite.
+    double[2] a = 0x1p1022, b = [7*0x1p-55, 9*0x1p-55];
+    auto tiny = ols!(Intercept.exclude)(a[], b[]);
+    auto report = tiny.summary!(C.hc1)(a[]);
+    assert(report.standardErrors[0] == 0);
+    assert(fabs(report.tStatistics[0] - 8) < 1e-12);
+    assert(report.pValues[0] > 0 && report.pValues == tiny.pValues!(C.hc1)(a[]));
+
+    // An unresolvable HC2/HC3 adjustment leaves the fit intact.
+    double[3] x = [1, 0, 0], y = [1, 2, 3];
+    auto fit = ols!(Intercept.exclude)(x[], y[]);
+    auto unit = fit.summary!(C.hc2)(x[]);
+    assert(isNaN(unit.standardErrors[0]) && isNaN(unit.tStatistics[0]) && isNaN(unit.pValues[0]));
+    assert(unit.coefficients == fit.coefficients && unit.fTest == fit.fTest);
+    assert(unit.rSquared == fit.rSquared && unit.residualDegreesOfFreedom == 2);
+
+    // Unrecoverable residuals are a checked failure. No partial report
+    // can replace the caller's previous values.
+    const m = ldexp(1.0, -1074);
+    x[] = [m, m, 0];
+    y[] = [m, 0, 0x1p-100];
+    auto mixed = ols!(Intercept.exclude)(x[], y[]);
+    double[4] output = 42;
+    double[6] work;
+    auto failed = mixed.trySummaryWithWorkspace!(C.hc0)(x[], output[], work[]);
+    assert(failed.status == RegressionStatus.numericalFailure);
+    foreach (v; output) assert(v == 42);
+
+    double[2] z = [0, 1];
+    auto saturated = ols(z[], b[]).summary!(C.hc0)(z[]);
+    assert(!saturated.residualDegreesOfFreedom && isNaN(saturated.pValues[1]));
+    y[] = 3;
+    auto constant = ols!("~ 1", OlsStorage.comprehensive)(x[], y[]).summary!(C.hc3);
+    assert(constant.tStatistics[0] == double.infinity && constant.pValues[0] == 0);
+    assert(isNaN(constant.fTest.statistic));
+}
+
 /// Aliased rows remain in the original order and display as NA.
 version(mir_stat_test_regression)
 unittest
