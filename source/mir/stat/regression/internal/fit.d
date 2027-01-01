@@ -225,7 +225,7 @@ struct FitState(T, bool vectors, bool keepData)
 
     bool finish(bool intercept, Factor)(scope ref Factor factor, scope T[] work,
         scope T[] result, scope T[] rhs, scope T[] origins, scope T[] units,
-        scope T[] normalized, T origin, T unit, size_t active)
+        scope T[] normalized, T origin, T unit, size_t active, T first)
     {
         import mir.ndslice.slice: sliced;
         import mir.stat.internal.linearAlgebra.qr: tryQrApplyInPlace;
@@ -260,6 +260,9 @@ struct FitState(T, bool vectors, bool keepData)
                 if (!tryQrApplyInPlace!false(leading, rhs.sliced) ||
                     !tryQrApplyInPlace!false(leading, projected.sliced))
                     return false;
+                // Forming 1 - tau can erase a small first predictor.
+                static if (!intercept)
+                    if (k == 1) projected[0] = first * normalized[0];
                 foreach (i; 0 .. n)
                 {
                     const scaled = rhs[i];

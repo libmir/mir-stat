@@ -251,6 +251,29 @@ private int exponentOf(T)(T unit)
     return e - 1;
 }
 
+// If a later observation nearly spans the only predictor direction,
+// the first reflector nearly swaps two coordinates. Rounding its weight
+// to one can erase the entire residual of the first observation. Remove
+// the dominant fitted component before QR, leaving the residual unchanged.
+private T removeDominantSlope(T)(scope const(T)[] x, scope T[] y)
+{
+    import std.math: sqrt;
+    const limit = sqrt(T.epsilon);
+    if (!x[0] || x[0]*x[0] > limit) return 0;
+    size_t pivot;
+    T rest = x[0]*x[0];
+    foreach (i; 1 .. x.length)
+    {
+        // The power-of-two scaling puts the largest magnitude in [1, 2).
+        if (!pivot && fabs(x[i]) >= 1) pivot = i;
+        else if ((rest += x[i]*x[i]) > limit) return 0;
+    }
+    if (!pivot || !y[pivot]) return 0;
+    const slope = y[pivot] / x[pivot];
+    foreach (i; 0 .. y.length) y[i] -= x[i] * slope;
+    return slope;
+}
+
 // The first column, when present, is fixed during pivoting. The QR solve
 // restores predictor order before we undo the changes of units.
 RegressionStatus solve(bool intercept, X, Y, T, Capture = typeof(null))(scope auto ref X predictors,
@@ -303,6 +326,13 @@ RegressionStatus solve(bool intercept, X, Y, T, Capture = typeof(null))(scope au
     auto responseStatus = prepare!(intercept, true)(response.asView, rhs, yOrigin, yUnit, rawResponse);
     if (responseStatus != RegressionStatus.success) return responseStatus;
 
+    static if (!intercept)
+    {
+        const first = k == 1 ? columns[0, 0] : T(0);
+        const shift = k == 1 ? removeDominantSlope(columns[0].field, rhs) : T(0);
+    }
+    else enum first = T(0);
+
     auto factor = qrStorage(columns.universal.transposed, tau.sliced, permutation[0 .. k].sliced);
     if (tryQrDecomposeInPlace(factor, intercept)) return RegressionStatus.numericalFailure;
     const rank = qrRank(factor, tolerance, scratch);
@@ -324,6 +354,11 @@ RegressionStatus solve(bool intercept, X, Y, T, Capture = typeof(null))(scope au
             return RegressionStatus.numericalFailure;
         beta[] = 0;
         foreach (i, value; active) beta[permutation[i]] = value;
+    }
+    static if (!intercept) if (shift)
+    {
+        beta[0] += shift;
+        static if (fitting) projected[0] = columns[0, 0] * beta[0];
     }
     static if (fitting) scratch[k .. $] = beta[];
 
@@ -355,7 +390,7 @@ RegressionStatus solve(bool intercept, X, Y, T, Capture = typeof(null))(scope au
     static if (fitting)
     {
         if (!fit.finish!intercept(factor, work, output, rhs, origins, units, scratch[k .. $],
-            yOrigin, yUnit, rank))
+            yOrigin, yUnit, rank, first))
             return RegressionStatus.numericalFailure;
     }
     // Keep omitted terms zero during back-transformation and prediction.

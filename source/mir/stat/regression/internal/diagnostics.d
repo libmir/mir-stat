@@ -580,6 +580,21 @@ version(mir_stat_test_regression)
         auto permuted = ols!(Intercept.exclude, OlsStorage.comprehensive)(x[], y[]);
         assert(fabs(permuted.deletedResiduals[1] - 1) < tol);
         assert(fabs(permuted.standardErrors!(C.hc3)[0] - 1) < tol);
+        // With a response only on the dominant observation, both other
+        // errors are -d to working precision, even in the first row.
+        T[3] spike = [0, 1, 0];
+        foreach (n; 2 .. 4)
+        {
+            auto model = ols!(Intercept.exclude)(x[0 .. n], spike[0 .. n]);
+            auto kept = ols!(Intercept.exclude, OlsStorage.comprehensive)(x[0 .. n], spike[0 .. n]);
+            auto compact = ols!(Intercept.exclude, OlsStorage.compact)(x[0 .. n], spike[0 .. n]);
+            assert(fabs(model.residuals[0] / d + 1) < tol);
+            assert(fabs(model.fittedValues[0] / d - 1) < tol);
+            assert(fabs(compact.residualSumOfSquares / (d*d) - (n-1)) < tol);
+            assert(fabs(model.standardErrors!(C.hc3)(x[0 .. n])[0] - 1) < tol);
+            assert(fabs(kept.standardErrors!(C.hc3)[0] - 1) < tol);
+            assert(fabs(kept.deletedResiduals[1] - 1) < tol);
+        }
         // HC0 does not divide by the unresolved complement. Keep its
         // orthogonality correction instead of using the stored residual.
         x[0] = x[2] = T.epsilon / 2;
