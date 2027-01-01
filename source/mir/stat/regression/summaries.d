@@ -792,7 +792,7 @@ F(1, 1)  1.3333    p-value  0.45437`;
     // R lm and an HC3 sandwich using the residual degrees of freedom.
     // The slope test and the classical overall test have different p-values.
     auto model = ols(x[], y[]);
-    auto robust = model.summary!(C.hc3)(x[]);
+    auto robust = model.summary!(CovarianceEstimator.hc3)(x[]);
     enum hc3 = `Ordinary least squares
 Observations  3    Residual df  1
 Covariance estimator  HC3
@@ -807,9 +807,9 @@ Classical F(1, 1)  1.3333    p-value  0.45437`;
     assert(text(robust) == hc3, text(robust));
     auto robustNamed = robust.formatted(names, SummaryFormat(3, true));
     assert(format("%s", robustNamed).canFind("Distance         2e+0     4.24e+0  4.71e-1    7.2e-1"));
-    assert(text(model.summary!(C.hc0)(x[])).canFind("Covariance estimator  HC0"));
-    assert(text(model.summary!(C.hc1)(x[])).canFind("Covariance estimator  HC1"));
-    assert(text(model.summary!(C.hc2)(x[])).canFind("Covariance estimator  HC2"));
+    assert(text(model.summary!(CovarianceEstimator.hc0)(x[])).canFind("Covariance estimator  HC0"));
+    assert(text(model.summary!(CovarianceEstimator.hc1)(x[])).canFind("Covariance estimator  HC1"));
+    assert(text(model.summary!(CovarianceEstimator.hc2)(x[])).canFind("Covariance estimator  HC2"));
     output.writeln(robust);
     output.writefln("%s", robustNamed);
     output.rewind();
