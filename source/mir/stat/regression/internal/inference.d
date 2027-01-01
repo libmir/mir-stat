@@ -302,7 +302,10 @@ RegressionStatus coefficientsInto(Measure what, M, T)(scope ref const M model,
 // Use a relative rounding allowance for the triangular solve and dot
 // product, local to each dependency. The discarded column norm bounds
 // its discrepancy at every training observation.
-private bool estimable(F, R, T)(scope R rt, scope T[] u, size_t rank, int peak, scope T[] work)
+// For arbitrary combinations the weights have no fixed observation
+// scale. Test membership in the retained row space with a homogeneous
+// allowance instead of the absolute error of a training observation.
+bool estimable(F, bool combination = false, R, T)(scope R rt, scope T[] u, size_t rank, int peak, scope T[] work)
 {
     import mir.math.sum: Summator, Summation;
     import mir.stat.internal.linearAlgebra.norms: ScaledSquares;
@@ -314,17 +317,20 @@ private bool estimable(F, R, T)(scope R rt, scope T[] u, size_t rank, int peak, 
     {
         Summator!(F, Summation.kbn) sum;
         F magnitude = 0;
-        ScaledSquares!(F, true) discarded;
+        static if (!combination) ScaledSquares!(F, true) discarded;
         foreach (a; 0 .. rank)
         {
             const term = F(rt[j, a]) * u[a];
             sum.put(term);
             magnitude += fabs(term);
         }
-        foreach (a; rank .. j + 1) discarded.put(rt[j, a]);
-        const tail = discarded.norm;
         const error = fabs(sum.sum - u[j]);
-        const bound = rounding * max(fabs(F(u[j])), magnitude) + restoreScale(tail, -peak);
+        F bound = rounding * max(fabs(F(u[j])), magnitude);
+        static if (!combination)
+        {
+            foreach (a; rank .. j + 1) discarded.put(rt[j, a]);
+            bound += restoreScale(discarded.norm, -peak);
+        }
         if (error <= bound) continue;
 
         // QR can leave roundoff in an otherwise zero entry of R12.
@@ -352,7 +358,8 @@ private bool estimable(F, R, T)(scope R rt, scope T[] u, size_t rank, int peak, 
                 column = max(column, fabs(F(rt[j, a])));
                 weight = max(weight, F(work[a]));
             }
-        const allowance = (rounding * column) * min(weight, restoreScale(F(1), -peak));
+        static if (!combination) weight = min(weight, restoreScale(F(1), -peak));
+        const allowance = (rounding * column) * weight;
         if (!(error <= bound + allowance)) return false;
     }
     return true;

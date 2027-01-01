@@ -146,6 +146,7 @@ sources_list = [
     'mir/stat/regression/internal/hc',
     'mir/stat/regression/internal/inference',
     'mir/stat/regression/internal/influence',
+    'mir/stat/regression/internal/linear_combination',
     'mir/stat/regression/internal/formula',
     'mir/stat/regression/internal/ols',
     'mir/stat/regression/internal/ols_reference',
