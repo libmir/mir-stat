@@ -577,6 +577,18 @@ version(mir_stat_test_regression)
         assert(fit.linearCombination!(C.hc3)(row[]).estimable);
         assert(!isNaN(fit.predict(design)[2]));
 
+        // In pivot order the correction can also expose a denominator
+        // hidden by the conditioning of the initial triangular solve.
+        foreach (m; [3, 5, 7])
+        {
+            foreach (q; 0 .. 6) x[2,q] = 3*a[q] + m*x[1,q];
+            auto ratio = ols(design, y[]);
+            row[] = [1,0,1,m];
+            assert(ratio.rank == 3 && ratio.linearCombination(row[]).estimable);
+            row[3] += 1;
+            assert(!ratio.linearCombination(row[]).estimable);
+        }
+
         // A small independent predictor must not turn a violation of
         // the sum constraint into an estimable direction.
         foreach (q; 0 .. 6)
@@ -605,15 +617,19 @@ version(mir_stat_test_regression)
         assert(same.linearCombination(shifted[]).estimable);
     }}
 
-    // 5c = 3a + 7b + 5. No single coefficient normalizes these
-    // shifted columns to exactly representable binary ratios.
-    const h = 0x1p46;
-    double[12] x = [h,h+5,h,h+5, h,h,h+5,h+5, 2*h+1,2*h+4,2*h+8,2*h+11];
-    double[4] y = [1,3,5,1], c = [1,0,0,1];
-    auto fit = ols(x[].sliced(3,4), y[]);
-    assert(fit.rank == 3 && fit.linearCombination(c[]).estimable);
-    c[3] = 0;
-    assert(!fit.linearCombination(c[]).estimable);
+    // 17c = 7a + 27b + 17t. No single coefficient normalizes
+    // these shifted columns to exactly representable binary ratios.
+    foreach (h; [32.0, 0x1p46])
+    foreach (t; [0.0, 1.0])
+    {
+        double[12] x = [h,h+17,h,h+17, h,h,h+17,h+17, 2*h+t,2*h+7+t,2*h+27+t,2*h+34+t];
+        double[4] y = [1,3,5,1], c = [1,0,0,t];
+        auto fit = ols(x[].sliced(3,4), y[]);
+        assert(fit.rank == 3 && fit.linearCombination(c[]).estimable);
+        assert(!isNaN(fit.predict(c[1 .. $].sliced(3,1))[0]));
+        c[3] += 1;
+        assert(!fit.linearCombination(c[]).estimable);
+    }
 }
 
 version(mir_stat_test_regression)
@@ -783,12 +799,30 @@ version(mir_stat_test_regression)
         assert(fit.linearCombination(c[]).estimable);
     }
 
-    // The extrema of an ordinary decimal multiple need not have an
-    // exactly vanishing determinant in binary arithmetic.
+    // An ordinary decimal multiple need not have an exactly
+    // vanishing residual in binary arithmetic.
     double[8] decimal = [1,2,3,7, 0.1,0.2,0.3,0.7];
     auto proportional = ols(decimal[].sliced(2,4), y[]);
     double[3] intercept = [1,0,0];
     assert(proportional.rank == 2 && proportional.linearCombination(intercept[]).estimable);
+
+    // Rounding an ordinary decimal product before centering must not
+    // create a spurious intercept in the original equation.
+    foreach (start; [7.0, 10.0, 15.0, 17.0, 32.0])
+    {
+        foreach (i; 0 .. 4)
+        {
+            decimal[i] = start + i;
+            decimal[i+4] = 0.1*decimal[i];
+        }
+        auto multiple = ols(decimal[].sliced(2,4), y[]);
+        assert(multiple.rank == 2 && multiple.linearCombination(intercept[]).estimable);
+        double[2] point = [0,0];
+        import std.math: isFinite;
+        assert(isFinite(multiple.predict(point[].sliced(2,1))[0]));
+        point[1] = 1;
+        assert(!isFinite(multiple.predict(point[].sliced(2,1))[0]));
+    }
 
     // A large transformed weight on a third independent predictor
     // must not conceal unequal weights on the first two slopes.
