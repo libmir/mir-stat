@@ -60,8 +60,8 @@ struct OlsLinearCombination(T)
 {
     static if (is(T == float)) private alias F = double;
     else private alias F = T;
-    private F center, se;
-    private int base, shift;
+    private F center, correction, se;
+    private int base, correctionBase, shift;
     private size_t df;
     private C method;
     private bool initialized, identified, zero;
@@ -99,8 +99,17 @@ struct OlsLinearCombination(T)
         // error. The difference itself may exceed the output range.
         int e;
         const q = frexp(F(nullValue), e);
-        const common = !q || (center && base > e) ? base : e;
-        const delta = restoreScale(center, base-common) - restoreScale(q, e-common);
+        int common = !q || (center && base > e) ? base : e;
+        F delta = restoreScale(center, base-common) - restoreScale(q, e-common);
+        if (q && correction)
+        {
+            if (delta) delta += restoreScale(correction, correctionBase-common);
+            else
+            {
+                delta = correction;
+                common = correctionBase;
+            }
+        }
         const t = statistic(delta, se, shift-common);
         static if (probability)
             return Result(S.success, cast(T) testProbability(t, delta, se, shift-common, df));
@@ -170,6 +179,8 @@ private auto calculate(C method, M, V, X, T)(scope ref const M fit, scope ref V 
     int e;
     result.center = frexp(combination.center, e);
     result.base = combination.base + e;
+    result.correction = combination.correction;
+    result.correctionBase = combination.correctionBase;
     if (!isFinite(result.estimate)) return Result(S.numericalFailure);
     if (result.zero) result.se = 0;
     else if (method == C.classical && result.df)
@@ -182,6 +193,37 @@ private auto calculate(C method, M, V, X, T)(scope ref const M fit, scope ref V 
         result.shift = combination.shift + scale + residual.exponent;
     }
     return Result(S.success, result);
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    import std.math: fabs, PI, atan, sqrt;
+    // The first two responses are the coefficients. Only the last
+    // contributes to the residual norm, with one degree of freedom.
+    double[6] x = [1,0,0, 0,1,0];
+    double[3] y = [1,0x1p-54,0x1p-80];
+    auto fit = ols!(Intercept.exclude)(x[].sliced(2,3), y[]);
+    foreach (sign; [-1.0, 1.0])
+    {
+        double[2] w = [sign,sign];
+        const v = fit.linearCombination(w[]);
+        const t = sign * 0x1p26 / sqrt(2.0);
+        const p = 2 / PI * atan(1 / fabs(t));
+        assert(v.estimate == sign);
+        assert(fabs(v.tStatistic(sign) / t - 1) < 1e-14);
+        assert(fabs(v.pValue(sign) / p - 1) < 1e-13);
+        // The nearest larger magnitude null leaves a three-quarter
+        // ulp difference after accounting for the correction.
+        assert(fabs(v.tStatistic(sign*(1 + double.epsilon)) / t + 3) < 1e-14);
+    }
+    y[] = [1,0x1p-600,0x1p-610];
+    fit = ols!(Intercept.exclude)(x[].sliced(2,3), y[]);
+    double[2] w = [0x1p600,1];
+    const v = fit.linearCombination(w[]);
+    assert(v.tStatistic(w[0]) == 0x1p-590);
 }
 
 /// Compute a linear combination using temporary GC scratch.

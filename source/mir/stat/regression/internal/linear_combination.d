@@ -345,6 +345,8 @@ struct Combination(F)
 {
     F center;
     int base;
+    F correction = 0;
+    int correctionBase;
     bool identified;
     bool zero;
     // The first rank entries in workspace hold R11^-T d, scaled by 2^-shift.
@@ -420,6 +422,14 @@ S prepareCombination(M, V, T, F)(scope ref const M fit, scope ref V weights,
         least = min(least, e);
     }
     value.center = sum.scaledValue(fit.state.responseUnit, value.base);
+    // A future null may cancel the entire rounded estimate. Subtract
+    // it from the original accumulator before discarding the bins.
+    // The remainder may be too small to share the estimate's scale.
+    if (value.center)
+    {
+        sum.putScaled(-value.center, F(1), value.base - power(fit.state.responseUnit));
+        value.correction = sum.scaledValue(fit.state.responseUnit, value.correctionBase);
+    }
 
     // Leave headroom for division by a small pivot while keeping the
     // smallest input normal if possible. Reject any lossy rescaling.
