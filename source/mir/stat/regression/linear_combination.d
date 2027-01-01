@@ -581,3 +581,27 @@ version(mir_stat_test_regression)
     }
     catch (RegressionException e) assert(e.status == S.numericalFailure);
 }
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    import std.math: fabs;
+    // The middle term is smaller than the roundoff of the first
+    // correction. Both larger pairs cancel exactly in either order.
+    double[30] axes = 0;
+    foreach (i; 0 .. 5) axes[6*i+i] = 1;
+    foreach (paired; [false, true])
+    {
+        double[6] y = paired ? [0x1p120,0x1p120,0x1p60,0x1p60,1,1]
+                             : [0x1p120,0x1p60,1,0x1p120,0x1p60,1];
+        double[5] c = paired ? [1.,-1,1,-1,1] : [1.,1,1,-1,-1];
+        auto fit = ols!(Intercept.exclude)(axes[].sliced(5,6), y[]);
+        auto z = fit.linearCombination(c[]);
+        assert(z.estimate == 1);
+        assert(fabs(z.variance - 5) < 1e-14);
+        assert(fabs(z.tStatistic - 0.4472135954999579) < 1e-14);
+        assert(fabs(z.pValue - 0.73227952719877) < 1e-13);
+    }
+}

@@ -28,7 +28,7 @@ private F productError(F)(F a, F b, F product) @safe pure nothrow @nogc
 
 // A weighted origin can cancel a term of the same magnitude. Keep
 // the product's low part as a separate contribution until summation.
-private void addProduct(F)(ref PredictionSum!F sum, F x, F y, int shift)
+private void addProduct(F)(ref PredictionSum!(F, true) sum, F x, F y, int shift)
     @safe pure nothrow @nogc
 {
     if (!x || !y) return;
@@ -42,7 +42,7 @@ private void addProduct(F)(ref PredictionSum!F sum, F x, F y, int shift)
 // Return (weight - constant * origin) / unit as a signed fraction
 // and exponent. Add its contribution to the estimate before narrowing.
 private F coordinate(F)(F weight, F constant, F origin, F unit, F beta,
-    ref PredictionSum!F sum, out int exponent) @safe pure nothrow @nogc
+    ref PredictionSum!(F, true) sum, out int exponent) @safe pure nothrow @nogc
 {
     int a;
     const w = frexp(weight, a);
@@ -163,7 +163,7 @@ S prepareCombination(M, V, T, F)(scope ref const M fit, scope ref V weights,
     }
 
     const constant = fit.hasIntercept ? F(row[0]) : F(0);
-    PredictionSum!F sum;
+    PredictionSum!(F, true) sum;
     if (constant) addProduct(sum, F(fit.state.responseOrigin), constant, -power(fit.state.responseUnit));
     int peak = int.min, least = int.max;
     auto rt = lower(fit);

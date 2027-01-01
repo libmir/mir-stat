@@ -62,14 +62,16 @@ struct OlsNorm(T)
 // Dot product in transformed response units. The usual path is a
 // compensated sum. Split extreme products into fraction and exponent
 // before multiplying, keeping enough headroom for a size_t count of terms.
-struct PredictionSum(F)
+struct PredictionSum(F, bool secondOrder = false)
 {
     import mir.math.sum: Summator, Summation;
     // A difference times a coefficient divided by a power of two spans
     // about three times the exponent range of F. Keep the usual terms
     // at scale one, even when other terms would overflow that scale.
     private enum int step = F.max_exp + F.max_exp / 2;
-    private alias Sum = Summator!(F, Summation.kbn);
+    // A coefficient combination may cancel both the main sum and its
+    // first correction. Keep ordinary prediction on its cheaper path.
+    private alias Sum = Summator!(F, secondOrder ? Summation.kb2 : Summation.kbn);
     private Sum[5] sums;
     private bool extended;
 
@@ -132,18 +134,28 @@ struct PredictionSum(F)
         {
             Sum carry;
             carry.put(total.s);
-            carry.put(total.c);
+            static if (secondOrder)
+            {
+                carry.put(total.cs);
+                carry.put(total.ccs);
+            }
+            else carry.put(total.c);
             // At this magnitude even a size_t count of smaller terms
             // cannot affect the result. Avoid overflow on rescaling.
             enum F cutoff = 2.0L ^^ (F.max_exp - step - 1);
-            if (fabs(carry.s) >= cutoff)
+            if (fabs(carry.sum) >= cutoff)
             {
                 exponent += (i - 2) * step;
-                return carry.s;
+                return carry.sum;
             }
             total = sums[i - 1];
             if (carry.s) total.put(ldexp(carry.s, step));
-            if (carry.c) total.put(ldexp(carry.c, step));
+            static if (secondOrder)
+            {
+                if (carry.cs) total.put(ldexp(carry.cs, step));
+                if (carry.ccs) total.put(ldexp(carry.ccs, step));
+            }
+            else if (carry.c) total.put(ldexp(carry.c, step));
         }
         exponent -= 2 * step;
         return total.sum;
