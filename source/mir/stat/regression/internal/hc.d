@@ -388,6 +388,15 @@ version(mir_stat_test_regression)
     double[6] work;
     assert(multiple.tryStandardErrorsWithWorkspace!(C.hc1)(a[], result[], work[]) == S.numericalFailure);
     assert(result[0] == 42);
+
+    // Independently check the norm guard with an exactly representable
+    // tiny residual, then simulate loss in the reverse transformation
+    // before the final conversion to response units.
+    double[3] axis = [1, 0, 0], tiny = [0, m, 0];
+    auto exact = ols!(Intercept.exclude)(axis[], tiny[]);
+    assert(exact.standardErrors!(C.hc0)(axis[])[0] == 0);
+    exact.values[exact.state.layout.vectors + 1] = 0;
+    assert(exact.tryStandardErrors!(C.hc0)(axis[]).status == S.numericalFailure);
 }
 
 version(mir_stat_test_regression)
@@ -404,6 +413,17 @@ version(mir_stat_test_regression)
     assert(fit.tryStandardErrors!(C.hc0)(x[]).status == S.numericalFailure);
     assert(fit.tryTStatistics!(C.hc1)(x[]).status == S.numericalFailure);
     assert(fit.tryCovarianceMatrix!(C.hc3)(x[]).status == S.numericalFailure);
+
+    // Working in the original units rounds the QR projection before
+    // the residuals can be stored, despite a perfectly ordinary RSS.
+    double[6] u = [0, m, m, m, m, 0], v = [0, 4*m, 0, 0, 0, 1];
+    auto mixed = ols!(Intercept.exclude)(u[], v[]);
+    assert(mixed.residuals[1] == 3*m && mixed.residuals[2] == -m);
+    assert(fabs(mixed.standardErrors!(C.hc0)(u[])[0] - sqrt(0.75)) < 8 * double.epsilon);
+
+    v[5] = 0x1p1000;
+    auto wide = ols!(Intercept.exclude)(u[], v[]);
+    assert(wide.tryStandardErrors!(C.hc0)(u[]).status == S.numericalFailure);
 
     // A single rounded dominant residual can still be recovered from
     // the other observations by orthogonality.

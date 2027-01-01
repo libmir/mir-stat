@@ -40,9 +40,9 @@ and order of the data.
 
 With one residual degree of freedom, squared residuals can be recovered
 from the residual norm and leverage. With more degrees of freedom, if
-conversion to response units loses bits in subnormal residuals, robust
-inference reports numericalFailure unless the affected row can be
-recovered. The original fit remains valid.
+subnormal residuals lose bits on conversion to response units or cannot
+be protected during projection, robust inference reports numericalFailure
+unless the affected row can be recovered. The original fit remains valid.
 
 Specify a confidence level strictly between zero and one after the other
 arguments. Confidence intervals have two rows. Row zero contains the

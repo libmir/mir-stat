@@ -204,7 +204,14 @@ private RegressionStatus prepare(bool intercept, bool response, V, T)(scope V in
         // A response can span thousands of binary exponents. Scaling the
         // maximum to unity must not discard a smaller observation. After
         // shifting, all nonzero differences are within a significand's range.
-        if (exponent > 0 && !origin)
+        if (!origin && smallest < T.min_normal &&
+            exponent < T.max_exp - T.mant_dig - int(size_t.sizeof * 8) - 8)
+        {
+            // Bring subnormal observations into normal range before the
+            // reflectors mix them. Leave room for a full vector reduction.
+            exponent = min(exponent, exponentOf(smallest) - (T.min_exp - 1) - 4);
+        }
+        else if (exponent > 0 && !origin)
             exponent = min(exponent, max(0, exponentOf(smallest) - (T.min_exp - 1)));
     }
     unit = ldexp(T(1), exponent);

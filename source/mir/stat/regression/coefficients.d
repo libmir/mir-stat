@@ -918,14 +918,21 @@ version(mir_stat_test_regression)
         T[olsCoefficientsWorkspaceSize!(T, omit)(2, 2)] work;
         size_t[2] order;
 
-        // Dividing tiny by the scaled diagonal 1.5 rounds back to tiny.
-        // Restoring the units would then report 1/2 instead of 1/3.
+        // Lift the response before dividing tiny by the scaled diagonal
+        // 1.5. Without headroom, rounding back to tiny would report 1/2
+        // instead of 1/3, so the unscaled solve must still fail.
         const T tiny = T.min_normal * T.epsilon;
         T[4] diagonal = [3 * tiny, 0, 0, 1];
         T[2] response = [tiny, 1], slopes = [42, 42];
         assert(tryOlsCoefficientsWithWorkspace!omit(diagonal[].sliced(2, 2),
+            response[], slopes[], work[], order[]) == S.success);
+        assert(slopes[0] == T(1) / 3 && slopes[1] == 1);
+        response[1] = ldexp(T(1), T.max_exp - 4);
+        slopes[] = 42;
+        assert(tryOlsCoefficientsWithWorkspace!omit(diagonal[].sliced(2, 2),
             response[], slopes[], work[], order[]) == S.numericalFailure);
         assert(slopes[0] == 42 && slopes[1] == 42);
+        response[1] = 1;
         diagonal[0] = 2 * tiny;
         assert(tryOlsCoefficientsWithWorkspace!omit(diagonal[].sliced(2, 2),
             response[], slopes[], work[], order[]) == S.success);

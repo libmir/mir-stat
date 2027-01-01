@@ -203,7 +203,7 @@ struct FitState(T, bool vectors, bool keepData)
     FitLayout layout;
     size_t rank;
     bool hasIntercept;
-    // One-based index of a residual rounded on rescaling, or size_t.max
+    // One-based index of a residual at risk of underflow, or size_t.max
     // for several. A single exceptional row may be recovered separately.
     static if (vectors) size_t roundedResidual;
     T responseOrigin;
@@ -264,7 +264,10 @@ struct FitState(T, bool vectors, bool keepData)
                 {
                     const scaled = rhs[i];
                     rhs[i] *= unit;
-                    if (unit < 1 && fabs(rhs[i]) < T.min_normal && rhs[i] / unit != scaled)
+                    // A wide response range can also prevent lifting
+                    // subnormals before applying the reflectors.
+                    if (fabs(rhs[i]) <= T.min_normal &&
+                        ((unit < 1 && rhs[i] / unit != scaled) || (unit == 1 && scaled)))
                         roundedResidual = roundedResidual ? size_t.max : i + 1;
                     projected[i] = origin + projected[i] * unit;
                     if (!isFinite(rhs[i]) || !isFinite(projected[i])) return false;
