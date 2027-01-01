@@ -14,7 +14,8 @@ and retains neither the fitted model nor its factorization.
 The conventions for undefined statistics match $(MREF mir,stat,regression,inference).
 
 Print the report with `writeln(fit.summary)` or `writefln("%s", fit.summary)`.
-Formatting only reads stored results. The table uses NA for undefined
+Robust summaries identify the coefficient covariance estimator and label the
+classical F-test separately. Formatting only reads stored results. The table uses NA for undefined
 statistics and Inf for infinity. Small nonzero probabilities use scientific
 notation. Without an intercept both R-squared statistics are uncentered.
 
@@ -731,7 +732,6 @@ unittest
     scope(exit) output.close();
     output.writeln(report);
     output.writefln("%s", named);
-    output.rewind();
     enum expected = `Ordinary least squares
 Observations  3    Residual df  1
 
@@ -745,7 +745,31 @@ F(1, 1)  1.3333    p-value  0.45437`;
     assert(format("%s", report) == expected);
     assert(text(report) == expected);
     assert(format("%s", named).canFind("Distance         2e+0     1.73e+0  1.15e+0   4.54e-1"));
-    foreach (line; splitLines(expected ~ "\n" ~ text(named)))
+    // R lm and an HC3 sandwich using the residual degrees of freedom.
+    // The slope test and the classical overall test have different p-values.
+    auto model = ols(x[], y[]);
+    auto robust = model.summary!(C.hc3)(x[]);
+    enum hc3 = `Ordinary least squares
+Observations  3    Residual df  1
+Covariance estimator  HC3
+
+Term         Estimate  Std. Error  t value  Pr(>|t|)
+(Intercept)         3           3        1       0.5
+x1                  2      4.2426   0.4714   0.71956
+
+Residual standard error  2.4495
+R-squared  0.57143    Adjusted R-squared  0.14286
+Classical F(1, 1)  1.3333    p-value  0.45437`;
+    assert(text(robust) == hc3, text(robust));
+    auto robustNamed = robust.formatted(names, SummaryFormat(3, true));
+    assert(format("%s", robustNamed).canFind("Distance         2e+0     4.24e+0  4.71e-1    7.2e-1"));
+    assert(text(model.summary!(C.hc0)(x[])).canFind("Covariance estimator  HC0"));
+    assert(text(model.summary!(C.hc1)(x[])).canFind("Covariance estimator  HC1"));
+    assert(text(model.summary!(C.hc2)(x[])).canFind("Covariance estimator  HC2"));
+    output.writeln(robust);
+    output.writefln("%s", robustNamed);
+    output.rewind();
+    foreach (line; splitLines(expected ~ "\n" ~ text(named) ~ "\n" ~ hc3 ~ "\n" ~ text(robustNamed)))
         assert(output.readln().chomp == line);
     assert(!output.readln().length);
 }
@@ -829,6 +853,15 @@ version(mir_stat_test_regression)
     import std.algorithm: canFind;
     assert(writer.buffer[0 .. writer.length].canFind(names[0]));
     assert(writer.buffer[0 .. writer.length].canFind("5e-25"));
+
+    double[6] work;
+    auto robust = model.value.trySummaryWithWorkspace!(C.hc3)(x[], output[], work[]);
+    assert(robust.status == RegressionStatus.success);
+    writer.length = 0;
+    robust.value.toString(writer);
+    auto rendered = writer.buffer[0 .. writer.length];
+    assert(rendered.canFind("Covariance estimator  HC3"));
+    assert(rendered.canFind("Classical F(1, 2)") && rendered.canFind("NA"));
 
     version(mir_stat_test_lifetime) static assert(!__traits(compiles, {
         auto escape(OlsSummary!double report) @safe
