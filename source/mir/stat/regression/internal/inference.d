@@ -60,7 +60,7 @@ void bounds(T, F)(F center, int base, F width, int shift, out T lo, out T hi)
     hi = cast(T) restoreScale(left + right, common);
 }
 
-private F statistic(F)(F estimate, F se, int scale) @safe pure nothrow @nogc
+F statistic(F)(F estimate, F se, int scale) @safe pure nothrow @nogc
 {
     if (!se) return estimate ? (estimate < 0 ? -F.infinity : F.infinity) : F.nan;
     int exponent;
@@ -77,9 +77,36 @@ F centralTestPValue(F)(F square, size_t df) @safe pure nothrow @nogc
     return 1 - fCDF(square, F(1), F(df));
 }
 
+// Keep the unrounded test inputs for tails that survive overflow of t.
+F testProbability(F)(F t, F estimate, F se, int scale, size_t df)
+    @safe pure nothrow @nogc
+{
+    import mir.stat.distribution.students_t: studentsTCCDF;
+    import mir.stat.distribution.f: fCCDF;
+    import std.math: fabs, PI;
+    if (fabs(t) < F(0.5)) return centralTestPValue(t*t, df);
+    if (df == 1 && fabs(t) > 1 / sqrt(F.epsilon) && se)
+    {
+        // A Cauchy tail can survive overflow of t.
+        int exp;
+        const f = frexp(fabs(estimate), exp);
+        return restoreScale((2 / F(PI)) * se / f, scale - exp);
+    }
+    if (df == 2 && fabs(t) > 1 / sqrt(F.min_normal))
+    {
+        // The two-sided tail is 1/t² to working precision.
+        const inverse = 1 / t;
+        return inverse * inverse;
+    }
+    const probability = 2 * studentsTCCDF(fabs(t), F(df));
+    // Recover the final bit when the one-sided tail rounded to a
+    // subnormal before doubling.
+    return probability < F.min_normal && df > 2 ? fCCDF(t*t, F(1), F(df)) : probability;
+}
+
 // Predictor divisors are powers of two. Apply them after solving so a
 // small divisor cannot overflow a right-hand side before cancellation.
-private int power(T)(T unit) @safe pure nothrow @nogc
+int power(T)(T unit) @safe pure nothrow @nogc
 {
     int e;
     frexp(unit, e);
@@ -155,33 +182,7 @@ struct CoefficientWriter(Measure what, F)
                         const index = 2*k + i;
                     }
                     else alias index = i;
-                    import mir.stat.distribution.students_t: studentsTCCDF;
-                    import std.math: fabs, PI;
-                    if (fabs(t) < F(0.5))
-                        result[index] = cast(T) centralTestPValue(t*t, df);
-                    else if (df == 1 && fabs(t) > 1 / sqrt(F.epsilon) && se)
-                    {
-                        // A Cauchy tail can survive overflow of t.
-                        int exp;
-                        const f = frexp(fabs(estimate), exp);
-                        result[index] = cast(T) restoreScale((2 / F(PI)) * se / f, scale - exp);
-                    }
-                    else if (df == 2 && fabs(t) > 1 / sqrt(F.min_normal))
-                    {
-                        // The two-sided tail is 1/t² to working precision.
-                        // Squaring t first would overflow.
-                        const inverse = 1 / t;
-                        result[index] = cast(T)(inverse * inverse);
-                    }
-                    else
-                    {
-                        const probability = 2 * studentsTCCDF(fabs(t), F(df));
-                        // Recover the final bit when the one-sided tail
-                        // rounded to a subnormal before doubling.
-                        import mir.stat.distribution.f: fCCDF;
-                        result[index] = cast(T)(probability < F.min_normal && df > 2 ?
-                            fCCDF(t*t, F(1), F(df)) : probability);
-                    }
+                    result[index] = cast(T) testProbability(t, estimate, se, scale, df);
                 }
             }
         }

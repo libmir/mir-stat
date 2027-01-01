@@ -100,11 +100,20 @@ struct PredictionSum(F)
             return;
         }
 
-        int a, b, c, d;
-        const product = frexp(x, a) * frexp(coefficient, b);
+        int c;
         frexp(divisor, c);
+        putScaled(x, coefficient, 1 - c);
+    }
+
+    // Accumulate x * coefficient * 2^shift without rounding either
+    // operand to the final scale. Both operands must be finite.
+    void putScaled(F x, F coefficient, int shift) @safe pure nothrow @nogc
+    {
+        if (!x || !coefficient) return;
+        int a, b, d;
+        const product = frexp(x, a) * frexp(coefficient, b);
         const fraction = frexp(product, d);
-        const power = a + b - c + d; // floor(log2(abs(term)))
+        const power = a + b + shift + d - 1; // floor(log2(abs(term)))
         const index = (power + 2 * step + step / 2) / step;
         sums[index].put(ldexp(fraction, power + 1 - (index - 2) * step));
         extended = true;
