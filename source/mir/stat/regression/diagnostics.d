@@ -23,6 +23,9 @@ An unresolved complement at the rounding scale of the factor is treated
 as zero for residual diagnostics. The reported leverage can still round
 to one when its complement is recoverable. A single retained predictor
 without an intercept permits direct recovery from the other observations.
+If their residual contributions nearly cancel, recovery uses the original
+response when retained or supplied. Otherwise the affected residual
+diagnostics and PRESS are NaN.
 
 Deleted residual variances use (RSS - e²/(1-h))/(df - 1), where df
 is the residual degrees of freedom. Externally studentized residuals
@@ -175,6 +178,18 @@ private struct Collector(Diagnostic what, T)
     {
         import mir.stat.regression.internal.influence: deletedNorm, Deletion;
         import std.math: sqrt;
+        // Access the supplied response without retaining or copying its view.
+        static bool responseAt(M, X, Y)(size_t i, out Wide value,
+            scope ref const M model, scope ref X input, scope ref Y response, scope ref T[] scratch)
+        {
+            static if (is(Y == typeof(null))) return false;
+            else
+            {
+                value = response[i];
+                return true;
+            }
+        }
+
         RegressionStatus finish(M, X, Y)(size_t i, Wide weight, Wide root, Wide e, int a,
             scope ref const M model, scope ref X input, scope ref Y response, scope T[] scratch)
         {

@@ -19,6 +19,9 @@ errors with unequal variance. HC0 weights each observation by its squared
 residual. HC1 multiplies HC0 by n/(n-rank). HC2 and HC3 divide the HC0
 weights by 1-h and (1-h) squared, respectively, using training leverage h.
 If any complement is zero or unresolved, all HC2 and HC3 entries are NaN.
+The same applies when cancellation prevents recovering the residual of
+a dominant predictor observation without its original response. A
+comprehensive fit retains the response for that recovery.
 
 For example, use $(D fit.standardErrors!(CovarianceEstimator.hc3)(x))
 or $(D fit.confidenceIntervals!(CovarianceEstimator.hc3)(x, 0.95)).

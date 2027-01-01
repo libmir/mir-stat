@@ -147,7 +147,7 @@ private RegressionStatus singleDirection(M, X, Sink, Args...)(scope ref const M 
     alias T = Unqual!(typeof(fit.residualSumOfSquares));
     alias F = Accumulator!T;
     enum recover = __traits(hasMember, Sink, "residuals");
-    static if (recover) PredictionSum!F dot;
+    static if (recover) PredictionSum!F dot, magnitude;
     const c = fit.order.lightScope[0];
     const unit = fit.values.lightScope[3*fit.coefficientCount+c];
     ScaledSquares!(F, true) squares;
@@ -157,7 +157,11 @@ private RegressionStatus singleDirection(M, X, Sink, Args...)(scope ref const M 
             const value = entry(input, c, j, false);
             if (!isFinite(value)) return RegressionStatus.nonfiniteInput;
             squares.put(F(value) / unit);
-            static if (recover) dot.put(value, 0, unit, sink.residuals[j]);
+            static if (recover)
+            {
+                dot.put(value, 0, unit, sink.residuals[j]);
+                magnitude.put(fabs(F(value)), 0, unit, fabs(F(sink.residuals[j])));
+            }
         }
     const root = squares.norm / fabs(lower(fit)[0, 0]);
     const h = cast(T) (1 - root * root);
@@ -168,8 +172,58 @@ private RegressionStatus singleDirection(M, X, Sink, Args...)(scope ref const M 
         // division by the complement. Both x_j * e_j and e_i may underflow.
         const dominant = entry(input, c, i, false);
         if (!isFinite(dominant)) return RegressionStatus.nonfiniteInput;
-        int exponent;
-        const fraction = -dot.scaledValue(1, exponent) / (F(dominant) / unit);
+        import mir.stat.regression.internal.ols: restoreScale;
+        int exponent, scale;
+        const total = dot.scaledValue(1, exponent);
+        const bound = magnitude.scaledValue(1, scale);
+        const fraction = -total / (F(dominant) / unit);
+        // Rounding each residual before summing can remove the entire
+        // fitted contribution when the response products cancel. After
+        // losing half the significant bits, use the original response.
+        if (bound && fabs(restoreScale(total, exponent - scale)) <= sqrt(T.epsilon) * bound)
+        {
+            enum retained = __traits(hasMember, M, "response");
+            static if (!retained && !__traits(hasMember, Sink, "responseAt"))
+                return sink.putScaled(i, h, F(0), sqrt(F(h)), fraction, exponent, args);
+            else
+            {
+                import std.math: frexp;
+                // In scaled predictor units z, e_i = (1-h_i)y_i -
+                // z_i sum(j != i, z_j y_j) / R^2. Using stored fitted
+                // values can reintroduce cancellation in the first row.
+                PredictionSum!F xy;
+                F yi;
+                static if (retained) auto y = fit.response.lightScope;
+                foreach (j; 0 .. fit.observations)
+                {
+                    F observed;
+                    static if (retained) observed = y[j];
+                    else if (!sink.responseAt(j, observed, args))
+                        return sink.putScaled(i, h, F(0), sqrt(F(h)), fraction, exponent, args);
+                    if (!isFinite(observed)) return RegressionStatus.nonfiniteInput;
+                    if (j == i) yi = observed;
+                    else
+                    {
+                        const v = entry(input, c, j, false);
+                        if (!isFinite(v)) return RegressionStatus.nonfiniteInput;
+                        xy.put(v, 0, unit, observed);
+                    }
+                }
+                // Keep the complement and both terms scaled through
+                // subtraction even when root squared would round to zero.
+                int a, b, p, q;
+                const f = frexp(root, a);
+                const left = f * f * frexp(yi, b);
+                const cross = xy.scaledValue(1, p);
+                const diagonal = F(lower(fit)[0, 0]);
+                const right = (F(dominant) / unit) * frexp(cross, q) / (diagonal * diagonal);
+                b += 2*a;
+                q += p;
+                exponent = !right || (left && b > q) ? b : q;
+                const e = restoreScale(left, b - exponent) - restoreScale(right, q - exponent);
+                return sink.putScaled(i, h, root, sqrt(F(h)), e, exponent, args);
+            }
+        }
         return sink.putScaled(i, h, root, sqrt(F(h)), fraction, exponent, args);
     }
     else return sink.put(i, h, root, sqrt(F(h)), args);
@@ -492,4 +546,48 @@ version(mir_stat_test_regression)
             assert(sink.count == x.length);
         }}
     }
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import std.math: ldexp, isNaN;
+    import std.meta: AliasSeq;
+
+    // The two surviving response products cancel exactly, so deleting
+    // the dominant row gives slope zero and deleted residual one.
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        const d = ldexp(T(1), -T.mant_dig - 2);
+        T[3] x = [1, d, d], y = [1, 1, -1];
+        auto full = ols!(Intercept.exclude, OlsStorage.comprehensive)(x[], y[]);
+        auto fit = ols!(Intercept.exclude)(x[], y[]);
+        alias C = CovarianceEstimator;
+        const tol = 32 * T.epsilon;
+        assert(fabs(full.deletedResiduals[0] - 1) < tol);
+        assert(fabs(full.deletedResiduals(x[])[0] - 1) < tol);
+        assert(fabs(fit.olsInfluence(x[], y[]).deletedResiduals[0] - 1) < tol);
+        assert(fabs(full.standardErrors!(C.hc3)[0] - 1) < tol);
+        assert(fabs(full.covarianceMatrix!(C.hc3)(x[])[0, 0] - 1) < tol);
+        assert(fabs(full.tStatistics!(C.hc3)[0] - 1) < tol);
+        assert(isNaN(fit.deletedResiduals(x[])[0]));
+        assert(isNaN(fit.olsInfluence(x[]).press));
+        assert(isNaN(fit.standardErrors!(C.hc3)(x[])[0]));
+        assert(isNaN(fit.covarianceMatrix!(C.hc2)(x[])[0, 0]));
+        assert(fabs(fit.standardErrors!(C.hc0)(x[])[0] / d - sqrt(T(2))) < tol);
+        x[] = [d, 1, d];
+        auto permuted = ols!(Intercept.exclude, OlsStorage.comprehensive)(x[], y[]);
+        assert(fabs(permuted.deletedResiduals[1] - 1) < tol);
+        assert(fabs(permuted.standardErrors!(C.hc3)[0] - 1) < tol);
+        // HC0 does not divide by the unresolved complement. Keep its
+        // orthogonality correction instead of using the stored residual.
+        x[0] = x[2] = T.epsilon / 2;
+        auto plain = ols!(Intercept.exclude)(x[], y[]);
+        assert(fabs(plain.standardErrors!(C.hc0)(x[])[0] / x[0] - sqrt(T(2))) < tol);
+        // The complement itself can be smaller than the output range.
+        x[0] = x[2] = ldexp(T(1), T.min_exp * 3 / 4);
+        auto extreme = ols!(Intercept.exclude, OlsStorage.comprehensive)(x[], y[]);
+        assert(fabs(extreme.standardErrors!(C.hc3)[0] - 1) < tol);
+    }}
 }
