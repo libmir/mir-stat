@@ -180,7 +180,7 @@ and per-round CSV output follow the existing scheduler.
 | Function | Algorithms |
 | --- | --- |
 | `qr` | `copy`, `unpivoted`, `pivoted`, `into`, `gc`, `fixedFirst` |
-| `ols` | `copy`, `workspace`, `gc`, `rc`, `custom`, `compact`, `standard`, `comprehensive`, `fitWorkspace`, `predict`, `standardErrors`, `covarianceMatrix`, `predictionIntervals`, `summary`, `individual`, `formatSummary`, `aliasedFit`, `aliasedPredict`, `leverage`, `reflectorLeverage`, `diagnostics`, `diagnosticsGC`, `separateDiagnostics`, `press`, `influence`, `influenceGC`, `separateInfluence`, `influenceQR`, `recovery`, `recoveryQR`, `hc3Errors`, `hc3Covariance`, `hc3CovarianceGC`, `hc3CovarianceStored` |
+| `ols` | `copy`, `workspace`, `gc`, `rc`, `custom`, `compact`, `standard`, `comprehensive`, `fitWorkspace`, `predict`, `standardErrors`, `covarianceMatrix`, `predictionIntervals`, `summary`, `individual`, `formatSummary`, `aliasedFit`, `aliasedPredict`, `leverage`, `reflectorLeverage`, `diagnostics`, `diagnosticsGC`, `separateDiagnostics`, `press`, `influence`, `influenceGC`, `separateInfluence`, `influenceQR`, `recovery`, `recoveryQR`, `hc3Errors`, `hc3Covariance`, `hc3CovarianceGC`, `hc3CovarianceStored`, `hc3Summary`, `hc3Individual`, `hc3SummaryGC`, `hc3SummaryStored` |
 | `triangularLeft` | `dense`, `triangular`, `packed` |
 | `triangularRight` | `dense`, `triangular`, `packed` |
 | `quadratic` | `composed`, `general`, `symmetric`, `singleTriangle`, `generalFast`, `symmetricFast`, `packedSymmetric`, `packedFast` |
@@ -478,6 +478,13 @@ matrix), both using the original design and caller buffers. The
 `hc3CovarianceGC` case includes allocation. The `hc3CovarianceStored` case
 uses caller buffers and a comprehensive fit's retained design. Results
 are checked against a precomputed covariance outside timing.
+
+Compare `hc3Summary` with `hc3Individual` to measure one combined HC3
+calculation against separate standard error, t-statistic and p-value
+calculations. Both use caller buffers and the original training design.
+`hc3SummaryGC` includes allocation and `hc3SummaryStored` uses caller buffers
+with the retained design. Each checks all four rows against separately
+computed coefficient results outside the timer.
 
 Training diagnostics keep the first noisy sample and its original layout
 outside timing. Compare `leverage` on a standard fit with the original

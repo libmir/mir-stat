@@ -181,10 +181,11 @@ private struct Scores(C method, bool matrix, T)
 }
 
 // Two rank vectors for the design traversal, one for score exponents,
-// plus two vectors for compensated accumulation of each requested entry.
+// plus two vectors per accumulated row unless the report supplies them.
 package(mir.stat.regression) size_t hcScratch(Measure what)(size_t k, size_t rank)
 {
-    return 3*rank + 2*(what == Measure.covariance ? k*k : k);
+    static if (what == Measure.report) return 3*rank;
+    else return 3*rank + 2*(what == Measure.covariance ? k*k : k);
 }
 
 package(mir.stat.regression) S hcInto(C method, Measure what, M, X, T)(
@@ -200,9 +201,21 @@ package(mir.stat.regression) S hcInto(C method, Measure what, M, X, T)(
     const df = fit.residualDegreesOfFreedom;
     const m = matrix ? k*k : k;
     auto sums = result[0 .. m];
-    auto correction = work[0 .. m];
-    auto powers = work[m .. 2*m];
-    auto shifts = work[2*m .. 2*m+r];
+    // In a report the t and probability rows hold corrections and
+    // exponents until each coefficient consumes its own three entries.
+    static if (what == Measure.report)
+    {
+        auto accumulators = result[m .. 3*m];
+        auto scratch = work;
+    }
+    else
+    {
+        auto accumulators = work[0 .. 2*m];
+        auto scratch = work[2*m .. $];
+    }
+    auto correction = accumulators[0 .. m];
+    auto powers = accumulators[m .. $];
+    auto shifts = scratch[0 .. r];
     sums[] = 0;
     correction[] = 0;
     powers[] = 0;
@@ -219,7 +232,7 @@ package(mir.stat.regression) S hcInto(C method, Measure what, M, X, T)(
     auto rt = lower(fit);
     foreach (j; 0 .. r)
         if (fabs(rt[j, j]) < threshold) sink.guarded = true;
-    auto status = visitScores!complement(fit, input, work[2*m+r .. $], sink, fit);
+    auto status = visitScores!complement(fit, input, scratch[r .. $], sink, fit);
     if (status != S.success) return status;
     if (sink.unavailable)
     {
@@ -254,6 +267,7 @@ package(mir.stat.regression) S hcInto(C method, Measure what, M, X, T)(
             {
                 static if (matrix)
                     foreach (j; 0 .. k) result[i*k+j] = result[j*k+i] = T.nan;
+                else static if (what == Measure.report) result[i] = result[k+i] = result[2*k+i] = T.nan;
                 else static if (what == Measure.confidence) result[i] = result[k+i] = T.nan;
                 else result[i] = T.nan;
             }
@@ -286,7 +300,7 @@ version(mir_stat_test_blas) version = mir_stat_test_regression;
 version(mir_stat_test_regression)
 @safe pure unittest
 {
-    import mir.stat.regression: ols;
+    import mir.stat.regression: ols, tStatistics, pValues;
     import mir.ndslice.slice: sliced;
     import std.meta: AliasSeq;
     // R lm with a multivariate identity response gives A, the map
@@ -313,6 +327,12 @@ version(mir_stat_test_regression)
         {{
             assert(hcInto!(m, Measure.covariance)(fit, x, v[], scratch[]) == S.success);
             assert(hcInto!(m, Measure.errors)(fit, x, se[], scratch[]) == S.success);
+            T[9] report;
+            T[hcScratch!(Measure.report)(3, 3)] work;
+            assert(hcInto!(m, Measure.report)(fit, x, report[], work[]) == S.success);
+            assert(report[0 .. 3] == se[]);
+            assert(report[3 .. 6] == fit.tStatistics!m(x).field);
+            assert(report[6 .. 9] == fit.pValues!m(x).field);
             size_t l;
             foreach (i; 0 .. 3)
             {
@@ -326,6 +346,25 @@ version(mir_stat_test_regression)
             }
         }}
     }}
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression: ols, standardErrors;
+    import mir.ndslice.slice: sliced;
+    import std.math: isNaN;
+    double[10] data = [0, 0, 0, 0, 0, 1, 3, 0, 2, 1];
+    auto x = data[].sliced(2, 5);
+    double[5] y = [1, 4, 5, 3, 2];
+    auto fit = ols(x, y[]);
+    assert(fit.rank == 2 && fit.isAliased(1));
+    double[9] report = 42;
+    double[6] work;
+    assert(hcInto!(C.hc3, Measure.report)(fit, x, report[], work[]) == S.success);
+    assert(isNaN(report[1]) && isNaN(report[4]) && isNaN(report[7]));
+    auto se = fit.standardErrors!(C.hc3)(x);
+    assert(report[0] == se[0] && report[2] == se[2]);
 }
 
 version(mir_stat_test_regression)

@@ -235,13 +235,24 @@ package(mir.stat.regression) void writeSummary(W, S)(ref W writer, scope const S
         put(writer, "    Aliased coefficients  ");
         count(writer, report.coefficientCount - report.rank);
     }
+    import mir.stat.regression.inference: CovarianceEstimator;
+    alias C = CovarianceEstimator;
+    const estimator = report.covarianceEstimator;
+    final switch (estimator)
+    {
+        case C.classical: break;
+        case C.hc0: put(writer, "\nCovariance estimator  HC0"); break;
+        case C.hc1: put(writer, "\nCovariance estimator  HC1"); break;
+        case C.hc2: put(writer, "\nCovariance estimator  HC2"); break;
+        case C.hc3: put(writer, "\nCovariance estimator  HC3"); break;
+    }
     put(writer, "\n\n");
     coefficientTable(writer, report.values.lightScope.field, report.hasIntercept, names, options);
     scalar(writer, "\n\nResidual standard error  ", report.residualStandardError, options);
     scalar(writer, report.hasIntercept ? "\nR-squared  " : "\nUncentered R-squared  ", report.rSquared, options);
     scalar(writer, "    Adjusted R-squared  ", report.adjustedRSquared, options);
     const test = report.fTest;
-    put(writer, "\nF(");
+    put(writer, estimator == C.classical ? "\nF(" : "\nClassical F(");
     count(writer, test.numeratorDegreesOfFreedom);
     put(writer, ", ");
     count(writer, test.denominatorDegreesOfFreedom);

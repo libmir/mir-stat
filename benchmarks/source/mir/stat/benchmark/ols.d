@@ -29,7 +29,7 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
     auto size = tryOlsCoefficientsWorkspaceSize!double(p, n);
     enforce(size.status == RegressionStatus.success, "Invalid OLS dimensions including intercept");
     auto labels = algebraAlgorithms("ols");
-    bool[34] enabled;
+    bool[38] enabled;
     foreach (i, label; labels) enabled[i] = !selected.length || selected.canFind(label);
     const k = p + 1;
     if (n == k)
@@ -100,6 +100,8 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
     enum hc = CovarianceEstimator.hc3;
     double[] robustData, robustWork, robustReference;
     typeof(standard.covarianceMatrix!hc(training)) allocatedRobust;
+    double[] hcReport, hcWork, hcReference;
+    OlsSummary!double allocatedReport;
     OlsDiagnostics!double referenceDiagnostics, allocatedDiagnostics;
     double[] diagnosticData, diagnosticWork;
     double[] referenceLeverage;
@@ -152,14 +154,22 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
             auto noisy = y.field.dup;
             foreach (i, ref v; noisy) v += i % 2 ? 0.25 : -0.25;
             standard = ols(training, noisy);
-            if (enabled[19] || enabled[27] || enabled[33]) comprehensive = ols!(OlsStorage.comprehensive)(training, noisy);
-            if (enabled[30 .. $].canFind(true))
+            if (enabled[19] || enabled[27] || enabled[33] || enabled[37])
+                comprehensive = ols!(OlsStorage.comprehensive)(training, noisy);
+            if (enabled[30 .. 34].canFind(true))
             {
                 robustReference = standard.covarianceMatrix!hc(training).field;
                 const matrix = enabled[31] || enabled[33];
                 robustData = new double[matrix ? k*k : k];
                 robustWork = new double[matrix ? standard.covarianceMatrixWorkspaceSize!hc
                     : standard.standardErrorsWorkspaceSize!hc];
+            }
+            if (enabled[34 .. $].canFind(true))
+            {
+                hcReport = new double[4*k];
+                hcWork = new double[standard.summaryWorkspaceSize!hc];
+                hcReference = standard.coefficients.field ~ standard.standardErrors!hc(training).field
+                    ~ standard.tStatistics!hc(training).field ~ standard.pValues!hc(training).field;
             }
             const all = enabled[20 .. 24].canFind(true);
             if (all)
@@ -382,8 +392,46 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
         return robustData[0];
     }
 
+    double hcSummary()
+    {
+        return standard.summaryWithWorkspace!hc(training, hcReport, hcWork).fTest.statistic;
+    }
+    double hcIndividual()
+    {
+        hcReport[0 .. k] = standard.coefficients.field[];
+        standard.standardErrorsWithWorkspace!hc(training, hcReport[k .. 2*k], hcWork);
+        standard.tStatisticsWithWorkspace!hc(training, hcReport[2*k .. 3*k], hcWork);
+        standard.pValuesWithWorkspace!hc(training, hcReport[3*k .. 4*k], hcWork);
+        return standard.fTest.statistic;
+    }
+    double hcSummaryGC()
+    {
+        allocatedReport = standard.summary!hc(training);
+        return allocatedReport.fTest.statistic;
+    }
+    double hcSummaryStored()
+    {
+        return comprehensive.summaryWithWorkspace!hc(hcReport, hcWork).fTest.statistic;
+    }
+
     void check(size_t index, double value)
     {
+        if (index >= 34)
+        {
+            if (index == 36)
+            {
+                enforce(allocatedReport.covarianceEstimator == hc, "Incorrect estimator");
+                hcReport[0 .. k] = allocatedReport.coefficients.field[];
+                hcReport[k .. 2*k] = allocatedReport.standardErrors.field[];
+                hcReport[2*k .. 3*k] = allocatedReport.tStatistics.field[];
+                hcReport[3*k .. 4*k] = allocatedReport.pValues.field[];
+                allocatedReport = typeof(allocatedReport).init;
+            }
+            enforce(value == standard.fTest.statistic && hcReport == hcReference,
+                "Incorrect HC3 summary");
+            hcReport[] = double.nan;
+            return;
+        }
         if (index >= 30)
         {
             if (index == 30)
@@ -524,7 +572,7 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
         coefficientErrors, coefficientCovariance, predictionBounds, summarized, individual, formatSummary,
         aliasedFit, aliasedPredict, leverageSolve, leverageReflectors, together, togetherGC, separate, score,
         influence, influenceGC, separateInfluence, influenceQR, recovery, recoveryQR,
-        hcErrors, hcMatrix, hcGC, hcStored);
+        hcErrors, hcMatrix, hcGC, hcStored, hcSummary, hcIndividual, hcSummaryGC, hcSummaryStored);
     static assert(functions.length == enabled.length);
     const id = "ols_" ~ n.to!string ~ (transpose ? "_transposed" : "_rowMajor");
     Result[] results;
@@ -553,9 +601,9 @@ unittest
         assertThrown!Exception(runAlgebra("ols", 1, 3, 5489, [], 1, 0, false, n));
     auto a = runAlgebra("ols", 2, 3, 5489, [], 5, 1, false, 8);
     auto b = runAlgebra("ols", 2, 3, 5489, [], 5, 1, true, 8);
-    assert(a.length == 170 && b.length == 170);
+    assert(a.length == 190 && b.length == 190);
     foreach (i, row; a) assert(row.value == b[i].value);
-    assert(runAlgebra("ols", 1, 3, 5489, [], 1, 0, false, 5).length == 28);
+    assert(runAlgebra("ols", 1, 3, 5489, [], 1, 0, false, 5).length == 32);
     assertThrown!Exception(runAlgebra("ols", 1, 3, 5489, ["influence"], 1, 0, false, 5));
     auto limited = runAlgebra("ols", 3, 3, 5489, ["fitWorkspace", "predict"], 2, 1, false, 8);
     assert(limited.length == 4);
@@ -567,7 +615,8 @@ unittest
     assert(saturated.length == 14);
     foreach (name; ["leverage", "reflectorLeverage", "diagnostics", "diagnosticsGC", "separateDiagnostics", "press",
             "influence", "influenceGC", "separateInfluence", "influenceQR", "recovery", "recoveryQR",
-            "hc3Errors", "hc3Covariance", "hc3CovarianceGC", "hc3CovarianceStored"])
+            "hc3Errors", "hc3Covariance", "hc3CovarianceGC", "hc3CovarianceStored",
+            "hc3Summary", "hc3Individual", "hc3SummaryGC", "hc3SummaryStored"])
         assert(runAlgebra("ols", 2, 1, 5489, [name], 2, 1, true, 6).length == 2);
     assertThrown!Exception(runAlgebra("ols", 1, 3, 5489, ["press"], 1, 0, false, 4));
     foreach (name; ["aliasedFit", "aliasedPredict"])
