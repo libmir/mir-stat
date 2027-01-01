@@ -203,6 +203,9 @@ struct FitState(T, bool vectors, bool keepData)
     FitLayout layout;
     size_t rank;
     bool hasIntercept;
+    // One-based index of a residual rounded on rescaling, or size_t.max
+    // for several. A single exceptional row may be recovered separately.
+    static if (vectors) size_t roundedResidual;
     T responseOrigin;
     T responseUnit;
     OlsNorm!T residual;
@@ -259,7 +262,10 @@ struct FitState(T, bool vectors, bool keepData)
                     return false;
                 foreach (i; 0 .. n)
                 {
+                    const scaled = rhs[i];
                     rhs[i] *= unit;
+                    if (unit < 1 && fabs(rhs[i]) < T.min_normal && rhs[i] / unit != scaled)
+                        roundedResidual = roundedResidual ? size_t.max : i + 1;
                     projected[i] = origin + projected[i] * unit;
                     if (!isFinite(rhs[i]) || !isFinite(projected[i])) return false;
                 }

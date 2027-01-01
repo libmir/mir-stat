@@ -29,7 +29,7 @@ private struct Scores(C method, bool matrix, T)
     alias F = Wide!T;
     const(T)[] residuals;
     T[] sums, corrections, powers, shifts;
-    bool tiny, unavailable;
+    bool tiny, unavailable, lost;
 
     @disable this(this);
 
@@ -55,6 +55,9 @@ private struct Scores(C method, bool matrix, T)
 
     S put(M)(size_t i, T h, F root, F weight, scope ref T[] row, scope ref const M fit)
     {
+        // Recovered rows enter putScaled directly. The stored residual
+        // is unreliable here if conversion to response units lost bits.
+        if (fit.state.roundedResidual == i + 1) lost = true;
         return putScaled(i, h, root, weight, residuals[i], 0, row, fit);
     }
 
@@ -200,8 +203,9 @@ package(mir.stat.regression) S hcInto(C method, Measure what, M, X, T)(
     }
     // With several residual directions the norm alone cannot recover
     // individual weights lost on conversion back to response units.
-    // Only recheck when even a size_t count of subnormal entries can
-    // matter. Allow for roundoff in reapplying the fitted projection.
+    if (df > 1 && (sink.lost || fit.state.roundedResidual == size_t.max))
+        return S.numericalFailure;
+    // Also guard against loss within the orthogonal transformation.
     const norm = fit.state.residual;
     if (df > 1 && norm.fraction && norm.exponent < T.min_exp + 4 * int(size_t.sizeof))
     {
@@ -359,4 +363,27 @@ version(mir_stat_test_regression)
     double[6] work;
     assert(multiple.tryStandardErrorsWithWorkspace!(C.hc1)(a[], result[], work[]) == S.numericalFailure);
     assert(result[0] == 42);
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import std.math: ldexp;
+    // A third residual can dominate the norm while contributing nothing
+    // to the slope. The first two residuals are +/- half a subnormal unit.
+    const m = ldexp(1.0, -1074);
+    double[3] x = [m, m, 0], y = [m, 0, 0x1p-100];
+    auto fit = ols!(Intercept.exclude)(x[], y[]);
+    assert(fabs(fit.coefficients[0] - 0.5) < double.epsilon);
+    assert(fit.tryStandardErrors!(C.hc0)(x[]).status == S.numericalFailure);
+    assert(fit.tryTStatistics!(C.hc1)(x[]).status == S.numericalFailure);
+    assert(fit.tryCovarianceMatrix!(C.hc3)(x[]).status == S.numericalFailure);
+
+    // A single rounded dominant residual can still be recovered from
+    // the other observations by orthogonality.
+    const d = 0x1p-700;
+    double[3] a = [d, 1, 0], b = [d, 0, d];
+    auto near = ols!(Intercept.exclude)(a[], b[]);
+    assert(fabs(near.standardErrors!(C.hc3)(a[])[0] - 1) < 8 * double.epsilon);
 }
