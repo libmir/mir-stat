@@ -1240,6 +1240,18 @@ version(mir_stat_test_regression)
         assert(0);
     }
     catch (Exception e) assert(e is failure && !stack.live);
+    {
+        import mir.stat.regression.linear_combination: linearCombination;
+        double[9] raw = [1.5,0,0, 0,1.25,0, 0,1,0];
+        auto design = raw[].sliced(3,3);
+        auto custom = makeOls!(Intercept.exclude)(stack, design, y[]);
+        double[3] w = [0,1.25,1];
+        assert(custom.linearCombination(w[]).estimable);
+        disposeOls(stack, custom);
+        raw[6] = double.min_normal*double.epsilon;
+        assert(tryMakeOls!(Intercept.exclude)(stack, design, y[]).status == S.numericalFailure);
+        assert(!stack.live);
+    }
     auto owner = ols(x[], y[]);
     try
     {
@@ -1657,4 +1669,114 @@ version(mir_stat_test_regression)
         point = [p, p + ulp, p, p/2, p/2];
         assert(fit.predict(point[].sliced(5, 1))[0] == ulp);
     }
+}
+
+version(mir_stat_test_regression)
+@safe pure nothrow unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: map;
+    import std.meta: AliasSeq;
+    alias S = RegressionStatus;
+
+    // Two simultaneous dependencies. Opaque inputs must be read once
+    // even if a correction or a normalization revisits a training row.
+    const double[24] data = [
+        0,1,0,2,3,2, 0,0,1,1,4,3, 0,1,1,3,7,5, 0,3,5,11,29,21];
+    const double[6] y = [1,3,4,5,0,3];
+    auto x = data[].sliced(4,6);
+    size_t reads;
+    double read(double v) { ++reads; return v; }
+    auto mapped = x.map!read;
+    static foreach (policy; AliasSeq!(OlsStorage.compact, OlsStorage.standard, OlsStorage.comprehensive))
+    {{
+        enum sizes = olsWorkspaceSize!(double, policy)(4, 6);
+        double[sizes.result] result;
+        double[sizes.work] scratch;
+        size_t[sizes.order] order;
+        reads = 0;
+        const direct = tryOlsWorkspaceSize!(double, policy)(x, y[]);
+        const computed = tryOlsWorkspaceSize!(double, policy)(mapped, y[]);
+        assert(reads == 0 && computed.status == S.success && computed.value == sizes);
+        assert(direct.status == S.success && direct.value.result == sizes.result);
+        assert(direct.value.work + (policy == OlsStorage.comprehensive ? 0 : 24) == sizes.work);
+        assert(tryOlsWorkspaceSize!(double, policy)(x, y[1 .. $]).status == S.invalidDimensions);
+        assert(tryOlsWithWorkspace!policy(mapped, y[], result[], scratch[1 .. $], order[]).status ==
+            S.insufficientWorkspace && reads == 0);
+        auto model = tryOlsWithWorkspace!policy(mapped, y[], result[], scratch[], order[]);
+        assert(model.status == S.success && model.value.rank == 3 && reads == 24);
+        scratch[] = double.nan;
+        double[5] w = [0,1,2,3,13];
+        auto valid = model.value.tryLinearCombinationWithWorkspace(w[], scratch[]);
+        assert(valid.status == S.success && valid.value.estimable);
+        foreach (j; 3 .. 5)
+        {
+            ++w[j];
+            auto invalid = model.value.tryLinearCombinationWithWorkspace(w[], scratch[]);
+            assert(invalid.status == S.success && !invalid.value.estimable);
+            --w[j];
+        }
+        auto directFit = tryOlsWithWorkspace!policy(x, y[], result[], scratch[0 .. direct.value.work], order[]);
+        assert(directFit.status == S.success && directFit.value.rank == 3);
+    }}
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.dynamic: transposed;
+    import mir.ndslice.topology: byDim, universal;
+    import std.math: isFinite, isNaN;
+    const double[18] data = [
+        0,1,0,2,3,2, 0,0,1,1,4,3, 1e-6,1.000002,1.000003,3.000004,7.000005,5.000006];
+    const double[6] y = [1,3,4,5,0,3];
+    auto x = data[].sliced(3,6);
+    auto rows = x.universal.transposed.byDim!0;
+    assert(olsWorkspaceSize!double(rows, y[]) == olsWorkspaceSize!double(x, y[]));
+    assert(ols(x, y[]).rank == 4);
+    auto fit = rcOls(rows, y[], 0.001);
+    auto copy = fit;
+    fit = typeof(fit).init;
+    assert(copy.rank == 3);
+    auto points = copy.predict(x);
+    auto intervals = copy.meanConfidenceIntervals(x, 0.95);
+    foreach (i; 0 .. 6)
+    {
+        assert(isFinite(points[i]) && isFinite(intervals[0,i]));
+        foreach (scale; [1.0, -0x1p-200, 0x1p200])
+        {
+            double[4] w = [scale, scale*x[0,i], scale*x[1,i], scale*x[2,i]];
+            assert(!copy.linearCombination(w[]).estimable);
+        }
+    }
+    double[3] outside = [0,0,1];
+    assert(isNaN(copy.predict(outside[].sliced(3,1))[0]));
+
+    // A failed dependency solve must preserve an earlier caller-owned fit.
+    enum sizes = olsWorkspaceSize!(double, Intercept.exclude)(3, 3);
+    double[sizes.result] result;
+    double[sizes.work] scratch;
+    size_t[sizes.order] order;
+    double[9] raw = [1.5,0,0, 0,1.25,0, 0,1,0];
+    auto design = raw[].sliced(3,3);
+    auto first = olsWithWorkspace!(Intercept.exclude)(design, y[0 .. 3], result[], scratch[], order[]);
+    const saved = result;
+    const indices = order;
+    raw[6] = double.min_normal*double.epsilon;
+    auto failed = tryOlsWithWorkspace!(Intercept.exclude)(design, y[0 .. 3], result[], scratch[], order[]);
+    assert(failed.status == RegressionStatus.numericalFailure);
+    foreach (i,v; saved) assert(v is result[i]);
+    assert(order[0 .. 3] == indices[0 .. 3]);
+    double[3] valid = [0,1.25,1];
+    assert(first.linearCombination(valid[]).estimable);
+
+    // The initial quotient is normal, but the correction requires
+    // dividing the smallest subnormal by 1.75.
+    raw[0] = 1.75;
+    raw[6] = double.min_normal*(1.75 + 6*double.epsilon);
+    assert(tryOls!(Intercept.exclude, OlsStorage.comprehensive)(design, y[0 .. 3]).status ==
+        RegressionStatus.numericalFailure);
 }
