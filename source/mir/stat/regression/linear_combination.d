@@ -2,7 +2,7 @@
 Individual linear combinations of fitted OLS coefficients.
 
 Supply a finite weight for each coefficient in original order, including
-the intercept first when present. The weights need not sum to zero.
+the intercept first when present. Use the fit's floating-point type. The weights need not sum to zero.
 A combination is estimable when its weights lie in the row space of the
 retained design. With duplicate predictors the sum of their slopes can
 be estimable even when neither slope is individually identifiable.
@@ -13,6 +13,14 @@ and NaN statistics. A saturated fit can still estimate a combination,
 but has no residual degrees of freedom for inference. All-zero weights
 give a deterministic zero with interval [0, 0] and undefined tests.
 
+Classical inference works with all storage policies. For HC0 through HC3
+supply the original repeatable design in training order after the weights, or omit
+it with comprehensive storage. These methods require retained residuals
+and use Student t reference probabilities with residual degrees of freedom.
+As for coefficient inference, unit leverage makes HC2 and HC3 unavailable.
+A single direction is solved from the retained QR factor and projected
+onto each score. No coefficient covariance matrix is formed.
+
 License: $(HTTP www.apache.org/licenses/LICENSE-2.0, Apache-2.0)
 Copyright: 2027 Mir Stat Authors.
 +/
@@ -22,7 +30,7 @@ version(mir_stat_test) version = mir_stat_test_regression;
 version(mir_stat_test_blas) version = mir_stat_test_regression;
 
 import mir.stat.regression.errors: RegressionResult, RegressionStatus;
-import mir.stat.regression.inference: CovarianceEstimator, Scalar, isFit;
+import mir.stat.regression.inference: CovarianceEstimator, Scalar, isFit, available, accepts;
 import mir.stat.regression.internal.linear_combination: Combination, prepareCombination;
 import mir.stat.regression.internal.inference: statistic, testProbability, bounds, criticalValue, validLevel;
 import mir.stat.regression.internal.ols: restoreScale;
@@ -112,7 +120,8 @@ struct OlsLinearCombination(T)
 
 private enum compatible(M, W) = isFit!M && vector!W && is(Element!W == Scalar!M);
 
-private auto calculate(M, V, T)(scope ref const M fit, scope ref V weights, scope T[] work)
+private auto calculate(C method, M, V, X, T)(scope ref const M fit, scope ref V weights,
+    scope ref X input, scope T[] work)
 {
     import mir.stat.internal.linearAlgebra.norms: ScaledSquares;
 
@@ -127,6 +136,25 @@ private auto calculate(M, V, T)(scope ref const M fit, scope ref V weights, scop
     result.identified = combination.identified;
     result.zero = combination.zero;
     result.df = fit.residualDegreesOfFreedom;
+    result.method = method;
+    static if (method != C.classical)
+    {
+        import mir.stat.regression.internal.diagnostics: readRow;
+        import mir.stat.regression.internal.hc: hcCombination;
+        if (!result.identified || result.zero || !result.df)
+        {
+            foreach (i; 0 .. fit.observations)
+            {
+                status = readRow(fit, input, i, T[].init);
+                if (status != S.success) return Result(status);
+            }
+        }
+        else
+        {
+            status = hcCombination!method(fit, input, work, combination.shift, result.se, result.shift);
+            if (status != S.success) return Result(status);
+        }
+    }
     if (!result.identified) return Result(S.success, result);
 
     int e;
@@ -134,7 +162,7 @@ private auto calculate(M, V, T)(scope ref const M fit, scope ref V weights, scop
     result.base = combination.base + e;
     if (!isFinite(result.estimate)) return Result(S.numericalFailure);
     if (result.zero) result.se = 0;
-    else if (result.df)
+    else if (method == C.classical && result.df)
     {
         ScaledSquares!(F, true) squares;
         foreach (v; work[0 .. fit.rank]) squares.put(v);
@@ -147,10 +175,11 @@ private auto calculate(M, V, T)(scope ref const M fit, scope ref V weights, scop
 }
 
 /// Compute a linear combination using temporary GC scratch.
-auto linearCombination(M, W)(scope auto ref const M fit, scope auto ref W weights)
-    if (compatible!(M, W))
+auto linearCombination(CovarianceEstimator method = CovarianceEstimator.classical, M, W, X = typeof(null))(
+    scope auto ref const M fit, scope auto ref W weights, scope auto ref X x = X.init)
+    if (compatible!(M, W) && accepts!(method, M, X))
 {
-    return tryLinearCombination(fit, weights).orThrow();
+    return tryLinearCombination!method(fit, weights, x).orThrow();
 }
 
 /// Estimate the conditional mean at x = 1.5 and test it against one.
@@ -172,40 +201,71 @@ version(mir_stat_test_regression)
     assert(fabs(ci[0] - 0.25038464) < 1e-8 && fabs(ci[1] - 5.24961536) < 1e-8);
 }
 
+/// Use HC3 for an estimable sum of two aliased slopes.
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    import std.math: fabs, isNaN;
+    double[8] x = [0,1,2,3,0,1,2,3];
+    double[4] y = [1,3,2,5];
+    auto design = x[].sliced(2, 4);
+    auto fit = ols(design, y[]);
+    double[3] c = [0,1,1];
+    auto slopes = fit.linearCombination!(CovarianceEstimator.hc3)(c[], design);
+    auto single = ols(x[0 .. 4], y[]);
+    auto se = single.standardErrors!(CovarianceEstimator.hc3)(x[0 .. 4]);
+    assert(slopes.estimable && fabs(slopes.standardError - se[1]) < 1e-13);
+    c[2] = 0;
+    auto one = fit.linearCombination!(CovarianceEstimator.hc3)(c[], design);
+    assert(!one.estimable && isNaN(one.estimate) && isNaN(one.standardError));
+}
+
 /// Checked form of linearCombination. Input exceptions propagate.
-auto tryLinearCombination(M, W)(scope auto ref const M model, scope auto ref W weights)
-    if (compatible!(M, W))
+auto tryLinearCombination(CovarianceEstimator method = CovarianceEstimator.classical, M, W, X = typeof(null))(
+    scope auto ref const M model, scope auto ref W weights, scope auto ref X x = X.init)
+    if (compatible!(M, W) && accepts!(method, M, X))
 {
     int unused;
-    return run!(Allocation.gc, false)(model, unused, weights);
+    return run!(method, Allocation.gc, false)(model, unused, weights, x);
 }
 
 /// Number of temporary scalar elements required for one combination.
-size_t linearCombinationWorkspaceSize(M)(scope auto ref const M fit) if (isFit!M)
+size_t linearCombinationWorkspaceSize(CovarianceEstimator method = CovarianceEstimator.classical, M)(
+    scope auto ref const M fit) if (available!(method, M))
 {
-    return tryLinearCombinationWorkspaceSize(fit).orThrow();
+    return tryLinearCombinationWorkspaceSize!method(fit).orThrow();
 }
 
 /// Checked workspace query. The scratch may be reused between calls.
-RegressionResult!size_t tryLinearCombinationWorkspaceSize(M)(scope auto ref const M fit)
-    if (isFit!M)
+RegressionResult!size_t tryLinearCombinationWorkspaceSize(CovarianceEstimator method = CovarianceEstimator.classical, M)(
+    scope auto ref const M fit) if (available!(method, M))
 {
     if (!fit.coefficientCount) return typeof(return)(S.uninitialized);
-    return typeof(return)(S.success, 2*fit.coefficientCount);
+    import std.algorithm.comparison: max;
+    const size = 2*fit.coefficientCount;
+    static if (method == C.classical) return typeof(return)(S.success, size);
+    else return typeof(return)(S.success, max(size, 3*fit.rank));
 }
 
 /// Allocate temporary storage with allocator and release it before returning.
-auto makeLinearCombination(M, A, W)(scope auto ref const M fit, auto ref A allocator,
-    scope auto ref W weights) if (compatible!(M, W))
+auto makeLinearCombination(CovarianceEstimator method = CovarianceEstimator.classical, M, A, W, X = typeof(null))(
+    scope auto ref const M fit, auto ref A allocator,
+    scope auto ref W weights, scope auto ref X x = X.init)
+    if (compatible!(M, W) && accepts!(method, M, X))
 {
-    return tryMakeLinearCombination(fit, allocator, weights).orThrow();
+    return tryMakeLinearCombination!method(fit, allocator, weights, x).orThrow();
 }
 
 /// Checked custom allocation. Allocator and input exceptions propagate.
-auto tryMakeLinearCombination(M, A, W)(scope auto ref const M fit, auto ref A allocator,
-    scope auto ref W weights) if (compatible!(M, W))
+/// As with the other custom paths, deallocation must not throw.
+auto tryMakeLinearCombination(CovarianceEstimator method = CovarianceEstimator.classical, M, A, W, X = typeof(null))(
+    scope auto ref const M fit, auto ref A allocator,
+    scope auto ref W weights, scope auto ref X x = X.init)
+    if (compatible!(M, W) && accepts!(method, M, X))
 {
-    return run!(Allocation.custom, false)(fit, allocator, weights);
+    return run!(method, Allocation.custom, false)(fit, allocator, weights, x);
 }
 
 /++
@@ -213,22 +273,41 @@ Use caller scratch disjoint from the fit and inputs. For computed inputs,
 the caller must also ensure that hidden dependencies do not overlap.
 The used prefix is unspecified after a failed computation.
 +/
-auto linearCombinationWithWorkspace(M, W, T)(scope auto ref const M fit, scope auto ref W weights,
-    scope T[] work) if (compatible!(M, W) && is(T == Scalar!M))
+auto linearCombinationWithWorkspace(CovarianceEstimator method = CovarianceEstimator.classical, M, W, T)(
+    scope auto ref const M fit, scope auto ref W weights, scope T[] work)
+    if (compatible!(M, W) && is(T == Scalar!M) && accepts!(method, M, typeof(null)))
 {
-    return tryLinearCombinationWithWorkspace(fit, weights, work).orThrow();
+    return tryLinearCombinationWithWorkspace!method(fit, weights, work).orThrow();
 }
 
 /// Checked caller-storage form. No internal allocations.
-auto tryLinearCombinationWithWorkspace(M, W, T)(scope auto ref const M fit, scope auto ref W weights,
-    scope T[] work) if (compatible!(M, W) && is(T == Scalar!M))
+auto tryLinearCombinationWithWorkspace(CovarianceEstimator method = CovarianceEstimator.classical, M, W, T)(
+    scope auto ref const M fit, scope auto ref W weights, scope T[] work)
+    if (compatible!(M, W) && is(T == Scalar!M) && accepts!(method, M, typeof(null)))
 {
     int unused;
-    return run!(Allocation.gc, true)(fit, unused, weights, work);
+    return run!(method, Allocation.gc, true)(fit, unused, weights, null, work);
 }
 
-private auto run(Allocation policy, bool supplied, M, A, W, T = Scalar!M)(scope ref const M model,
-    ref A allocator, scope ref W weights, scope T[] workspace = null)
+/// Use supplied training predictors for HC inference with caller storage.
+auto linearCombinationWithWorkspace(CovarianceEstimator method, M, W, X, T)(
+    scope auto ref const M fit, scope auto ref W weights, scope auto ref X x, scope T[] work)
+    if (compatible!(M, W) && is(T == Scalar!M) && accepts!(method, M, X))
+{
+    return tryLinearCombinationWithWorkspace!method(fit, weights, x, work).orThrow();
+}
+
+/// Checked form with supplied predictors.
+auto tryLinearCombinationWithWorkspace(CovarianceEstimator method, M, W, X, T)(
+    scope auto ref const M fit, scope auto ref W weights, scope auto ref X x, scope T[] work)
+    if (compatible!(M, W) && is(T == Scalar!M) && accepts!(method, M, X))
+{
+    int unused;
+    return run!(method, Allocation.gc, true)(fit, unused, weights, x, work);
+}
+
+private auto run(C method, Allocation policy, bool supplied, M, A, W, X, T = Scalar!M)(scope ref const M model,
+    ref A allocator, scope ref W weights, scope auto ref X x, scope T[] workspace = null)
 {
     import mir.ndslice.slice: toSlice;
     import mir.stat.regression.coefficients: regressionBuffer;
@@ -236,11 +315,23 @@ private auto run(Allocation policy, bool supplied, M, A, W, T = Scalar!M)(scope 
     alias Result = RegressionResult!(OlsLinearCombination!T);
     // Retain owners across conversions, allocations and computed inputs.
     scope auto fit = model;
-    const size = tryLinearCombinationWorkspaceSize(fit);
+    const size = tryLinearCombinationWorkspaceSize!method(fit);
     if (size.status != S.success) return Result(size.status);
     auto c = weights.toSlice;
     if (c.length != fit.coefficientCount) return Result(S.invalidDimensions);
+    import mir.stat.internal.linearAlgebra.types: isObservationSelection, observationColumns;
+    static if (method == C.classical) alias input = x;
+    else static if (is(X == typeof(null))) auto input = fit.design.lightScope;
+    else static if (isObservationSelection!X) auto input = observationColumns(x);
+    else auto input = x.toSlice;
     auto status = S.success;
+    static if (!is(X == typeof(null)))
+    {
+        size_t n;
+        status = fit.predictionShape(input, n);
+        if (status != S.success) return Result(status);
+        if (n != fit.observations) return Result(S.invalidDimensions);
+    }
     static if (supplied)
     {
         if (workspace.length < size.value) return Result(S.insufficientWorkspace);
@@ -261,8 +352,13 @@ private auto run(Allocation policy, bool supplied, M, A, W, T = Scalar!M)(scope 
     {
         status = validatePrediction(c, fit.values.lightScope.field, fit.order.lightScope.field, work);
         if (status != S.success) return Result(status);
+        static if (!is(X == typeof(null)))
+        {
+            status = validatePrediction(input, fit.values.lightScope.field, fit.order.lightScope.field, work);
+            if (status != S.success) return Result(status);
+        }
     }
-    return calculate(fit, c, work);
+    return calculate!method(fit, c, input, work);
 }
 
 version(mir_stat_test_regression)
@@ -307,7 +403,6 @@ version(mir_stat_test_regression)
 @safe pure unittest
 {
     import mir.stat.regression;
-    import mir.ndslice.slice: sliced;
     import std.math: fabs;
     double[4] x = [0,1,2,3], y = [1,3,2,5];
     auto fit = ols(x[], y[]);
@@ -376,4 +471,67 @@ unittest
     assert(!allocator.live);
     allocator.reject = true;
     assert(fit.tryMakeLinearCombination(allocator, c[]).status == S.insufficientWorkspace);
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import std.math: fabs;
+    double[4] x = [0,1,2,3], y = [1,3,2,5];
+    auto fit = ols(x[], y[]);
+    auto full = ols!(OlsStorage.comprehensive)(x[], y[]);
+    double[2] c = [1,1.5];
+    double[6] work;
+    static foreach (method; [C.hc0, C.hc1, C.hc2, C.hc3])
+    {{
+        auto v = fit.covarianceMatrix!method(x[]);
+        auto expected = v[0,0] + 3*v[0,1] + 2.25*v[1,1];
+        auto value = fit.linearCombination!method(c[], x[]);
+        assert(fabs(value.variance - expected) < 1e-13);
+        assert(value.covarianceEstimator == method);
+        assert(fit.linearCombinationWorkspaceSize!method == work.length);
+        assert(full.linearCombination!method(c[]).variance == value.variance);
+        assert(fit.linearCombinationWithWorkspace!method(c[], x[], work[]).variance == value.variance);
+        static assert(!__traits(compiles, fit.linearCombination!method(c[])));
+    }}
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.dynamic: transposed, strided;
+    import mir.ndslice.topology: universal;
+    import std.math: fabs;
+    double[4] x = [0,1,2,3], y = [1,3,2,5];
+    auto fit = ols(x[], y[]);
+    double[4] c = [1,9,1.5,9];
+    auto weights = c[].sliced.strided(2);
+    double[6] work;
+    auto input = x[].sliced(4,1).universal.transposed;
+    const value = fit.linearCombinationWithWorkspace!(C.hc3)(weights, input, work[]);
+    assert(fabs(value.estimate - 2.75) < 1e-14);
+    assert(fit.tryLinearCombination!(C.hc3)(weights, x[1..$]).status == S.invalidDimensions);
+    assert(fit.tryLinearCombinationWithWorkspace!(C.hc3)(weights, work[0..4], work[]).status == S.invalidStorage);
+    assert(fit.tryLinearCombinationWithWorkspace!(C.hc3)(weights, x[], work[1..$]).status == S.insufficientWorkspace);
+    c[] = 0;
+    assert(fit.linearCombination!(C.hc3)(weights, x[]).variance == 0);
+    x[3] = double.nan;
+    assert(fit.tryLinearCombination!(C.hc3)(weights, x[]).status == S.nonfiniteInput);
+
+    x[] = [0,0,0,1];
+    auto unit = ols(x[], y[]);
+    c[0] = 1;
+    auto unavailable = unit.linearCombination!(C.hc2)(weights, x[]);
+    assert(unavailable.estimable && isNaN(unavailable.standardError));
+    assert(isNaN(unavailable.confidenceInterval(0.9)[1]));
+    auto saturated = ols(x[2..4], y[2..4]);
+    auto point = saturated.linearCombination!(C.hc0)(weights, x[2..4]);
+    assert(point.estimable && !point.degreesOfFreedom && isNaN(point.standardError));
+    assert(fabs(point.estimate - 2) < 1e-14);
+    x[] = 0;
+    auto none = ols!(Intercept.exclude)(x[], y[]);
+    assert(!none.linearCombination(c[0..1]).estimable);
 }

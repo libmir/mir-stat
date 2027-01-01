@@ -103,7 +103,7 @@ enum CovarianceEstimator
 
 private alias C = CovarianceEstimator;
 
-private enum available(C method, M) = isFit!M && (method == C.classical ||
+package(mir.stat.regression) enum available(C method, M) = isFit!M && (method == C.classical ||
     (method >= C.hc0 && method <= C.hc3 && M.storage != OlsStorage.compact));
 
 package(mir.stat.regression) enum accepts(C method, M, X) = available!(method, M) &&
