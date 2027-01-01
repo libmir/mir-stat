@@ -2,9 +2,15 @@
 Numerical summaries of ordinary least squares fits.
 
 Import `mir.stat.regression` and call `fit.summary` on any storage policy.
-Each coefficient uses one triangular solve for its standard error, t-statistic
-and two-sided probability. The summary copies the estimates and scalar
-statistics and retains neither the fitted model nor its factorization.
+The default is classical inference. For HC0 through HC3, supply the original
+predictors in training order, as in $(D fit.summary!(CovarianceEstimator.hc3)(x)).
+A comprehensive fit can omit x. Compact fits support only classical summaries.
+The design must be repeatable because leverage recovery can revisit rows.
+
+Each summary computes standard errors, t-statistics and two-sided probabilities
+together. The estimator applies to coefficient inference only. The overall
+F-test remains classical. The summary copies the estimates and scalar statistics
+and retains neither the fitted model nor its factorization.
 The conventions for undefined statistics match $(MREF mir,stat,regression,inference).
 
 Print the report with `writeln(fit.summary)` or `writefln("%s", fit.summary)`.
@@ -22,8 +28,11 @@ version(mir_stat_test_blas) version = mir_stat_test_regression;
 
 import mir.stat.internal.linearAlgebra.allocation: Allocation, AllocatedSlice;
 import mir.stat.regression.errors: RegressionResult, RegressionStatus;
-import mir.stat.regression.inference: OlsFTest, tryFTest, isFit, Scalar, SummaryBuffers;
+import mir.stat.regression.inference: OlsFTest, tryFTest, isFit, Scalar, SummaryBuffers,
+    CovarianceEstimator, accepts;
 import mir.stat.regression.internal.summary_format: writeSummary;
+
+private alias C = CovarianceEstimator;
 
 /// Display options for regression summaries. These do not affect inference.
 struct SummaryFormat
@@ -54,7 +63,7 @@ private bool validPredictorName(string name) @safe pure nothrow @nogc
 }
 
 /++
-Classical OLS results in original coefficient order. The four read-only
+OLS results in original coefficient order. The four read-only
 vectors share one allocation. GC and reference-counted results can outlive
 the fit. Copies and views of an RC result retain its storage. Custom and
 caller-owned results require the backing storage to remain alive and unchanged.
@@ -67,6 +76,7 @@ struct OlsSummary(T, Allocation allocation = Allocation.gc, bool callerOwned = f
     package(mir.stat.regression) AllocatedSlice!(allocation, T, 1) values;
     private size_t n, numericalRank;
     private bool intercept;
+    private C estimator;
     private T error, r2, adjusted;
     private OlsFTest!T test;
 
@@ -93,7 +103,9 @@ struct OlsSummary(T, Allocation allocation = Allocation.gc, bool callerOwned = f
     @property size_t residualDegreesOfFreedom() const { return n - rank; }
     /// Estimates, with the intercept first when included.
     @property auto coefficients() const { return values.lightConst[0 .. coefficientCount]; }
-    /// Classical coefficient standard errors.
+    /// Estimator used for the coefficient table.
+    @property CovarianceEstimator covarianceEstimator() const { return estimator; }
+    /// Coefficient standard errors.
     @property auto standardErrors() const { return values.lightConst[coefficientCount .. 2*coefficientCount]; }
     /// Signed t-statistics testing each coefficient against zero.
     @property auto tStatistics() const { return values.lightConst[2*coefficientCount .. 3*coefficientCount]; }
@@ -105,7 +117,7 @@ struct OlsSummary(T, Allocation allocation = Allocation.gc, bool callerOwned = f
     @property T rSquared() const { return r2; }
     /// R-squared adjusted for the residual degrees of freedom.
     @property T adjustedRSquared() const { return adjusted; }
-    /// Joint test of all slopes against zero.
+    /// Classical joint test of all slopes against zero, independent of covarianceEstimator.
     @property OlsFTest!T fTest() const { return test; }
 
     /// Stream the default report. The writer determines the inferred attributes.
@@ -148,8 +160,9 @@ struct OlsSummary(T, Allocation allocation = Allocation.gc, bool callerOwned = f
         return Result(RegressionStatus.success, View(this, names, options));
     }
 
-    private void capture(M)(scope ref const M fit) scope
+    private void capture(C method, M)(scope ref const M fit) scope
     {
+        estimator = method;
         n = fit.observations;
         numericalRank = fit.rank;
         intercept = fit.hasIntercept;
@@ -192,8 +205,7 @@ auto summary(M)(scope auto ref const M fit) if (isFit!M)
 /// Checked GC-owned summary.
 auto trySummary(M)(scope auto ref const M fit) if (isFit!M)
 {
-    int unused;
-    return allocateSummary!(Allocation.gc)(fit, unused);
+    return trySummary!(C.classical)(fit);
 }
 
 /// Compute a reference-counted summary.
@@ -205,8 +217,7 @@ auto rcSummary(M)(scope auto ref const M fit) if (isFit!M)
 /// Checked reference-counted summary.
 auto tryRcSummary(M)(scope auto ref const M fit) if (isFit!M)
 {
-    int unused;
-    return allocateSummary!(Allocation.rc)(fit, unused);
+    return tryRcSummary!(C.classical)(fit);
 }
 
 /++
@@ -222,7 +233,71 @@ auto makeSummary(M, A)(scope auto ref const M fit, auto ref A allocator) if (isF
 /// Checked custom summary. Exceptions from the allocator propagate.
 auto tryMakeSummary(M, A)(scope auto ref const M fit, auto ref A allocator) if (isFit!M)
 {
-    return allocateSummary!(Allocation.custom)(fit, allocator);
+    return tryMakeSummary!(C.classical)(fit, allocator);
+}
+
+/// Compute a GC-owned summary with the selected coefficient covariance estimator.
+auto summary(CovarianceEstimator method, M, X = typeof(null))(scope auto ref const M fit,
+    scope auto ref X x = X.init) if (accepts!(method, M, X))
+{
+    return trySummary!method(fit, x).orThrow();
+}
+
+/// Compare classical inference with HC3, using supplied or stored predictors.
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    double[4] x = [0, 1, 2, 3], y = [1, 3, 2, 5];
+    auto fit = ols(x[], y[]);
+    auto full = ols!(OlsStorage.comprehensive)(x[], y[]);
+
+    auto classical = fit.summary;
+    auto robust = fit.summary!(CovarianceEstimator.hc3)(x[]);
+    auto stored = full.summary!(CovarianceEstimator.hc3);
+
+    assert(classical.covarianceEstimator == CovarianceEstimator.classical);
+    assert(robust.covarianceEstimator == CovarianceEstimator.hc3);
+    assert(robust.standardErrors == stored.standardErrors);
+    assert(robust.standardErrors != classical.standardErrors);
+    assert(robust.fTest == classical.fTest);
+}
+
+/// Checked summary with the selected estimator.
+auto trySummary(CovarianceEstimator method, M, X = typeof(null))(scope auto ref const M fit,
+    scope auto ref X x = X.init) if (accepts!(method, M, X))
+{
+    int unused;
+    return allocateSummary!(Allocation.gc, method)(fit, unused, x);
+}
+
+/// Reference-counted summary with the selected estimator.
+auto rcSummary(CovarianceEstimator method, M, X = typeof(null))(scope auto ref const M fit,
+    scope auto ref X x = X.init) if (accepts!(method, M, X))
+{
+    return tryRcSummary!method(fit, x).orThrow();
+}
+
+/// Checked reference-counted summary with the selected estimator.
+auto tryRcSummary(CovarianceEstimator method, M, X = typeof(null))(scope auto ref const M fit,
+    scope auto ref X x = X.init) if (accepts!(method, M, X))
+{
+    int unused;
+    return allocateSummary!(Allocation.rc, method)(fit, unused, x);
+}
+
+/// Custom summary with the selected estimator. HC scratch is released before return.
+auto makeSummary(CovarianceEstimator method, M, A, X = typeof(null))(scope auto ref const M fit,
+    auto ref A allocator, scope auto ref X x = X.init) if (accepts!(method, M, X))
+{
+    return tryMakeSummary!method(fit, allocator, x).orThrow();
+}
+
+/// Checked custom summary. Allocator and input exceptions propagate.
+auto tryMakeSummary(CovarianceEstimator method, M, A, X = typeof(null))(scope auto ref const M fit,
+    auto ref A allocator, scope auto ref X x = X.init) if (accepts!(method, M, X))
+{
+    return allocateSummary!(Allocation.custom, method)(fit, allocator, x);
 }
 
 /// Release a custom summary and reset its descriptor.
@@ -234,25 +309,33 @@ void disposeSummary(A, T)(auto ref A allocator, ref OlsSummary!(T, Allocation.cu
     report = typeof(report).init;
 }
 
-private auto allocateSummary(Allocation policy, M, A)(scope ref const M model, ref A allocator)
+private auto allocateSummary(Allocation policy, C method, M, A, X)(scope ref const M model,
+    ref A allocator, scope ref X x)
 {
     alias T = Scalar!M;
     alias Summary = OlsSummary!(T, policy);
     alias Result = RegressionResult!Summary;
     // The allocator may replace the caller's RC fit.
     scope auto fit = model;
-    auto block = SummaryBuffers!().allocate!policy(fit, allocator, null);
+    auto block = SummaryBuffers!method.allocate!policy(fit, allocator, x);
     if (block.status != RegressionStatus.success) return Result(block.status);
     Summary report;
     report.values = block.value;
-    report.capture(fit);
+    report.capture!method(fit);
     return Result(block.status, report);
 }
 
+/// Scratch elements required by summaryWithWorkspace for the chosen estimator.
+alias summaryWorkspaceSize = SummaryBuffers!().size;
+/// Checked scratch size query.
+alias trySummaryWorkspaceSize = SummaryBuffers!().checkedSize;
+
 /++
 Compute a summary using caller storage. For k = fit.coefficientCount, supply exactly
-4*k output elements and at least 4*k scratch elements. The used buffers
-must be disjoint from each other and the fit. Only scratch may change
+4*k output elements. Classical inference needs 4*k scratch elements and HC
+inference needs 3*k + 3*fit.rank. The used buffers must be disjoint from each
+other, the fit and any supplied predictors, including storage hidden behind
+computed inputs. Only scratch may change
 on failure. Successful reuse of the output invalidates any previous
 summary or view borrowing it. The scratch can be reused immediately.
 +/
@@ -266,15 +349,153 @@ auto summaryWithWorkspace(M, T)(scope auto ref const M fit,
 auto trySummaryWithWorkspace(M, T)(scope auto ref const M fit,
     return scope T[] output, scope T[] work) if (isFit!M && is(T == Scalar!M))
 {
+    return trySummaryWithWorkspace!(C.classical)(fit, output, work);
+}
+
+/// Select an estimator for a fit that needs no supplied design.
+auto summaryWithWorkspace(CovarianceEstimator method, M, T)(scope auto ref const M fit,
+    return scope T[] output, scope T[] work)
+    if (accepts!(method, M, typeof(null)) && is(T == Scalar!M))
+{
+    return trySummaryWithWorkspace!method(fit, output, work).orThrow();
+}
+
+/// Checked caller-owned summary using the retained design if needed.
+auto trySummaryWithWorkspace(CovarianceEstimator method, M, T)(scope auto ref const M fit,
+    return scope T[] output, scope T[] work)
+    if (accepts!(method, M, typeof(null)) && is(T == Scalar!M))
+{
+    return trySummaryWithWorkspace!method(fit, null, output, work);
+}
+
+/// Compute a caller-owned summary with the original predictors.
+auto summaryWithWorkspace(CovarianceEstimator method, M, X, T)(scope auto ref const M fit,
+    scope auto ref X x, return scope T[] output, scope T[] work)
+    if (accepts!(method, M, X) && is(T == Scalar!M))
+{
+    return trySummaryWithWorkspace!method(fit, x, output, work).orThrow();
+}
+
+/// Checked caller-owned summary with the original predictors.
+auto trySummaryWithWorkspace(CovarianceEstimator method, M, X, T)(scope auto ref const M model,
+    scope auto ref X x, return scope T[] output, scope T[] work)
+    if (accepts!(method, M, X) && is(T == Scalar!M))
+{
     import mir.ndslice.slice: sliced;
+    // Keep the same fit for inference and capture even if an input
+    // callback replaces the caller's reference-counted model.
+    scope auto fit = model;
     alias Summary = OlsSummary!(T, Allocation.gc, true);
     alias Result = RegressionResult!Summary;
-    auto status = SummaryBuffers!().into(fit, null, output, work);
+    auto status = SummaryBuffers!method.into(fit, x, output, work);
     if (status != RegressionStatus.success) return Result(status);
     Summary report;
-    report.capture(fit);
+    report.capture!method(fit);
     report.values = output.sliced;
     return Result(status, report);
+}
+
+version(mir_stat_test_regression)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: byDim;
+    alias S = RegressionStatus;
+    enum hc = C.hc3;
+    double[4] x = [0, 1, 2, 3], y = [1, 3, 2, 5];
+    auto fit = tryRcOls(x[], y[]).value;
+    auto full = tryRcOls!(OlsStorage.comprehensive)(x[], y[]).value;
+    auto compact = tryRcOls!(OlsStorage.compact)(x[], y[]).value;
+    static assert(!__traits(compiles, compact.summary!hc(x[])));
+    static assert(!__traits(compiles, compact.summaryWorkspaceSize!hc));
+    static assert(!__traits(compiles, fit.summary!hc));
+    static assert(!__traits(compiles, fit.summary!(C.classical)(x[])));
+    assert(compact.trySummaryWorkspaceSize.value == 8);
+    assert(fit.trySummaryWorkspaceSize!hc.value == 12);
+    assert(typeof(fit).init.trySummaryWorkspaceSize!hc.status == S.uninitialized);
+
+    double[8] output = 42;
+    double[13] work = 17;
+    assert(fit.trySummaryWithWorkspace!hc(x[], output[], work[0 .. 11]).status == S.insufficientWorkspace);
+    assert(fit.trySummaryWithWorkspace!hc(x[], output[1 .. $], work[]).status == S.invalidStorage);
+    assert(fit.trySummaryWithWorkspace!hc(x[], work[0 .. 8], work[]).status == S.invalidStorage);
+    assert(fit.trySummaryWithWorkspace!hc(output[0 .. 4], output[], work[]).status == S.invalidStorage);
+    assert(fit.trySummaryWithWorkspace!hc(work[0 .. 4], output[], work[]).status == S.invalidStorage);
+    assert(fit.trySummaryWithWorkspace!hc(x[0 .. 3], output[], work[]).status == S.invalidDimensions);
+    x[3] = double.nan;
+    assert(fit.trySummaryWithWorkspace!hc(x[], output[], work[]).status == S.nonfiniteInput);
+    foreach (v; output) assert(v == 42);
+    x[3] = 3;
+    const rows = x[].sliced(4, 1).byDim!0;
+    auto checked = fit.trySummaryWithWorkspace!hc(rows, output[], work[]);
+    assert(checked.status == S.success && work[$-1] == 17);
+    assert(checked.value.coefficients.field is output[0 .. 2]);
+    assert(checked.value.covarianceEstimator == hc);
+    auto owned = full.tryRcSummary!hc;
+    assert(owned.status == S.success);
+    auto copy = owned.value;
+    auto p = copy.pValues;
+    assert(checked.value.standardErrors == copy.standardErrors);
+    assert(checked.value.tStatistics == copy.tStatistics);
+    assert(checked.value.pValues == p);
+    owned = typeof(owned).init;
+    copy = typeof(copy).init;
+    output[] = 0;
+    auto stored = full.trySummaryWithWorkspace!hc(output[], work[]);
+    assert(stored.status == S.success);
+    full = typeof(full).init;
+    work[] = 0;
+    assert(stored.value.pValues == p && p[0] > 0);
+
+    version(mir_stat_test_lifetime) static assert(!__traits(compiles, {
+        auto escape(OlsFit!double model, double[] design) @safe
+        {
+            double[8] result;
+            double[12] scratch;
+            return model.trySummaryWithWorkspace!hc(design, result[], scratch[]);
+        }
+    }));
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: map;
+    import std.math: fabs, isNaN;
+    enum hc = C.hc3;
+    double[4] x = [0, 1, 2, 3], y = [1, 3, 2, 5];
+    auto model = rcOls(x[], y[]);
+    auto expected = model.summary!hc(x[]);
+    assert(model.summaryWorkspaceSize == 8 && model.summaryWorkspaceSize!hc == 12);
+    assert(model.summary!(C.classical).pValues == model.summary.pValues);
+    assert(fabs(expected.pValues[1] - 0.23080722883684099) < 1e-14);
+    double[8] output;
+    double[12] work;
+    double replace(double v) { model = typeof(model).init; return v; }
+    auto report = model.summaryWithWorkspace!hc(x[].sliced.map!replace, output[], work[]);
+    assert(!model.coefficientCount && report.observations == 4);
+    assert(report.pValues == expected.pValues && report.fTest == expected.fTest);
+    model = rcOls(x[], y[]);
+    auto independent = model.rcSummary!hc(x[].sliced.map!replace);
+    assert(!model.coefficientCount && independent.rank == 2);
+    assert(independent.standardErrors == expected.standardErrors);
+    auto full = ols!(OlsStorage.comprehensive)(x[], y[]);
+    assert(full.summaryWithWorkspace!hc(output[], work[]).pValues == expected.pValues);
+    assert(full.summary!hc(x[]).pValues == expected.pValues);
+    try
+    {
+        cast(void) full.summary!hc(x[1 .. $]);
+        assert(0);
+    }
+    catch (RegressionException e) assert(e.status == RegressionStatus.invalidDimensions);
+    x[] = 0;
+    auto reduced = ols(x[], y[]);
+    assert(reduced.summaryWorkspaceSize!hc == 9);
+    auto aliased = reduced.summaryWithWorkspace!hc(x[], output[], work[0 .. 9]);
+    assert(aliased.isAliased(1) && isNaN(aliased.pValues[1]) && !isNaN(aliased.pValues[0]));
 }
 
 /// Aliased rows remain in the original order and display as NA.
@@ -472,6 +693,14 @@ version(mir_stat_test_regression)
     assert(!rankZero.rank && rankZero.coefficientCount == 1 && allocator.live);
     disposeSummary(allocator, rankZero);
     assert(!allocator.live && !rankZero.coefficientCount);
+
+    // Rank zero needs only the retained block. The allocator rejects
+    // any second allocation, including zero-length requests.
+    auto zero = ols!(Intercept.exclude, OlsStorage.comprehensive)(zeros[], y[]);
+    auto robustZero = zero.makeSummary!(C.hc1)(allocator);
+    assert(!robustZero.rank && robustZero.coefficientCount == 1);
+    disposeSummary(allocator, robustZero);
+    assert(!allocator.live);
 
     double[6] a = [1, 0, 0, 1, ldexp(1.0, -1070), 0];
     double[3] b = [0, 0, ldexp(1.0, -600)];

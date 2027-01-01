@@ -106,7 +106,7 @@ private alias C = CovarianceEstimator;
 private enum available(C method, M) = isFit!M && (method == C.classical ||
     (method >= C.hc0 && method <= C.hc3 && M.storage != OlsStorage.compact));
 
-private enum accepts(C method, M, X) = available!(method, M) &&
+package(mir.stat.regression) enum accepts(C method, M, X) = available!(method, M) &&
     (method == C.classical ? is(X == typeof(null)) :
     is(X == typeof(null)) ? M.storage == OlsStorage.comprehensive : compatibleOls!(X, Scalar!M[]));
 
@@ -298,6 +298,8 @@ private template PredictionAPI(Measure what)
 
 package(mir.stat.regression) template SummaryBuffers(C method = C.classical)
 {
+    alias size = Sizes!(Measure.report).get;
+    alias checkedSize = Sizes!(Measure.report).checked;
     alias allocate = Buffers!(Measure.report, method).allocateResult;
     alias into = Buffers!(Measure.report, method).into;
 }
@@ -970,7 +972,14 @@ version(mir_stat_test_regression)
     assert(fit.tryMakeCovarianceMatrix(stack).status == S.insufficientStorage);
     stack.capacity = 1;
     assert(fit.tryMakeStandardErrors(stack).status == S.insufficientWorkspace && !stack.live);
+    assert(fit.tryMakeSummary!(C.hc3)(stack, x[]).status == S.insufficientWorkspace && !stack.live);
     stack.failure = new Exception("inference allocation");
+    try
+    {
+        cast(void) fit.tryMakeSummary!(C.hc3)(stack, x[]);
+        assert(0);
+    }
+    catch (Exception e) assert(e is stack.failure && !stack.live);
     try
     {
         cast(void) fit.tryMakeStandardErrors(stack);
@@ -978,6 +987,11 @@ version(mir_stat_test_regression)
     }
     catch (Exception e) assert(e is stack.failure && !stack.live);
     stack.capacity = 2;
+    auto summary = fit.makeSummary!(C.hc3)(stack, x[]);
+    assert(stack.live == 1 && stack.blocks[0].length == 8 * double.sizeof);
+    assert(summary.pValues == fit.pValues!(C.hc3)(x[]));
+    disposeSummary(stack, summary);
+    assert(!stack.live);
     auto cov = fit.makeCovarianceMatrix(stack);
     assert(stack.live == 1 && cov == fit.covarianceMatrix);
     stack.dispose(cov.field);
@@ -992,6 +1006,15 @@ version(mir_stat_test_regression)
     assert(stack.live == 1 && interval == fit.predictionIntervals(x[], 0.95));
     stack.dispose(interval.field);
     double fail(double v) { if (v == 1) throw stack.failure; return v; }
+    try
+    {
+        cast(void) fit.tryMakeSummary!(C.hc2)(stack, x[].sliced.map!fail);
+        assert(0);
+    }
+    catch (Exception e) assert(e is stack.failure && !stack.live);
+    x[2] = double.nan;
+    assert(fit.tryMakeSummary!(C.hc3)(stack, x[]).status == S.nonfiniteInput && !stack.live);
+    x[2] = 1;
     auto robust = fit.makeCovarianceMatrix!(C.hc2)(stack, x[]);
     assert(stack.live == 1 && robust == fit.covarianceMatrix!(C.hc2)(x[]));
     stack.dispose(robust.field);
