@@ -180,7 +180,7 @@ and per-round CSV output follow the existing scheduler.
 | Function | Algorithms |
 | --- | --- |
 | `qr` | `copy`, `unpivoted`, `pivoted`, `into`, `gc`, `fixedFirst` |
-| `ols` | `copy`, `workspace`, `gc`, `rc`, `custom`, `compact`, `standard`, `comprehensive`, `fitWorkspace`, `predict`, `standardErrors`, `covarianceMatrix`, `predictionIntervals`, `summary`, `individual`, `formatSummary`, `aliasedFit`, `aliasedPredict`, `leverage`, `reflectorLeverage`, `diagnostics`, `diagnosticsGC`, `separateDiagnostics`, `press`, `influence`, `influenceGC`, `separateInfluence`, `influenceQR`, `recovery`, `recoveryQR` |
+| `ols` | `copy`, `workspace`, `gc`, `rc`, `custom`, `compact`, `standard`, `comprehensive`, `fitWorkspace`, `predict`, `standardErrors`, `covarianceMatrix`, `predictionIntervals`, `summary`, `individual`, `formatSummary`, `aliasedFit`, `aliasedPredict`, `leverage`, `reflectorLeverage`, `diagnostics`, `diagnosticsGC`, `separateDiagnostics`, `press`, `influence`, `influenceGC`, `separateInfluence`, `influenceQR`, `recovery`, `recoveryQR`, `hc3Errors`, `hc3Covariance`, `hc3CovarianceGC`, `hc3CovarianceStored` |
 | `triangularLeft` | `dense`, `triangular`, `packed` |
 | `triangularRight` | `dense`, `triangular`, `packed` |
 | `quadratic` | `composed`, `general`, `symmetric`, `singleTriangle`, `generalFast`, `symmetricFast`, `packedSymmetric`, `packedFast` |
@@ -471,6 +471,13 @@ count and checks every byte against `std.format.format`.
 
 Use at least `p + 2` observations for these six inference and summary
 cases. The default set skips them for a saturated fit (`n = p + 1`).
+
+The HC3 cases reuse a noisy fitted model with at least one residual degree
+of freedom. Compare `hc3Errors` (diagonal only) with `hc3Covariance` (full
+matrix), both using the original design and caller buffers. The
+`hc3CovarianceGC` case includes allocation. The `hc3CovarianceStored` case
+uses caller buffers and a comprehensive fit's retained design. Results
+are checked against a precomputed covariance outside timing.
 
 Training diagnostics keep the first noisy sample and its original layout
 outside timing. Compare `leverage` on a standard fit with the original

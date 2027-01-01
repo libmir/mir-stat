@@ -143,6 +143,7 @@ sources_list = [
     'mir/stat/regression/inference',
     'mir/stat/regression/internal/diagnostics',
     'mir/stat/regression/internal/fit',
+    'mir/stat/regression/internal/hc',
     'mir/stat/regression/internal/inference',
     'mir/stat/regression/internal/influence',
     'mir/stat/regression/internal/formula',

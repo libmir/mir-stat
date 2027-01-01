@@ -203,6 +203,9 @@ struct FitState(T, bool vectors, bool keepData)
     FitLayout layout;
     size_t rank;
     bool hasIntercept;
+    // One-based index of a residual at risk of underflow, or size_t.max
+    // for several. A single exceptional row may be recovered separately.
+    static if (vectors) size_t roundedResidual;
     T responseOrigin;
     T responseUnit;
     OlsNorm!T residual;
@@ -222,7 +225,7 @@ struct FitState(T, bool vectors, bool keepData)
 
     bool finish(bool intercept, Factor)(scope ref Factor factor, scope T[] work,
         scope T[] result, scope T[] rhs, scope T[] origins, scope T[] units,
-        scope T[] normalized, T origin, T unit, size_t active)
+        scope T[] normalized, T origin, T unit, size_t active, T first)
     {
         import mir.ndslice.slice: sliced;
         import mir.stat.internal.linearAlgebra.qr: tryQrApplyInPlace;
@@ -257,9 +260,18 @@ struct FitState(T, bool vectors, bool keepData)
                 if (!tryQrApplyInPlace!false(leading, rhs.sliced) ||
                     !tryQrApplyInPlace!false(leading, projected.sliced))
                     return false;
+                // Forming 1 - tau can erase a small first predictor.
+                static if (!intercept)
+                    if (k == 1) projected[0] = first * normalized[0];
                 foreach (i; 0 .. n)
                 {
+                    const scaled = rhs[i];
                     rhs[i] *= unit;
+                    // A wide response range can also prevent lifting
+                    // subnormals before applying the reflectors.
+                    if (fabs(rhs[i]) <= T.min_normal &&
+                        ((unit < 1 && rhs[i] / unit != scaled) || (unit == 1 && scaled)))
+                        roundedResidual = roundedResidual ? size_t.max : i + 1;
                     projected[i] = origin + projected[i] * unit;
                     if (!isFinite(rhs[i]) || !isFinite(projected[i])) return false;
                 }

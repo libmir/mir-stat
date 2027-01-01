@@ -147,7 +147,7 @@ private RegressionStatus singleDirection(M, X, Sink, Args...)(scope ref const M 
     alias T = Unqual!(typeof(fit.residualSumOfSquares));
     alias F = Accumulator!T;
     enum recover = __traits(hasMember, Sink, "residuals");
-    static if (recover) PredictionSum!F dot;
+    static if (recover) PredictionSum!F dot, magnitude;
     const c = fit.order.lightScope[0];
     const unit = fit.values.lightScope[3*fit.coefficientCount+c];
     ScaledSquares!(F, true) squares;
@@ -157,7 +157,11 @@ private RegressionStatus singleDirection(M, X, Sink, Args...)(scope ref const M 
             const value = entry(input, c, j, false);
             if (!isFinite(value)) return RegressionStatus.nonfiniteInput;
             squares.put(F(value) / unit);
-            static if (recover) dot.put(value, 0, unit, sink.residuals[j]);
+            static if (recover)
+            {
+                dot.put(value, 0, unit, sink.residuals[j]);
+                magnitude.put(fabs(F(value)), 0, unit, fabs(F(sink.residuals[j])));
+            }
         }
     const root = squares.norm / fabs(lower(fit)[0, 0]);
     const h = cast(T) (1 - root * root);
@@ -168,8 +172,58 @@ private RegressionStatus singleDirection(M, X, Sink, Args...)(scope ref const M 
         // division by the complement. Both x_j * e_j and e_i may underflow.
         const dominant = entry(input, c, i, false);
         if (!isFinite(dominant)) return RegressionStatus.nonfiniteInput;
-        int exponent;
-        const fraction = -dot.scaledValue(1, exponent) / (F(dominant) / unit);
+        import mir.stat.regression.internal.ols: restoreScale;
+        int exponent, scale;
+        const total = dot.scaledValue(1, exponent);
+        const bound = magnitude.scaledValue(1, scale);
+        const fraction = -total / (F(dominant) / unit);
+        // Rounding each residual before summing can remove the entire
+        // fitted contribution when the response products cancel. After
+        // losing half the significant bits, use the original response.
+        if (bound && fabs(restoreScale(total, exponent - scale)) <= sqrt(T.epsilon) * bound)
+        {
+            enum retained = __traits(hasMember, M, "response");
+            static if (!retained && !__traits(hasMember, Sink, "responseAt"))
+                return sink.putScaled(i, h, F(0), sqrt(F(h)), fraction, exponent, args);
+            else
+            {
+                import std.math: frexp;
+                // In scaled predictor units z, e_i = (1-h_i)y_i -
+                // z_i sum(j != i, z_j y_j) / R^2. Using stored fitted
+                // values can reintroduce cancellation in the first row.
+                PredictionSum!F xy;
+                F yi;
+                static if (retained) auto y = fit.response.lightScope;
+                foreach (j; 0 .. fit.observations)
+                {
+                    F observed;
+                    static if (retained) observed = y[j];
+                    else if (!sink.responseAt(j, observed, args))
+                        return sink.putScaled(i, h, F(0), sqrt(F(h)), fraction, exponent, args);
+                    if (!isFinite(observed)) return RegressionStatus.nonfiniteInput;
+                    if (j == i) yi = observed;
+                    else
+                    {
+                        const v = entry(input, c, j, false);
+                        if (!isFinite(v)) return RegressionStatus.nonfiniteInput;
+                        xy.put(v, 0, unit, observed);
+                    }
+                }
+                // Keep the complement and both terms scaled through
+                // subtraction even when root squared would round to zero.
+                int a, b, p, q;
+                const f = frexp(root, a);
+                const left = f * f * frexp(yi, b);
+                const cross = xy.scaledValue(1, p);
+                const diagonal = F(lower(fit)[0, 0]);
+                const right = (F(dominant) / unit) * frexp(cross, q) / (diagonal * diagonal);
+                b += 2*a;
+                q += p;
+                exponent = !right || (left && b > q) ? b : q;
+                const e = restoreScale(left, b - exponent) - restoreScale(right, q - exponent);
+                return sink.putScaled(i, h, root, sqrt(F(h)), e, exponent, args);
+            }
+        }
         return sink.putScaled(i, h, root, sqrt(F(h)), fraction, exponent, args);
     }
     else return sink.put(i, h, root, sqrt(F(h)), args);
@@ -193,9 +247,9 @@ package(mir.stat.regression) RegressionStatus readRow(M, X, T)(scope ref const M
 // column i of H. Since H is a projector, sum(j != i, Hji²) = h(1-h).
 // Solve R v = u_i once, then Hji = z_j' v. At a tiny pivot or if v
 // loses range, use Hji = u_j' u_i with bounded coordinates instead.
-private RegressionStatus offDiagonal(M, X, R, T, F)(scope ref const M fit,
+private RegressionStatus offDiagonal(bool recover, M, X, R, T, F)(scope ref const M fit,
     scope ref X input, size_t i, scope R rt, scope T[] u, scope T[] other,
-    bool tiny, F h, out F root)
+    bool tiny, F h, out F root, out F residual, out int exponent)
 {
     import mir.math.sum: Summator, Summation;
     import mir.stat.internal.linearAlgebra.qr: scaledBackSubstitution;
@@ -206,6 +260,12 @@ private RegressionStatus offDiagonal(M, X, R, T, F)(scope ref const M fit,
     // The successful solve releases u for each row of the design.
     auto row = direct ? u : other;
     auto weights = direct ? other : u;
+    static if (recover)
+    {
+        import mir.stat.regression.internal.fit: PredictionSum;
+        PredictionSum!F dot;
+        auto errors = fit.residuals.lightScope;
+    }
     ScaledSquares!(F, true) squares;
     foreach (j; 0 .. fit.observations)
     {
@@ -215,8 +275,15 @@ private RegressionStatus offDiagonal(M, X, R, T, F)(scope ref const M fit,
         if (!direct && !solveContrast(rt, row, tiny)) return RegressionStatus.numericalFailure;
         Summator!(F, Summation.kbn) sum;
         foreach (a, value; weights) sum.put(F(value) * row[a]);
-        squares.put(sum.sum);
+        const value = sum.sum;
+        if (!isFinite(value)) return RegressionStatus.numericalFailure;
+        squares.put(value);
+        static if (recover) dot.put(value, 0, 1, errors[j]);
     }
+    // From H e = 0, recover the residual before the score divides it
+    // by a tiny complement. The ordinary residual may contain only
+    // absolute rounding error from applying the reflectors.
+    static if (recover) residual = -dot.scaledValue(1, exponent) / h;
     root = squares.norm / sqrt(h);
     if (!(root <= 1)) return RegressionStatus.numericalFailure;
     return RegressionStatus.success;
@@ -231,9 +298,22 @@ package(mir.stat.regression) bool tinyPivot(R)(scope R rt, size_t r)
     return false;
 }
 
+// Consume each solved row R' u = z before reusing the vector. The score
+// sink requests a power-of-two lift for both solves. Leverage still uses
+// unscaled coordinates. Even unadjusted scores may need leverage for
+// single-direction recovery or one residual degree of freedom.
+package(mir.stat.regression) RegressionStatus visitScores(bool complement, M, X, T, Sink, Args...)(
+    scope ref const M fit, scope ref X input, scope T[] scratch,
+    scope ref Sink sink, scope ref Args args)
+{
+    auto row = scratch[0 .. fit.rank];
+    return visitLeverage!(true, complement)(fit, input, T[].init, scratch, sink, row, args);
+}
+
 // Forward any recovery inputs by scoped reference. This keeps the
 // traversal independent of their types and avoids copying owning views.
-package(mir.stat.regression) RegressionStatus visitLeverage(M, X, T, Sink, Args...)(
+package(mir.stat.regression) RegressionStatus visitLeverage(bool scores = false,
+    bool complement = true, M, X, T, Sink, Args...)(
     scope ref const M fit, scope ref X input, scope T[] accumulator,
     scope T[] scratch, scope ref Sink sink, scope ref Args args)
 {
@@ -249,24 +329,47 @@ package(mir.stat.regression) RegressionStatus visitLeverage(M, X, T, Sink, Args.
         const tolerance = r == 1 ? F(0) : uncertainty!T(rt, r);
         auto u = scratch[0 .. r];
         const tiny = tinyPivot(rt, r);
+        static if (scores)
+        {
+            import std.math: ldexp;
+            const factor = ldexp(T(1), sink.lift);
+            const inverse = T(1) / factor;
+        }
         foreach (i; 0 .. n)
         {
             auto status = readRow(fit, input, i, u);
             if (status != RegressionStatus.success) return status;
+            static if (scores) u[] *= factor;
             if (!r || r == n || (fit.hasIntercept && r == 1))
             {
+                static if (scores)
+                    if (!solveContrast(rt, u, tiny)) return RegressionStatus.numericalFailure;
                 const value = F(r) / n;
                 status = sink.put(i, cast(T) value, sqrt(1 - value), sqrt(value), args);
                 if (status != RegressionStatus.success) return status;
                 continue;
             }
             if (!solveContrast(rt, u, tiny)) return RegressionStatus.numericalFailure;
+            static if (!complement)
+                if (r != 1 && fit.residualDegreesOfFreedom != 1)
+                {
+                    status = sink.put(i, T.nan, F.nan, F.nan, args);
+                    if (status != RegressionStatus.success) return status;
+                    continue;
+                }
             Summator!(F, Summation.kbn) sum;
-            foreach (v; u) sum.put(F(v) * v);
+            foreach (v; u)
+            {
+                static if (scores) const coordinate = F(v) * inverse;
+                else const coordinate = F(v);
+                sum.put(coordinate * coordinate);
+            }
             const h = sum.sum;
             if (h < T.min_normal)
             {
-                status = smallRow(sink, i, u, args);
+                static if (scores)
+                    status = sink.put(i, cast(T) h, F(1), sqrt(h), args);
+                else status = smallRow(sink, i, u, args);
                 if (status != RegressionStatus.success) return status;
                 continue;
             }
@@ -282,8 +385,29 @@ package(mir.stat.regression) RegressionStatus visitLeverage(M, X, T, Sink, Args.
                     if (status != RegressionStatus.success) return status;
                     continue;
                 }
-                status = offDiagonal(fit, input, i, rt, u, scratch[r .. 2*r], tiny, h, root);
+                enum recover = scores && __traits(hasMember, Sink, "putScaled");
+                F residual;
+                int exponent;
+                static if (scores) u[] *= inverse;
+                status = offDiagonal!recover(fit, input, i, rt, u, scratch[r .. 2*r], tiny,
+                    h, root, residual, exponent);
                 if (status != RegressionStatus.success) return status;
+                // offDiagonal can reuse u when its first solve succeeds.
+                static if (scores)
+                {
+                    status = readRow(fit, input, i, u);
+                    if (status != RegressionStatus.success) return status;
+                    u[] *= factor;
+                    if (!solveContrast(rt, u, tiny)) return RegressionStatus.numericalFailure;
+                    static if (recover)
+                        if (root > tolerance)
+                        {
+                            const value = cast(T)(1 - root*root);
+                            status = sink.putScaled(i, value, root, sqrt(F(value)), residual, exponent, args);
+                            if (status != RegressionStatus.success) return status;
+                            continue;
+                        }
+                }
             }
             status = emit!T(sink, i, tolerance, h, root, args);
             if (status != RegressionStatus.success) return status;
@@ -390,4 +514,95 @@ version(mir_stat_test_regression)
         assert(visitLeverage(fit, input, buffer[], work[], b) == S.numericalFailure);
         assert(a.calls == 2 && b.calls == 2);
     }
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    struct Rows
+    {
+        enum lift = 0;
+        size_t count;
+        RegressionStatus put(size_t i, double h, double root, double weight, scope ref double[] row)
+        {
+            double norm = 0;
+            foreach (v; row) norm += v*v;
+            if (h == h) assert(fabs(norm - h) < 16 * double.epsilon);
+            assert(count++ == i);
+            return RegressionStatus.success;
+        }
+    }
+    double[4] x = [1, 0, 0, 0], y = [2, 5, 7, 8], work;
+    auto input = x[].sliced;
+    foreach (constant; [false, true])
+    {
+        if (constant) x[] = 1;
+        auto fit = ols(input, y[]);
+        static foreach (complement; [true, false])
+        {{
+            Rows sink;
+            assert(visitScores!complement(fit, input, work[], sink) == RegressionStatus.success);
+            assert(sink.count == x.length);
+        }}
+    }
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import std.math: ldexp, isNaN;
+    import std.meta: AliasSeq;
+
+    // The two surviving response products cancel exactly, so deleting
+    // the dominant row gives slope zero and deleted residual one.
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        const d = ldexp(T(1), -T.mant_dig - 2);
+        T[3] x = [1, d, d], y = [1, 1, -1];
+        auto full = ols!(Intercept.exclude, OlsStorage.comprehensive)(x[], y[]);
+        auto fit = ols!(Intercept.exclude)(x[], y[]);
+        alias C = CovarianceEstimator;
+        const tol = 32 * T.epsilon;
+        assert(fabs(full.deletedResiduals[0] - 1) < tol);
+        assert(fabs(full.deletedResiduals(x[])[0] - 1) < tol);
+        assert(fabs(fit.olsInfluence(x[], y[]).deletedResiduals[0] - 1) < tol);
+        assert(fabs(full.standardErrors!(C.hc3)[0] - 1) < tol);
+        assert(fabs(full.covarianceMatrix!(C.hc3)(x[])[0, 0] - 1) < tol);
+        assert(fabs(full.tStatistics!(C.hc3)[0] - 1) < tol);
+        assert(isNaN(fit.deletedResiduals(x[])[0]));
+        assert(isNaN(fit.olsInfluence(x[]).press));
+        assert(isNaN(fit.standardErrors!(C.hc3)(x[])[0]));
+        assert(isNaN(fit.covarianceMatrix!(C.hc2)(x[])[0, 0]));
+        assert(fabs(fit.standardErrors!(C.hc0)(x[])[0] / d - sqrt(T(2))) < tol);
+        x[] = [d, 1, d];
+        auto permuted = ols!(Intercept.exclude, OlsStorage.comprehensive)(x[], y[]);
+        assert(fabs(permuted.deletedResiduals[1] - 1) < tol);
+        assert(fabs(permuted.standardErrors!(C.hc3)[0] - 1) < tol);
+        // With a response only on the dominant observation, both other
+        // errors are -d to working precision, even in the first row.
+        T[3] spike = [0, 1, 0];
+        foreach (n; 2 .. 4)
+        {
+            auto model = ols!(Intercept.exclude)(x[0 .. n], spike[0 .. n]);
+            auto kept = ols!(Intercept.exclude, OlsStorage.comprehensive)(x[0 .. n], spike[0 .. n]);
+            auto compact = ols!(Intercept.exclude, OlsStorage.compact)(x[0 .. n], spike[0 .. n]);
+            assert(fabs(model.residuals[0] / d + 1) < tol);
+            assert(fabs(model.fittedValues[0] / d - 1) < tol);
+            assert(fabs(compact.residualSumOfSquares / (d*d) - (n-1)) < tol);
+            assert(fabs(model.standardErrors!(C.hc3)(x[0 .. n])[0] - 1) < tol);
+            assert(fabs(kept.standardErrors!(C.hc3)[0] - 1) < tol);
+            assert(fabs(kept.deletedResiduals[1] - 1) < tol);
+        }
+        // HC0 does not divide by the unresolved complement. Keep its
+        // orthogonality correction instead of using the stored residual.
+        x[0] = x[2] = T.epsilon / 2;
+        auto plain = ols!(Intercept.exclude)(x[], y[]);
+        assert(fabs(plain.standardErrors!(C.hc0)(x[])[0] / x[0] - sqrt(T(2))) < tol);
+        // The complement itself can be smaller than the output range.
+        x[0] = x[2] = ldexp(T(1), T.min_exp * 3 / 4);
+        auto extreme = ols!(Intercept.exclude, OlsStorage.comprehensive)(x[], y[]);
+        assert(fabs(extreme.standardErrors!(C.hc3)[0] - 1) < tol);
+    }}
 }
