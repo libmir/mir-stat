@@ -21,16 +21,64 @@ private template Wide(T)
     else alias Wide = T;
 }
 
+// For normal products, their combined rounding error is bounded to
+// first order by unit roundoff times the sum of their magnitudes.
+// Allow a factor of 16 in that bound. Recompute with both parts of
+// each product if cancellation or the exponent range requires it.
+private F projection(F, T)(scope const(T)[] row, scope const(T)[] direction, out int exponent)
+{
+    import mir.math.sum: Summator, Summation;
+    import mir.stat.regression.internal.fit: PredictionSum;
+    Summator!(F, Summation.kbn) sum;
+    F magnitude = 0;
+    foreach (i, v; row)
+    {
+        const term = F(v) * direction[i];
+        if (fabs(term) < F.min_normal && v && direction[i]) break;
+        magnitude += fabs(term);
+        // Leave room for a correction that can exceed the rounded
+        // magnitude when a sequence of small terms follows a large one.
+        if (magnitude > F.max / 2) break;
+        sum.put(term);
+        if (i+1 == row.length && magnitude / 16 <= fabs(sum.sum))
+            return sum.sum;
+    }
+    PredictionSum!(F, true) dot;
+    foreach (i, v; row) dot.putProduct(v, direction[i]);
+    return dot.scaledValue(1, exponent);
+}
+
+version(mir_stat_test) version = mir_stat_test_regression;
+version(mir_stat_test_blas) version = mir_stat_test_regression;
+
+version(mir_stat_test_regression)
+@safe pure nothrow @nogc unittest
+{
+    double[2] x = [0x1p800, 0x1p800], y = [0x1p400, 0x1p400];
+    int e;
+    const large = projection!double(x[], y[], e);
+    assert(restoreScale(large, e - 1201) == 1);
+    x[] = 0x1p-800;
+    y[] = 0x1p-400;
+    const small = projection!double(x[], y[], e);
+    assert(restoreScale(small, e + 1199) == 1);
+
+    double[4] terms = [double.max, 0x1p969, 0x1p969, 0x1p969], ones = 1;
+    const corrected = projection!double(terms[], ones[], e);
+    assert(restoreScale(corrected, e - 1024) == 1);
+}
+
 // One accumulator per requested entry. Store the sum in the output and
 // its correction and binary exponent in scratch of the same element type.
 // Integral exponents in this range are exact even in float workspace.
-private struct Scores(C method, bool matrix, T)
+private struct Scores(C method, bool matrix, T, bool combination = false)
 {
     alias F = Wide!T;
     const(T)[] residuals;
     T[] sums, corrections, powers, shifts;
     bool guarded, unavailable, lost;
     int lift;
+    static if (combination) const(T)[] direction;
 
     @disable this(this);
 
@@ -65,14 +113,6 @@ private struct Scores(C method, bool matrix, T)
     S putScaled(M)(size_t i, T h, F root, F weight, F e, int exponent,
         scope ref T[] row, scope ref const M fit)
     {
-        import mir.ndslice.slice: sliced;
-        import mir.ndslice.topology: universal;
-        import mir.ndslice.dynamic: transposed;
-        import mir.stat.internal.linearAlgebra.qr: scaledBackSubstitution;
-        import mir.stat.internal.linearAlgebra.triangular: triangularVectorInPlace;
-        import mir.stat.internal.linearAlgebra.types: TrianglePolicy;
-        import mir.stat.regression.internal.fit: PredictionSum;
-
         static if (method == C.hc2 || method == C.hc3)
             if (!root) unavailable = true;
         if (unavailable) return S.success;
@@ -97,6 +137,29 @@ private struct Scores(C method, bool matrix, T)
             static if (method == C.hc2) { w /= f; exponent -= rootShift; }
             else { w /= f*f; exponent -= 2*rootShift; }
         }
+
+        static if (combination)
+        {
+            // (R^-T d)' (R^-T z) projects the score directly, avoiding
+            // a second solve per observation and a covariance matrix.
+            int p, q;
+            const value = projection!F(row, direction, p);
+            const score = w * frexp(value, q);
+            add(0, score*score, 2*(exponent+p+q));
+            return S.success;
+        }
+        else return coefficients(row, fit, w, exponent);
+    }
+
+    private S coefficients(M)(scope ref T[] row, scope ref const M fit, F w, int exponent)
+    {
+        import mir.ndslice.slice: sliced;
+        import mir.ndslice.topology: universal;
+        import mir.ndslice.dynamic: transposed;
+        import mir.stat.internal.linearAlgebra.qr: scaledBackSubstitution;
+        import mir.stat.internal.linearAlgebra.triangular: triangularVectorInPlace;
+        import mir.stat.internal.linearAlgebra.types: TrianglePolicy;
+        import mir.stat.regression.internal.fit: PredictionSum;
 
         // u = R^-T z is already available. R^-1 u is the sensitivity
         // to this response in the scaled and pivoted coefficient basis.
@@ -180,6 +243,67 @@ private struct Scores(C method, bool matrix, T)
     }
 }
 
+private S accumulate(C method, bool matrix, T, bool combination, M, X)(
+    scope ref const M fit, scope ref X input, scope T[] scratch,
+    scope ref Scores!(method, matrix, T, combination) sink)
+{
+    import mir.stat.regression.internal.diagnostics: visitScores;
+    enum complement = method == C.hc2 || method == C.hc3;
+    alias F = Wide!T;
+    const df = fit.residualDegreesOfFreedom;
+    // Even a subnormal design coordinate can make an ordinary score
+    // after multiplication by a large residual. The two triangular solves
+    // can together divide it by O(n). Guard the upper solve if the
+    // reciprocal of a pivot approaches the remaining exponent range.
+    int bits;
+    frexp(F(fit.observations), bits);
+    sink.lift = T.mant_dig + bits + 2;
+    static if (!combination)
+    {
+        const threshold = restoreScale(T.min_normal, sink.lift + 4);
+        auto rt = lower(fit);
+        foreach (j; 0 .. fit.rank)
+            if (fabs(rt[j, j]) < threshold) sink.guarded = true;
+    }
+    auto status = visitScores!complement(fit, input, scratch, sink, fit);
+    if (status != S.success || sink.unavailable) return status;
+    // With several residual directions the norm alone cannot recover
+    // individual weights lost on conversion back to response units.
+    if (df > 1 && (sink.lost || fit.state.roundedResidual == size_t.max))
+        return S.numericalFailure;
+    // Also guard against loss within the orthogonal transformation.
+    const norm = fit.state.residual;
+    if (df > 1 && norm.fraction && norm.exponent < T.min_exp + 4 * int(size_t.sizeof))
+    {
+        import mir.stat.internal.linearAlgebra.norms: ScaledSquares;
+        ScaledSquares!(F, true) observed;
+        foreach (v; sink.residuals) observed.put(restoreScale(F(v), -norm.exponent));
+        if (fabs(observed.norm / norm.fraction - 1) > sqrt(T.epsilon))
+            return S.numericalFailure;
+    }
+    return S.success;
+}
+
+// The direction occupies the first rank entries, followed by two
+// rank vectors for the shared traversal. A scalar needs one accumulator.
+package(mir.stat.regression) S hcCombination(C method, M, X, T, F)(
+    scope ref const M fit, scope ref X input, scope T[] work, int weightShift,
+    out F se, out int shift)
+{
+    const r = fit.rank;
+    T[3] parts = 0;
+    auto sink = Scores!(method, false, T, true)(fit.residuals.lightScope.field,
+        parts[0 .. 1], parts[1 .. 2], parts[2 .. 3], null);
+    sink.direction = work[0 .. r];
+    auto status = accumulate(fit, input, work[r .. 3*r], sink);
+    if (status != S.success || sink.unavailable) return status;
+    static if (method == C.hc1) const factor = F(fit.observations) / fit.residualDegreesOfFreedom;
+    else enum F factor = 1;
+    se = sqrt((F(parts[0]) + parts[1]) * factor);
+    shift = weightShift + cast(int) parts[2] / 2;
+    return S.success;
+}
+
 // Two rank vectors for the design traversal, one for score exponents,
 // plus two vectors per accumulated row unless the report supplies them.
 package(mir.stat.regression) size_t hcScratch(Measure what)(size_t k, size_t rank)
@@ -191,10 +315,8 @@ package(mir.stat.regression) size_t hcScratch(Measure what)(size_t k, size_t ran
 package(mir.stat.regression) S hcInto(C method, Measure what, M, X, T)(
     scope ref const M fit, scope ref X input, scope T[] result, scope T[] work, real level = 0)
 {
-    import mir.stat.regression.internal.diagnostics: visitScores;
     static assert(method != C.classical);
     enum matrix = what == Measure.covariance;
-    enum complement = method == C.hc2 || method == C.hc3;
     alias F = Wide!T;
     const k = fit.coefficientCount;
     const r = fit.rank;
@@ -221,37 +343,12 @@ package(mir.stat.regression) S hcInto(C method, Measure what, M, X, T)(
     powers[] = 0;
     auto sink = Scores!(method, matrix, T)(fit.residuals.lightScope.field,
         sums, correction, powers, shifts, false, !df || !r);
-    // Even a subnormal design coordinate can make an ordinary score
-    // after multiplication by a large residual. The two triangular solves
-    // can together divide it by O(n). Guard the upper solve if the
-    // reciprocal of a pivot approaches the remaining exponent range.
-    int bits;
-    frexp(F(fit.observations), bits);
-    sink.lift = T.mant_dig + bits + 2;
-    const threshold = restoreScale(T.min_normal, sink.lift + 4);
-    auto rt = lower(fit);
-    foreach (j; 0 .. r)
-        if (fabs(rt[j, j]) < threshold) sink.guarded = true;
-    auto status = visitScores!complement(fit, input, scratch[r .. $], sink, fit);
+    auto status = accumulate(fit, input, scratch[r .. $], sink);
     if (status != S.success) return status;
     if (sink.unavailable)
     {
         result[] = T.nan;
         return S.success;
-    }
-    // With several residual directions the norm alone cannot recover
-    // individual weights lost on conversion back to response units.
-    if (df > 1 && (sink.lost || fit.state.roundedResidual == size_t.max))
-        return S.numericalFailure;
-    // Also guard against loss within the orthogonal transformation.
-    const norm = fit.state.residual;
-    if (df > 1 && norm.fraction && norm.exponent < T.min_exp + 4 * int(size_t.sizeof))
-    {
-        import mir.stat.internal.linearAlgebra.norms: ScaledSquares;
-        ScaledSquares!(F, true) observed;
-        foreach (v; sink.residuals) observed.put(restoreScale(F(v), -norm.exponent));
-        if (fabs(observed.norm / norm.fraction - 1) > sqrt(T.epsilon))
-            return S.numericalFailure;
     }
     static if (method == C.hc1) const factor = F(fit.observations) / df;
     else enum F factor = 1;
@@ -293,9 +390,6 @@ package(mir.stat.regression) S hcInto(C method, Measure what, M, X, T)(
     }
     return S.success;
 }
-
-version(mir_stat_test) version = mir_stat_test_regression;
-version(mir_stat_test_blas) version = mir_stat_test_regression;
 
 version(mir_stat_test_regression)
 @safe pure unittest

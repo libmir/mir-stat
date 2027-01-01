@@ -49,7 +49,7 @@ else
     enum invalidPredictorNames = RegressionStatus(Code.invalidPredictorNames);
     /// Summary precision must be between 1 and 36 significant digits.
     enum invalidPrecision = RegressionStatus(Code.invalidPrecision);
-    /// A predictor or response is NaN or infinite.
+    /// A regression input, including a weight or null value, is NaN or infinite.
     enum nonfiniteInput = RegressionStatus(Code.nonfiniteInput);
     /// The numerical rank is smaller than the number of coefficients.
     enum rankDeficient = RegressionStatus(Code.rankDeficient);

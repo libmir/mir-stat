@@ -103,7 +103,7 @@ enum CovarianceEstimator
 
 private alias C = CovarianceEstimator;
 
-private enum available(C method, M) = isFit!M && (method == C.classical ||
+package(mir.stat.regression) enum available(C method, M) = isFit!M && (method == C.classical ||
     (method >= C.hc0 && method <= C.hc3 && M.storage != OlsStorage.compact));
 
 package(mir.stat.regression) enum accepts(C method, M, X) = available!(method, M) &&
@@ -1482,18 +1482,23 @@ version(mir_stat_test_regression)
             assert(fabs(future[i, 1] - expected) < 512 * T.epsilon && isNaN(future[i, 2]));
         }
 
-        // Fail before publishing results if the common scale or the
-        // triangular solve would lose bits in a tiny coordinate.
+        // A point needs no common scale or triangular solve. Intervals
+        // still fail atomically if the leverage solve loses a coordinate.
         T[3] output = 42;
-        T[9] scratch;
+        T[6] bounds = 42;
+        T[12] scratch;
         foreach (unit; [T(1.5), T(2)])
         {
             x[4] = x[7] = unit;
             if (unit == 2) data[4] = data[7] = T.min_normal * T.epsilon;
             auto scaled = ols!(Intercept.exclude)(train, response[]);
             auto status = scaled.tryPredictWithWorkspace(input, output[], scratch[]);
+            assert(status == RegressionStatus.success);
+            assert(fabs(output[0] - 1/unit) <= T.epsilon && isNaN(output[2]));
+            assert(output[1] == data[4]/unit);
+            status = scaled.tryMeanConfidenceIntervalsWithWorkspace(input, bounds[], scratch[], 0.5);
             assert(status == RegressionStatus.numericalFailure);
-            foreach (v; output) assert(v == 42);
+            foreach (v; bounds) assert(v == 42);
         }
     }}
 }

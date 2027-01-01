@@ -180,7 +180,7 @@ and per-round CSV output follow the existing scheduler.
 | Function | Algorithms |
 | --- | --- |
 | `qr` | `copy`, `unpivoted`, `pivoted`, `into`, `gc`, `fixedFirst` |
-| `ols` | `copy`, `workspace`, `gc`, `rc`, `custom`, `compact`, `standard`, `comprehensive`, `fitWorkspace`, `predict`, `standardErrors`, `covarianceMatrix`, `predictionIntervals`, `summary`, `individual`, `formatSummary`, `aliasedFit`, `aliasedPredict`, `leverage`, `reflectorLeverage`, `diagnostics`, `diagnosticsGC`, `separateDiagnostics`, `press`, `influence`, `influenceGC`, `separateInfluence`, `influenceQR`, `recovery`, `recoveryQR`, `hc3Errors`, `hc3Covariance`, `hc3CovarianceGC`, `hc3CovarianceStored`, `hc3Summary`, `hc3Individual`, `hc3SummaryGC`, `hc3SummaryStored` |
+| `ols` | `copy`, `workspace`, `gc`, `rc`, `custom`, `compact`, `standard`, `comprehensive`, `fitWorkspace`, `predict`, `standardErrors`, `covarianceMatrix`, `predictionIntervals`, `summary`, `individual`, `formatSummary`, `aliasedFit`, `aliasedPredict`, `leverage`, `reflectorLeverage`, `diagnostics`, `diagnosticsGC`, `separateDiagnostics`, `press`, `influence`, `influenceGC`, `separateInfluence`, `influenceQR`, `recovery`, `recoveryQR`, `hc3Errors`, `hc3Covariance`, `hc3CovarianceGC`, `hc3CovarianceStored`, `hc3Summary`, `hc3Individual`, `hc3SummaryGC`, `hc3SummaryStored`, `linearCombination`, `linearCombinationGC`, `linearCombinationMatrix`, `hc0Combination`, `hc3Combination`, `hc3CombinationMatrix`, `hc3CombinationStored` |
 | `triangularLeft` | `dense`, `triangular`, `packed` |
 | `triangularRight` | `dense`, `triangular`, `packed` |
 | `quadratic` | `composed`, `general`, `symmetric`, `singleTriangle`, `generalFast`, `symmetricFast`, `packedSymmetric`, `packedFast` |
@@ -485,6 +485,16 @@ calculations. Both use caller buffers and the original training design.
 `hc3SummaryGC` includes allocation and `hc3SummaryStored` uses caller buffers
 with the retained design. Each checks all four rows against separately
 computed coefficient results outside the timer.
+
+For one weighted sum of coefficients, compare `linearCombination` and
+`hc3Combination` with `linearCombinationMatrix` and `hc3CombinationMatrix`.
+The matrix cases compute the full covariance and evaluate the quadratic
+form in the timed region. The direct cases return the variance from a
+single direction. All four reuse caller scratch. `linearCombinationGC`
+includes scratch allocation, `hc0Combination` omits leverage adjustments
+and `hc3CombinationStored` reads the comprehensive fit's retained design.
+Each variance is checked against the corresponding quadratic form
+outside timing.
 
 Training diagnostics keep the first noisy sample and its original layout
 outside timing. Compare `leverage` on a standard fit with the original
