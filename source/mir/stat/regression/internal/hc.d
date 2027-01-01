@@ -29,7 +29,8 @@ private struct Scores(C method, bool matrix, T)
     alias F = Wide!T;
     const(T)[] residuals;
     T[] sums, corrections, powers, shifts;
-    bool tiny, unavailable, lost;
+    bool guarded, unavailable, lost;
+    int lift;
 
     @disable this(this);
 
@@ -88,7 +89,7 @@ private struct Scores(C method, bool matrix, T)
         if (!isFinite(e)) return S.numericalFailure;
         int a;
         F w = frexp(e, a);
-        exponent += a;
+        exponent += a - lift;
         static if (method == C.hc2 || method == C.hc3)
         {
             int rootShift;
@@ -101,9 +102,22 @@ private struct Scores(C method, bool matrix, T)
         // to this response in the scaled and pivoted coefficient basis.
         const r = row.length;
         auto upper = lower(fit)[0 .. r, 0 .. r].universal.transposed;
-        if (tiny)
+        if (guarded)
         {
-            if (!scaledBackSubstitution(upper, row.sliced)) return S.numericalFailure;
+            // A small pivot may affect only a subset of rows. Try the
+            // lifted solve first and retry without the lift if necessary.
+            // The exponent buffer is unused until the solve succeeds.
+            shifts[] = row[];
+            if (!scaledBackSubstitution(upper, row.sliced))
+            {
+                foreach (j, v; shifts)
+                {
+                    row[j] = restoreScale(v, -lift);
+                    if (restoreScale(row[j], lift) != v) return S.numericalFailure;
+                }
+                if (!scaledBackSubstitution(upper, row.sliced)) return S.numericalFailure;
+                exponent += lift;
+            }
         }
         else triangularVectorInPlace!(true, TrianglePolicy.upper)(upper, row.sliced);
 
@@ -176,7 +190,7 @@ package(mir.stat.regression) size_t hcScratch(Measure what)(size_t k, size_t ran
 package(mir.stat.regression) S hcInto(C method, Measure what, M, X, T)(
     scope ref const M fit, scope ref X input, scope T[] result, scope T[] work, real level = 0)
 {
-    import mir.stat.regression.internal.diagnostics: tinyPivot, visitScores;
+    import mir.stat.regression.internal.diagnostics: visitScores;
     static assert(method != C.classical);
     enum matrix = what == Measure.covariance;
     enum complement = method == C.hc2 || method == C.hc3;
@@ -193,7 +207,18 @@ package(mir.stat.regression) S hcInto(C method, Measure what, M, X, T)(
     correction[] = 0;
     powers[] = 0;
     auto sink = Scores!(method, matrix, T)(fit.residuals.lightScope.field,
-        sums, correction, powers, shifts, tinyPivot(lower(fit), r), !df || !r);
+        sums, correction, powers, shifts, false, !df || !r);
+    // Even a subnormal design coordinate can make an ordinary score
+    // after multiplication by a large residual. The two triangular solves
+    // can together divide it by O(n). Guard the upper solve if the
+    // reciprocal of a pivot approaches the remaining exponent range.
+    int bits;
+    frexp(F(fit.observations), bits);
+    sink.lift = T.mant_dig + bits + 2;
+    const threshold = restoreScale(T.min_normal, sink.lift + 4);
+    auto rt = lower(fit);
+    foreach (j; 0 .. r)
+        if (fabs(rt[j, j]) < threshold) sink.guarded = true;
     auto status = visitScores!complement(fit, input, work[2*m+r .. $], sink, fit);
     if (status != S.success) return status;
     if (sink.unavailable)
@@ -386,4 +411,44 @@ version(mir_stat_test_regression)
     double[3] a = [d, 1, 0], b = [d, 0, d];
     auto near = ols!(Intercept.exclude)(a[], b[]);
     assert(fabs(near.standardErrors!(C.hc3)(a[])[0] - 1) < 8 * double.epsilon);
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import std.math: ldexp;
+    import std.meta: AliasSeq;
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        // R has magnitude 2. The second division would round d/4 to
+        // zero before its multiplication by the response.
+        const d = ldexp(T(1), T.min_exp - T.mant_dig + 1);
+        const s = ldexp(T(1), T.max_exp - 2);
+        T[7] x = [0, 1, 1, 1, 1, d, d], y = [0, 0, 0, 0, 0, s, -s];
+        auto fit = ols!(Intercept.exclude)(x[], y[]);
+        const se = sqrt(T(2)) * (s*d) / 4;
+        auto actual = fit.standardErrors!(C.hc0)(x[]);
+        auto cov = fit.covarianceMatrix!(C.hc3)(x[]);
+        assert(fabs(actual[0] / se - 1) < 8*T.epsilon);
+        assert(fabs(cov[0, 0] / (se*se) - 1) < 8*T.epsilon);
+    }}
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    import std.math: ldexp;
+    // A tiny independent pivot needs overflow headroom on some rows.
+    // It must not defeat the lift on the first predictor's rows.
+    const d = ldexp(1.0, -1073), s = 0x1p1022, z = 0x1p-1000;
+    double[30] x = [0,1,1,1,1,d,d,0,0,0, 0,0,0,0,0,0,0,1,0,0, 0,0,0,0,0,0,0,1,z,z];
+    double[10] y = [0,0,0,0,0,s,-s,0,1,-1];
+    auto design = x[].sliced(3, 10);
+    auto fit = ols!(Intercept.exclude)(design, y[], 0);
+    auto se = fit.standardErrors!(C.hc0)(design);
+    assert(fabs(se[0] / (s*d) - sqrt(0.125)) < 8*double.epsilon);
+    assert(fabs(se[1] * z - sqrt(0.5)) < 8*double.epsilon);
 }

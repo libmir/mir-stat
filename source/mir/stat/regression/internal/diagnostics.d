@@ -244,9 +244,10 @@ package(mir.stat.regression) bool tinyPivot(R)(scope R rt, size_t r)
     return false;
 }
 
-// Consume each solved row R' u = z before reusing the vector. A sink
-// that only needs scores can omit leverage except for the single-direction
-// recovery of a residual that rounded to zero.
+// Consume each solved row R' u = z before reusing the vector. The score
+// sink requests a power-of-two lift for both solves. Leverage still uses
+// unscaled coordinates. Even unadjusted scores may need leverage for
+// single-direction recovery or one residual degree of freedom.
 package(mir.stat.regression) RegressionStatus visitScores(bool complement, M, X, T, Sink, Args...)(
     scope ref const M fit, scope ref X input, scope T[] scratch,
     scope ref Sink sink, scope ref Args args)
@@ -274,10 +275,17 @@ package(mir.stat.regression) RegressionStatus visitLeverage(bool scores = false,
         const tolerance = r == 1 ? F(0) : uncertainty!T(rt, r);
         auto u = scratch[0 .. r];
         const tiny = tinyPivot(rt, r);
+        static if (scores)
+        {
+            import std.math: ldexp;
+            const factor = ldexp(T(1), sink.lift);
+            const inverse = T(1) / factor;
+        }
         foreach (i; 0 .. n)
         {
             auto status = readRow(fit, input, i, u);
             if (status != RegressionStatus.success) return status;
+            static if (scores) u[] *= factor;
             if (!r || r == n || (fit.hasIntercept && r == 1))
             {
                 static if (scores)
@@ -296,11 +304,18 @@ package(mir.stat.regression) RegressionStatus visitLeverage(bool scores = false,
                     continue;
                 }
             Summator!(F, Summation.kbn) sum;
-            foreach (v; u) sum.put(F(v) * v);
+            foreach (v; u)
+            {
+                static if (scores) const coordinate = F(v) * inverse;
+                else const coordinate = F(v);
+                sum.put(coordinate * coordinate);
+            }
             const h = sum.sum;
             if (h < T.min_normal)
             {
-                status = smallRow(sink, i, u, args);
+                static if (scores)
+                    status = sink.put(i, cast(T) h, F(1), sqrt(h), args);
+                else status = smallRow(sink, i, u, args);
                 if (status != RegressionStatus.success) return status;
                 continue;
             }
@@ -319,6 +334,7 @@ package(mir.stat.regression) RegressionStatus visitLeverage(bool scores = false,
                 enum recover = scores && __traits(hasMember, Sink, "putScaled");
                 F residual;
                 int exponent;
+                static if (scores) u[] *= inverse;
                 status = offDiagonal!recover(fit, input, i, rt, u, scratch[r .. 2*r], tiny,
                     h, root, residual, exponent);
                 if (status != RegressionStatus.success) return status;
@@ -327,6 +343,7 @@ package(mir.stat.regression) RegressionStatus visitLeverage(bool scores = false,
                 {
                     status = readRow(fit, input, i, u);
                     if (status != RegressionStatus.success) return status;
+                    u[] *= factor;
                     if (!solveContrast(rt, u, tiny)) return RegressionStatus.numericalFailure;
                     static if (recover)
                         if (root > tolerance)
@@ -451,6 +468,7 @@ version(mir_stat_test_regression)
     import mir.stat.regression;
     struct Rows
     {
+        enum lift = 0;
         size_t count;
         RegressionStatus put(size_t i, double h, double root, double weight, scope ref double[] row)
         {
