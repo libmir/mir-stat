@@ -605,7 +605,7 @@ private int binaryExponent(T)(T value)
 // Track small products along substitution paths and bound the sum of
 // absolute solution entries across the rows already solved. For multiple
 // RHS columns use the largest magnitude in each row.
-private bool needsScaledSolve(R, X)(scope R r, scope X x)
+package(mir.stat) bool needsScaledSolve(R, X)(scope R r, scope X x)
 {
     import std.algorithm.comparison: min, max;
     import std.math: fabs;

@@ -134,36 +134,82 @@ private bool affine(F)(F a0, F a1, F b0, F b1, F wa, F wb, F constant,
         - restoreScale(offset, r-common)) <= tolerance;
 }
 
-// Check dependencies involving a single active slope in original units,
-// before a large unrelated weight can mask a discrepancy in the solve.
-// With an intercept the first row of R contains the constant component.
-private bool consistentPairs(F, R, P, T)(scope R rt, scope P order, size_t rank,
-    scope const(T)[] data, scope const(T)[] weights, size_t first, size_t extrema)
+// R11 d = R12[:,j] expresses one omitted predictor in terms of the
+// active predictors. Test only the weights that enter this relation.
+// The separate R12' u test below still checks the complete QR equation.
+private bool consistentDependencies(F, R, P, T)(scope R rt, scope P order, size_t rank,
+    scope const(T)[] data, scope const(T)[] weights, size_t first, size_t extrema, scope T[] scratch)
 {
+    import mir.ndslice.dynamic: transposed;
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: universal;
+    import mir.stat.internal.linearAlgebra.qr: needsScaledSolve, scaledBackSubstitution;
+    import mir.stat.internal.linearAlgebra.triangular: triangularVectorInPlace;
+    import mir.stat.internal.linearAlgebra.types: TrianglePolicy;
+    import std.math: sqrt;
+
     const k = weights.length;
+    bool inRange;
+    if (first && rank > 2 && weights[0])
+    {
+        size_t j = 1;
+        for (; j < k; ++j)
+        {
+            const x = weights[j] / weights[0];
+            const b = extrema + 2*(j-1);
+            if (x < data[b] || x > data[b+1]) break;
+        }
+        inRange = j == k;
+    }
     const tolerance = T(16) * k * T.epsilon;
+    // Distinguish roundoff in a single coefficient from the larger
+    // allowance for an entire dot product. A small but resolved second
+    // slope invalidates the two-endpoint formula for a single slope.
+    const noise = 2 * sqrt(T(k)) * T.epsilon;
+    auto d = scratch[0 .. rank];
+    auto upper = rt[0 .. rank, 0 .. rank].universal.transposed;
     foreach (j; rank .. k)
     {
         const col = order[j];
-        T scale = 0;
-        foreach (b; first .. rank) scale = max(scale, fabs(rt[j,b]));
-        size_t end = rank;
-        while (end > first && fabs(rt[j, end-1]) <= tolerance * scale) --end;
-        if (end <= first) continue;
-        const i = end - 1, other = order[i];
-        const ratio = rt[j,i] / rt[i,i];
-        if (!isFinite(ratio) || !ratio) continue;
-        bool copy = true;
-        foreach (b; first .. end)
-            if (fabs(rt[j,b] - ratio * rt[i,b]) > tolerance * scale)
+        foreach (i; 0 .. rank) d[i] = rt[j,i];
+        // This supplementary check must not impose a narrower exponent
+        // range on a fit than the scaled contrast solve itself.
+        if (needsScaledSolve(upper, d.sliced))
+        {
+            if (!scaledBackSubstitution(upper, d.sliced)) continue;
+        }
+        else triangularVectorInPlace!(true, TrianglePolicy.upper)(upper, d.sliced);
+        size_t count, active;
+        bool weak;
+        foreach (i; first .. rank)
+        {
+            if (fabs(d[i]) <= noise)
             {
-                copy = false;
-                break;
+                // Below one unit roundoff a slope on a normalized
+                // predictor is indistinguishable from a zero term.
+                if (fabs(d[i]) >= T.epsilon/2 && weights[order[i]]) weak = true;
+                d[i] = 0;
             }
-        if (!copy) continue;
+            else { ++count; active = i; }
+        }
+        if (!count) continue;
+        if (count > 1)
+        {
+            scratch[rank] = -1;
+            if (!consistentSlopes!F(scratch[0 .. rank+1], order, col, data, weights, first, tolerance, noise))
+                return false;
+            continue;
+        }
+        const other = order[active];
+        const ratio = d[active];
         if (first)
         {
             const a = extrema + 2*(other-1), b = extrema + 2*(col-1);
+            // An unresolved slope may account for the entire weight at
+            // an endpoint of a near pair. In the training ranges, leave
+            // such rows to the complete QR equation. Still enforce exact
+            // copies, even when an unrelated weight is very large.
+            if (inRange && weak && (data[a] != data[b] || data[a+1] != data[b+1])) continue;
             const reverse = size_t(ratio < 0);
             const scalePower = power(data[3*k+other]) + power(data[3*k+col]);
             if (!affine!F(data[a], data[a+1], data[b+reverse], data[b+1-reverse],
@@ -174,6 +220,123 @@ private bool consistentPairs(F, R, P, T)(scope R rt, scope P order, size_t rank,
         if (!proportional(weights[col], weights[other], base, ratio, tolerance)) return false;
     }
     return true;
+}
+
+// integerScale bounds all arguments to fit in a signed long.
+// std.math.round is impure on DMD.
+private F nearest(F)(F v)
+{
+    return cast(long)(v + (v < 0 ? F(-0.5) : F(0.5)));
+}
+
+// With x3 = x1 + x2, a few ulps in either slope times a large origin
+// can obscure a unit offset. Look for a common denominator in scaled
+// units using continued fractions. Distinct fractions with denominators
+// at most q are separated by at least 1/(q*q). Stop when the QR allowance
+// could cover two such fractions, and propagate the uncertainty instead.
+private F integerScale(F, T)(scope const(T)[] slopes, F largest, T tolerance)
+{
+    import std.math: sqrt;
+    const limit = min(sqrt(F(0.5) / tolerance / largest), F(0x1p62) / largest);
+    if (limit < 1) return 0;
+    F scale = 1;
+    foreach (v; slopes)
+    {
+        // Find a multiple of the current common denominator that also
+        // represents this slope. The convergent denominators increase.
+        const ratio = fabs(F(v)) * scale;
+        F x = ratio, prev = 0, q = 1;
+        while (fabs(ratio*q - nearest(ratio*q)) > tolerance * ratio*q)
+        {
+            const fraction = x - cast(long) x;
+            if (!fraction || fraction * limit < scale) return 0;
+            x = 1 / fraction;
+            const next = cast(long) x * q + prev;
+            if (next * scale > limit) return 0;
+            prev = q;
+            q = next;
+        }
+        scale *= q;
+    }
+    return scale;
+}
+
+version(mir_stat_test_regression)
+@safe pure nothrow @nogc unittest
+{
+    const tolerance = 64*double.epsilon;
+    double[3] slopes = [-32.0/37, 1.0/6, -1];
+    assert(integerScale!double(slopes[], 1.0, tolerance) == 222);
+    slopes[1] = 0x1p-32;
+    assert(!integerScale!double(slopes[], 1.0, tolerance));
+    slopes[1] = 0x1p50;
+    assert(!integerScale!double(slopes[], slopes[1], tolerance));
+}
+
+// Include the omitted predictor with coefficient -1. Undo the shifts
+// separately from the weights, so even a large intercept weight cannot
+// mask a mismatch on slopes whose offsets cancel.
+private bool consistentSlopes(F, P, T)(scope T[] d, scope P order, size_t col,
+    scope const(T)[] data, scope const(T)[] weights, size_t first, T tolerance, T noise)
+{
+    import mir.math.sum: Summator, Summation;
+    const k = weights.length;
+    const constant = first ? weights[0] : T(0);
+    F largest = 1;
+    int peak = int.min;
+    F smallestOrigin = F.max, largestOrigin = 0;
+    foreach (i; first .. d.length)
+    {
+        if (!d[i]) continue;
+        const j = i+1 == d.length ? col : order[i];
+        largest = max(largest, fabs(F(d[i])));
+        const origin = fabs(F(data[2*k+j]) / data[3*k+j]);
+        smallestOrigin = min(smallestOrigin, origin);
+        largestOrigin = max(largestOrigin, origin);
+        if (weights[j]) peak = max(peak, power(weights[j]) - power(data[3*k+j]));
+    }
+    F offset = 0, uncertainty = 0;
+    if (constant)
+    {
+        // The original intercept of a dependency is d[0] minus the
+        // signed sum of scaled origins. Keep product errors through
+        // cancellation, then compare on the scale of the weights.
+        // Only use an integer relation when *every* contributing
+        // predictor is on a sufficiently coarse grid. An unshifted
+        // column can resolve small departures from integer slopes that
+        // become significant when multiplied by another column's origin.
+        F scale = smallestOrigin ? integerScale!F(d[first .. $], largest, tolerance) : 0;
+        if (smallestOrigin*T.epsilon/2 <= tolerance * largest * scale) scale = 0;
+        PredictionSum!(F, true) sum;
+        addProduct(sum, F(d[0]), scale ? scale : F(1), 0);
+        foreach (i; first .. d.length)
+        {
+            if (!d[i]) continue;
+            const j = i+1 == d.length ? col : order[i];
+            const origin = F(data[2*k+j]) / data[3*k+j];
+            addProduct(sum, -origin, scale ? nearest(F(d[i]) * scale) : F(d[i]), 0);
+        }
+        int exponent;
+        const fraction = sum.scaledValue(1, exponent);
+        offset = restoreScale(fraction, exponent) / (scale ? scale : F(1));
+        if (!isFinite(offset)) return true;
+        if (fabs(offset) <= tolerance * largest) offset = 0;
+        offset /= largest;
+        if (!scale) uncertainty = noise * largestOrigin;
+        if (uncertainty) peak = max(peak, power(constant) + power(uncertainty));
+        if (offset) peak = max(peak, power(constant) + power(offset));
+    }
+    if (peak == int.min) return true;
+    Summator!(F, Summation.kbn) sum;
+    if (offset) sum.put(restoreScale(F(constant), -peak) * offset);
+    foreach (i; first .. d.length)
+    {
+        if (!d[i]) continue;
+        const j = i+1 == d.length ? col : order[i];
+        sum.put((F(d[i]) / largest) * restoreScale(F(weights[j]), -peak-power(data[3*k+j])));
+    }
+    const allowance = uncertainty ? fabs(restoreScale(F(constant), -peak) * uncertainty) : 0;
+    return fabs(sum.sum) <= tolerance + allowance;
 }
 
 package(mir.stat.regression):
@@ -219,7 +382,8 @@ S prepareCombination(M, V, T, F)(scope ref const M fit, scope ref V weights,
     if (constant) addProduct(sum, F(fit.state.responseOrigin), constant, -power(fit.state.responseUnit));
     int peak = int.min, least = int.max;
     auto rt = lower(fit);
-    if (r < k && !consistentPairs!F(rt, order, r, data, row, fit.hasIntercept, fit.state.layout.extrema))
+    if (r < k && !consistentDependencies!F(rt, order, r, data, row, fit.hasIntercept,
+        fit.state.layout.extrema, u))
     {
         value.identified = false;
         return S.success;
@@ -379,4 +543,12 @@ version(mir_stat_test_regression)
     auto axes = ols!(Intercept.exclude)(x[0 .. 8].sliced(2,4), y[]);
     c[] = [double.max, 0x1p-1074,0,0];
     assert(prepareCombination(axes, c, work[], v) == S.numericalFailure);
+
+    // The dependency solve encounters a subnormal off-diagonal term
+    // even though the final weights and solution have ordinary scale.
+    x[] = [1,0,0,0, 0x1p-1070,1,0,0, 0x1p-1070,1,0,0];
+    auto copies = ols!(Intercept.exclude)(x[].sliced(3,4), y[]);
+    c[] = [0,1,1,0];
+    assert(copies.rank == 2);
+    assert(prepareCombination(copies, c, work[], v) == S.success && v.identified);
 }

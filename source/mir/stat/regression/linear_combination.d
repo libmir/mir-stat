@@ -9,6 +9,12 @@ With duplicate predictors the sum of their slopes can be estimable
 even when neither slope is individually identifiable.
 This differs from reporting coefficients for a pivot-selected subset.
 
+For a rank-deficient fit, the check uses the retained QR factors and
+up to one additional triangular solve per omitted predictor to separate
+the effects of unrelated weights. Classification is approximate near
+the limits of floating-point resolution. A dependency too small to
+distinguish from roundoff may be treated as zero, even at a training row.
+
 Non-estimable combinations return successfully with estimable == false
 and NaN statistics. A saturated fit can still estimate a combination,
 but has no residual degrees of freedom for inference. All-zero weights
@@ -694,6 +700,128 @@ version(mir_stat_test_regression)
         {
             assert(fit.value.design[0,0] == h);
             assert(fit.value.response[3] == 2);
+        }
+    }}
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    import std.math: fabs;
+    import std.meta: AliasSeq;
+
+    static foreach (T; AliasSeq!(float, double))
+    {{
+        // The restriction for c = a + b + t is wc = wa + wb + t*w0.
+        // These directions extrapolate far beyond the training range.
+        T[4] y = [1,2,3,5];
+        foreach (h; [T(0.0078125) / T.epsilon, T(0.25) / T.epsilon])
+        foreach (t; [T(0), T(1)])
+        foreach (i; 0 .. 3)
+        {
+            const j = (i+1)%3, k = (i+2)%3;
+            T[12] storage;
+            auto x = storage[].sliced(3,4);
+            foreach (q; 0 .. 4)
+            {
+                x[i,q] = h + q/2;
+                x[j,q] = h + q%2;
+                x[k,q] = x[i,q] + x[j,q] + t;
+            }
+            auto fit = ols!(OlsStorage.comprehensive)(x, y[]);
+            assert(fit.rank == 3);
+            T[4] w = [1,0,0,0];
+            w[i+1] = 1;
+            w[k+1] = t;
+            assert(!fit.linearCombination(w[]).estimable);
+            assert(!fit.linearCombination!(C.hc3)(w[]).estimable);
+            w[k+1] = t+1;
+            assert(fit.linearCombination(w[]).estimable);
+            assert(fit.linearCombination!(C.hc3)(w[]).estimable);
+            w[i+1] = 0;
+            assert(!fit.linearCombination(w[]).estimable);
+        }
+
+        // An unshifted difference can distinguish nearly equal slopes.
+        // For c = (1+d)*(a-h) - (b-h) the intercept is -d*h.
+        {
+            const h = T(0.0078125) / T.epsilon;
+            const d = 16*T.epsilon;
+            T[12] x = [h,h,h+1,h+1, h,h+1,h,h+1, 0,-1,1+d,d];
+            auto fit = ols(x[].sliced(3,4), y[]);
+            T[4] w = [1,0,0,-d*h];
+            assert(fit.rank == 3 && fit.linearCombination(w[]).estimable);
+            w[3] += 1;
+            assert(!fit.linearCombination(w[]).estimable);
+        }
+
+        T[6] a = [0,1,0,2,3,2], b = [0,0,1,1,4,3], response = [1,3,4,5,0,3];
+        T[24] storage;
+        auto x = storage[].sliced(4,6);
+        foreach (q; 0 .. 6)
+        {
+            x[0,q] = a[q];
+            x[1,q] = b[q];
+            x[2,q] = a[q] + b[q];
+            x[3,q] = (q+1) * (is(T == float) ? T(1e-6) : T(1e-20));
+        }
+        auto fit = ols!(OlsStorage.compact)(x, response[]);
+        assert(fit.rank == 4);
+        T[5] w = [0,1,0,0,1];
+        assert(!fit.linearCombination(w[]).estimable);
+        w[3] = 1;
+        assert(fit.linearCombination(w[]).estimable);
+        w[1] = 0;
+        assert(!fit.linearCombination(w[]).estimable);
+
+        auto noConstant = ols!(Intercept.exclude)(x, response[]);
+        assert(!noConstant.linearCombination(w[1 .. $]).estimable);
+        w[1] = 1;
+        assert(noConstant.linearCombination(w[1 .. $]).estimable);
+
+        // The scaled coordinates can all be in range even when the
+        // weights on duplicate predictors disagree.
+        foreach (m; [T(1), T(3)])
+        {
+            T[12] copies = [0,1,0,1, 0,m,0,m, 0,0,1,1];
+            auto duplicates = ols(copies[].sliced(3,4), y[]);
+            const big = T(4) / T.epsilon;
+            T[4] c = [big,1,0,0];
+            assert(!duplicates.linearCombination(c[]).estimable);
+            c[3] = big;
+            assert(!duplicates.linearCombination(c[]).estimable);
+            c[2] = m;
+            assert(duplicates.linearCombination(c[]).estimable);
+        }
+
+        // A weak second slope can determine the entire value at a=0.
+        a[] = [0,1,0,1,0,1];
+        b[] = [0,0,1,1,0,1];
+        response[] = [1,2,3,5,4,2];
+        foreach (delta; [T.epsilon, 64*T.epsilon])
+        {
+            foreach (q; 0 .. 6)
+            {
+                x[0,q] = a[q];
+                x[1,q] = b[q];
+                x[2,q] = a[q] + delta*b[q];
+            }
+            auto design = x[0 .. 3, 0 .. 6];
+            auto weak = ols(design, response[]);
+            T[4] row = [1,0,1,delta];
+            auto result = weak.linearCombination(row[]);
+            assert(weak.rank == 3 && result.estimable);
+            assert(fabs(result.estimate - weak.predict(design)[2]) < 16*T.epsilon);
+            row[3] = 1;
+            assert(!weak.linearCombination(row[]).estimable);
+            if (delta > T.epsilon)
+            {
+                // A zero intercept weight cannot use the training ranges.
+                row[] = [0,0,1,delta];
+                assert(weak.linearCombination(row[]).estimable);
+            }
         }
     }}
 }
