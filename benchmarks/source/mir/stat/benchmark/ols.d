@@ -57,7 +57,7 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
     typeof(olsCoefficients(x, y)) allocated;
     typeof(rcOlsCoefficients(x, y)) owned;
     const(double)[] estimates;
-    const sizes = enabled[8] || enabled[16] ? olsWorkspaceSize!double(p, n) : OlsWorkspaceSize.init;
+    const sizes = enabled[8] || enabled[16] ? olsWorkspaceSize!double(x, y) : OlsWorkspaceSize.init;
     auto retained = new double[sizes.result];
     auto fitWork = new double[sizes.work];
     auto pivots = new size_t[sizes.order];
@@ -73,7 +73,7 @@ package(mir.stat) Result[] measureOls(bool transpose)(size_t iterations, size_t 
     auto target = uninitSlice!double(deficient ? n : 0);
     typeof(trained) reduced;
     auto projected = new double[enabled[17] ? n : 0];
-    auto projectionWork = new double[enabled[17] ? n + 2*k : 0];
+    auto projectionWork = new double[enabled[17] ? n + k : 0];
     const(double)[] fittedResponse;
     size_t retainedRank;
     // Keep a separate noisy training response for the inference cases.

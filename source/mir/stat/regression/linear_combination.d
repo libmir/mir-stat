@@ -9,11 +9,13 @@ With duplicate predictors the sum of their slopes can be estimable
 even when neither slope is individually identifiable.
 This differs from reporting coefficients for a pivot-selected subset.
 
-For a rank-deficient fit, the check uses the retained QR factors and
-up to one additional triangular solve per omitted predictor to separate
-the effects of unrelated weights. Classification is approximate near
-the limits of floating-point resolution. A dependency too small to
-distinguish from roundoff may be treated as zero, even at a training row.
+The fit retains a dependency equation for each omitted predictor. Only
+participating weights enter the relative rounding allowance. Classification
+is approximate near the limits of floating-point resolution. A dependency
+too small to distinguish from roundoff may be treated as zero. After
+intentional rank truncation, prediction allows the training discrepancy,
+while combinations test the projected equation at the scale of the weights.
+Consequently a training row can yield a prediction but fail this test.
 
 Non-estimable combinations return successfully with estimable == false
 and NaN statistics. A saturated fit can still estimate a combination,
@@ -547,6 +549,71 @@ version(mir_stat_test_regression)
         assert(fit.linearCombinationWithWorkspace!method(c[], x[], work[]).variance == value.variance);
         static assert(!__traits(compiles, fit.linearCombination!method(c[])));
     }}
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    import std.math: isNaN;
+    import std.meta: AliasSeq;
+    static foreach (T; AliasSeq!(float, double, real))
+    {{
+        T[6] a = [0,1,0,2,3,2], b = [0,0,1,1,4,3], y = [1,3,4,5,0,3];
+        T[24] storage;
+        auto x = storage[].sliced(4,6);
+        foreach (q; 0 .. 6)
+        {
+            x[0,q] = a[q];
+            x[1,q] = 256*a[q] + b[q];
+            x[2,q] = x[0,q] + x[1,q];
+        }
+        // Rounding in the correlated pair used to reject the third row.
+        auto design = x[0 .. 3, 0 .. 6];
+        auto fit = ols!(OlsStorage.comprehensive)(design, y[]);
+        T[4] row = [1,0,1,1];
+        assert(fit.rank == 3 && fit.linearCombination(row[]).estimable);
+        assert(fit.linearCombination!(C.hc3)(row[]).estimable);
+        assert(!isNaN(fit.predict(design)[2]));
+
+        // A small independent predictor must not turn a violation of
+        // the sum constraint into an estimable direction.
+        foreach (q; 0 .. 6)
+        {
+            x[1,q] = b[q];
+            x[2,q] = a[q] + b[q];
+            x[3,q] = (32*a[q] + q+1)*T.epsilon/8;
+        }
+        auto independent = ols(x, y[]);
+        T[5] w = [0,1,0,0,1];
+        assert(independent.rank == 4 && !independent.linearCombination(w[]).estimable);
+        w[3] = 1;
+        assert(independent.linearCombination(w[]).estimable);
+
+        // The original equation controls large intercept weights. The
+        // centered equation distinguishes nearby points near a large shift.
+        const h = T(0.25)/T.epsilon;
+        T[8] copies = [h,h+1,h+2,h+3, h,h+1,h+2,h+3];
+        auto same = ols(copies[].sliced(2,4), y[0 .. 4]);
+        T[3] shifted = [1,h,h+1];
+        assert(!same.linearCombination(shifted[]).estimable);
+        assert(isNaN(same.predict(shifted[1 .. $].sliced(2,1))[0]));
+        shifted[] = [h,1,0];
+        assert(!same.linearCombination(shifted[]).estimable);
+        shifted[2] = 1;
+        assert(same.linearCombination(shifted[]).estimable);
+    }}
+
+    // 5c = 3a + 7b + 5. No single coefficient normalizes these
+    // shifted columns to exactly representable binary ratios.
+    const h = 0x1p46;
+    double[12] x = [h,h+5,h,h+5, h,h,h+5,h+5, 2*h+1,2*h+4,2*h+8,2*h+11];
+    double[4] y = [1,3,5,1], c = [1,0,0,1];
+    auto fit = ols(x[].sliced(3,4), y[]);
+    assert(fit.rank == 3 && fit.linearCombination(c[]).estimable);
+    c[3] = 0;
+    assert(!fit.linearCombination(c[]).estimable);
 }
 
 version(mir_stat_test_regression)

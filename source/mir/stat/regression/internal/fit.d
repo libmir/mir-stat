@@ -213,7 +213,7 @@ struct PredictionSum(F, bool secondOrder = false)
 
 // Floating storage starts with coefficients, scaled coefficients, offsets
 // and divisors. R (or compact QR) follows, by columns, then optional vectors,
-// reflector weights, original observations and predictor extrema.
+// reflector weights, original observations and dependency equations.
 // The pivot order is separate.
 struct FitLayout
 {
@@ -221,14 +221,15 @@ struct FitLayout
     size_t vectors;
     size_t weights;
     size_t data;
-    size_t extrema;
+    size_t equations;
+    size_t snapshot;
     size_t result;
     size_t work;
     bool staged;
 }
 
 RegressionStatus layout(T, bool vectors, bool full)(OlsDimensions dims, bool intercept, bool allowAliased,
-    out FitLayout l, bool stage = false) @safe pure nothrow @nogc
+    out FitLayout l, bool stage, bool copyInputs) @safe pure nothrow @nogc
 {
     enum limit = size_t.max / T.sizeof;
     const n = dims.observations;
@@ -236,7 +237,9 @@ RegressionStatus layout(T, bool vectors, bool full)(OlsDimensions dims, bool int
     // dimensions already checked n + k*(n+5).
     l.dims = dims;
     l.vectors = 4*k + k*(full ? n : k);
-    const projection = vectors ? n : k;
+    const dependencies = allowAliased && k > 1;
+    // Reuse the projection for a column residual before solving for y.
+    const projection = vectors || dependencies ? n : k;
     if (projection > limit - dims.workspace) return RegressionStatus.invalidDimensions;
     l.work = dims.workspace + projection;
     static if (vectors)
@@ -264,17 +267,25 @@ RegressionStatus layout(T, bool vectors, bool full)(OlsDimensions dims, bool int
             l.work += n;
         }
     }
-    // Two points determine an affine dependency in original units.
-    // A rounded QR slope can lose the entire offset at a large origin.
     l.staged = stage;
-    l.extrema = l.result;
-    if (intercept && allowAliased && k > 2)
+    l.equations = l.result;
+    if (dependencies)
     {
-        const count = 2*(k-1);
+        // Reserve max (r+2)*(k-r) before the rank is known. Each
+        // equation includes the dropped coefficient and a bound on
+        // the discrepancy for predictions at the training points.
+        const count = (k/2 + 1) * ((k+1)/2 + 1);
         if (count > limit - l.result || (stage && count > limit - l.work))
             return RegressionStatus.invalidDimensions;
         l.result += count;
         if (stage) l.work += count;
+        static if (!full) if (copyInputs)
+        {
+            const raw = n * (k - intercept);
+            if (raw > limit - l.work) return RegressionStatus.invalidDimensions;
+            l.snapshot = l.work;
+            l.work += raw;
+        }
     }
     return RegressionStatus.success;
 }
@@ -294,15 +305,29 @@ struct FitState(T, bool vectors, bool keepData)
     OlsNorm!T residual;
     OlsNorm!T explained;
 
-    T[] extrema(return scope T[] work, return scope T[] result) const scope
+    // Keep staged results disjoint from the optional input snapshot.
+    size_t stagedEnd() const scope @safe pure nothrow @nogc
     {
-        const count = layout.result - layout.extrema;
-        if (layout.staged) return work[layout.work - count .. layout.work];
-        return result[layout.extrema .. layout.result];
+        return layout.snapshot ? layout.snapshot : layout.work;
+    }
+
+    T[] equations(return scope T[] work, return scope T[] result) const scope
+    {
+        const count = layout.result - layout.equations;
+        if (layout.staged) return work[stagedEnd - count .. stagedEnd];
+        return result[layout.equations .. layout.result];
     }
 
     static if (full)
     {
+        T[] design(return scope T[] work, return scope T[] result, size_t p) const scope
+        {
+            const n = layout.dims.observations;
+            const start = layout.dims.workspace + n;
+            if (layout.staged) return work[start .. start + p*n];
+            return result[layout.data .. layout.data + p*n];
+        }
+
         T[] original(return scope T[] work, return scope T[] result, size_t row) const scope
         {
             const n = layout.dims.observations;
@@ -386,10 +411,11 @@ struct FitState(T, bool vectors, bool keepData)
         }
         if (layout.staged)
         {
-            // Original observations (when retained) and extrema share
+            // Original observations (when retained) and equations share
             // a contiguous suffix of the caller's work and result buffers.
-            const count = layout.result - layout.data;
-            result[layout.data .. layout.result] = work[layout.work - count .. layout.work];
+            const firstStaged = stagedEnd - (layout.result - layout.data);
+            const used = layout.equations - layout.data + (rank ? (rank+2)*(k-rank) : 0);
+            result[layout.data .. layout.data+used] = work[firstStaged .. firstStaged+used];
         }
         static if (vectors)
         {
