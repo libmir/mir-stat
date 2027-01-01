@@ -2,16 +2,20 @@
 Individual linear combinations of fitted OLS coefficients.
 
 Supply a finite weight for each coefficient in original order, including
-the intercept first when present. Use the fit's floating-point type. The weights need not sum to zero.
-A combination is estimable when its weights lie in the row space of the
-retained design. With duplicate predictors the sum of their slopes can
-be estimable even when neither slope is individually identifiable.
+the intercept first when present. Use the fit's floating-point type.
+The weights need not sum to zero. A combination is estimable when its
+weights lie in the numerical row space of the fitted design.
+With duplicate predictors the sum of their slopes can be estimable
+even when neither slope is individually identifiable.
 This differs from reporting coefficients for a pivot-selected subset.
 
 Non-estimable combinations return successfully with estimable == false
 and NaN statistics. A saturated fit can still estimate a combination,
 but has no residual degrees of freedom for inference. All-zero weights
 give a deterministic zero with interval [0, 0] and undefined tests.
+A nonfinite weight or null value gives $(D RegressionStatus.nonfiniteInput).
+If the solver cannot scale the weights together without loss or the
+estimate overflows, the status is $(D RegressionStatus.numericalFailure).
 
 Classical inference works with all storage policies. For HC0 through HC3
 supply the original repeatable design in training order after the weights, or omit
@@ -534,4 +538,46 @@ version(mir_stat_test_regression)
     x[] = 0;
     auto none = ols!(Intercept.exclude)(x[], y[]);
     assert(!none.linearCombination(c[0..1]).estimable);
+}
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    import mir.ndslice.topology: map;
+    import std.math: fabs;
+    double[4] x = [0,1,2,3], y = [1,3,2,5];
+    auto fit = rcOls!(OlsStorage.comprehensive)(x[], y[]);
+    double[2] c = [0,1];
+    const expected = fit.linearCombination!(C.hc3)(c[]);
+    size_t reads;
+    double replace(double v)
+    {
+        ++reads;
+        fit = typeof(fit).init;
+        return v;
+    }
+    double[6] work;
+    auto result = fit.tryLinearCombinationWithWorkspace!(C.hc3)(c[].sliced.map!replace, work[]);
+    assert(result.status == S.success && reads == 2 && !fit.coefficientCount);
+    work[] = double.nan;
+    assert(result.value.standardError == expected.standardError);
+
+    // Squaring a tiny standard error underflows. Inference should still
+    // agree with the original statistic and two-sided probability.
+    auto standard = ols(x[], y[]);
+    c[1] = -0x1p-700;
+    auto scaled = standard.linearCombination!(C.hc3)(c[], x[]);
+    assert(scaled.variance == 0 && scaled.standardError > 0);
+    assert(fabs(scaled.tStatistic + expected.tStatistic) < 1e-13);
+    assert(fabs(scaled.pValue - expected.pValue) < 1e-13);
+    c[1] = double.max;
+    assert(standard.tryLinearCombination(c[]).status == S.numericalFailure);
+    try
+    {
+        standard.linearCombination(c[]);
+        assert(false);
+    }
+    catch (RegressionException e) assert(e.status == S.numericalFailure);
 }
