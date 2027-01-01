@@ -21,11 +21,8 @@ version(mir_stat_test) version = mir_stat_test_regression;
 version(mir_stat_test_blas) version = mir_stat_test_regression;
 
 import mir.stat.internal.linearAlgebra.allocation: Allocation, AllocatedSlice;
-import mir.stat.regression.coefficients: regressionBuffer;
 import mir.stat.regression.errors: RegressionResult, RegressionStatus;
-import mir.stat.regression.inference: OlsFTest, tryFTest, isFit, Scalar;
-import mir.stat.regression.internal.inference: Measure, coefficientsInto;
-import mir.stat.regression.internal.ols: validateResult;
+import mir.stat.regression.inference: OlsFTest, tryFTest, isFit, Scalar, SummaryBuffers;
 import mir.stat.regression.internal.summary_format: writeSummary;
 
 /// Display options for regression summaries. These do not affect inference.
@@ -186,16 +183,6 @@ struct FormattedOlsSummary(S)
     }
 }
 
-// Use the estimates row as the solve vector, then overwrite it with
-// the original coefficients. A fit already stores at least 4*k values.
-private RegressionStatus collect(M, T)(scope ref const M fit, scope T[] block)
-{
-    const k = fit.coefficientCount;
-    auto status = coefficientsInto!(Measure.report)(fit, block[k .. $], block[0 .. k]);
-    if (status == RegressionStatus.success) block[0 .. k] = fit.values.lightScope.field[0 .. k];
-    return status;
-}
-
 /// Compute a GC-owned summary. Throws RegressionException on failure.
 auto summary(M)(scope auto ref const M fit) if (isFit!M)
 {
@@ -254,25 +241,12 @@ private auto allocateSummary(Allocation policy, M, A)(scope ref const M model, r
     alias Result = RegressionResult!Summary;
     // The allocator may replace the caller's RC fit.
     scope auto fit = model;
-    if (!fit.coefficientCount) return Result(RegressionStatus.uninitialized);
+    auto block = SummaryBuffers!().allocate!policy(fit, allocator, null);
+    if (block.status != RegressionStatus.success) return Result(block.status);
     Summary report;
-    auto status = RegressionStatus.success;
-    report.values = regressionBuffer!(policy, T)(allocator, 4*fit.coefficientCount,
-        RegressionStatus.insufficientStorage, status);
-    if (status != RegressionStatus.success) return Result(status);
-    static if (policy == Allocation.custom) bool transferred;
-    scope(exit) static if (policy == Allocation.custom)
-        if (!transferred) disposeSummary(allocator, report);
-    static if (policy == Allocation.custom)
-    {
-        status = validateResult(fit.values.lightScope.field, fit.order.lightScope.field, report.values.field);
-        if (status != RegressionStatus.success) return Result(status);
-    }
-    status = collect(fit, report.values.lightScope.field);
-    if (status != RegressionStatus.success) return Result(status);
+    report.values = block.value;
     report.capture(fit);
-    static if (policy == Allocation.custom) transferred = true;
-    return Result(status, report);
+    return Result(block.status, report);
 }
 
 /++
@@ -295,18 +269,10 @@ auto trySummaryWithWorkspace(M, T)(scope auto ref const M fit,
     import mir.ndslice.slice: sliced;
     alias Summary = OlsSummary!(T, Allocation.gc, true);
     alias Result = RegressionResult!Summary;
-    if (!fit.coefficientCount) return Result(RegressionStatus.uninitialized);
-    const count = 4*fit.coefficientCount;
-    if (output.length != count) return Result(RegressionStatus.invalidStorage);
-    if (work.length < count) return Result(RegressionStatus.insufficientWorkspace);
-    auto block = work[0 .. count];
-    auto status = validateResult(fit.values.lightScope.field, fit.order.lightScope.field, output, block);
-    if (status != RegressionStatus.success) return Result(status);
-    status = collect(fit, block);
+    auto status = SummaryBuffers!().into(fit, null, output, work);
     if (status != RegressionStatus.success) return Result(status);
     Summary report;
     report.capture(fit);
-    output[] = block[];
     report.values = output.sliced;
     return Result(status, report);
 }

@@ -125,8 +125,7 @@ private template Sizes(Measure what)
         if (!k) return Result(RegressionStatus.uninitialized);
         // The fit already owns at least k*k + 4*k elements. Even
         // three such blocks fit in size_t before conversion to bytes.
-        const count = what == Measure.covariance ? k*k : what == Measure.confidence ? 2*k : k;
-        const used = count + Buffers!(what, method).scratchSize(fit);
+        const used = Buffers!(what, method).stagedRows(k) * k + Buffers!(what, method).scratchSize(fit);
         if (used > size_t.max / Scalar!M.sizeof) return Result(RegressionStatus.invalidDimensions);
         return Result(RegressionStatus.success, used);
     }
@@ -297,6 +296,12 @@ private template PredictionAPI(Measure what)
     }
 }
 
+package(mir.stat.regression) template SummaryBuffers(C method = C.classical)
+{
+    alias allocate = Buffers!(Measure.report, method).allocateResult;
+    alias into = Buffers!(Measure.report, method).into;
+}
+
 private template Buffers(Measure what, C method = C.classical)
 {
     import mir.stat.internal.linearAlgebra.types: isObservationSelection, observationColumns;
@@ -306,6 +311,14 @@ private template Buffers(Measure what, C method = C.classical)
 
     enum predict = what == Measure.mean || what == Measure.prediction;
     enum robust = method != C.classical;
+    enum report = what == Measure.report;
+
+    // Only the three inference rows need staging. The estimates can
+    // be copied from the fit once the calculation has succeeded.
+    size_t stagedRows(size_t k) @safe pure nothrow @nogc
+    {
+        return report ? 3 : intervals ? 2 : matrix ? k : 1;
+    }
 
     size_t scratchSize(M)(scope ref const M fit)
     {
@@ -363,28 +376,35 @@ private template Buffers(Measure what, C method = C.classical)
         size_t columns;
         auto status = shape(fit, input, level, columns);
         if (status != RegressionStatus.success) return Result(status);
-        const rows = intervals ? 2 : matrix ? fit.coefficientCount : 1;
-        const count = rows * columns;
+        const rows = stagedRows(fit.coefficientCount);
+        const offset = report ? columns : 0;
+        const count = rows * columns + offset;
         static if (predict)
             if (!count) return Result(status, Slice([size_t(2), 0], typeof(Slice.init._iterator).init));
-        const scratch = scratchSize(fit);
         auto output = regressionBuffer!(policy, T)(allocator, count,
             RegressionStatus.insufficientStorage, status);
         if (status != RegressionStatus.success) return Result(status);
         static if (policy == Allocation.custom) bool transferred;
         scope(exit) static if (policy == Allocation.custom)
             if (!transferred) allocator.dispose(output.field);
-        auto work = regressionBuffer!(policy, T)(allocator, scratch,
-            RegressionStatus.insufficientWorkspace, status);
+        // Classical summaries can borrow the estimates row as solve scratch.
+        enum reuse = report && !robust;
+        const scratch = reuse ? 0 : scratchSize(fit);
+        auto buffer = scratch ? regressionBuffer!(policy, T)(allocator, scratch,
+            RegressionStatus.insufficientWorkspace, status) : typeof(output).init;
         if (status != RegressionStatus.success) return Result(status);
-        scope(exit) static if (policy == Allocation.custom) allocator.dispose(work.field);
+        scope(exit) static if (policy == Allocation.custom)
+            if (scratch) allocator.dispose(buffer.field);
         static if (policy == Allocation.custom)
         {
-            status = check(fit, input, output.field, work.field);
+            status = check(fit, input, output.field, buffer.field);
             if (status != RegressionStatus.success) return Result(status);
         }
-        status = compute(fit, input, output.lightScope.field, work.lightScope.field, level);
+        auto block = output.lightScope.field;
+        auto work = reuse ? block[0 .. offset] : buffer.lightScope.field;
+        status = compute(fit, input, block[offset .. $], work, level);
         if (status != RegressionStatus.success) return Result(status);
+        static if (report) block[0 .. columns] = fit.values.lightScope.field[0 .. columns];
         static if (matrix)
         {
             import mir.ndslice.topology: reshape;
@@ -414,8 +434,9 @@ private template Buffers(Measure what, C method = C.classical)
         size_t columns;
         auto status = shape(fit, input, level, columns);
         if (status != RegressionStatus.success) return status;
-        const count = (intervals ? 2 : matrix ? fit.coefficientCount : 1) * columns;
-        if (output.length != count) return RegressionStatus.invalidStorage;
+        const count = stagedRows(fit.coefficientCount) * columns;
+        const offset = report ? columns : 0;
+        if (output.length != count + offset) return RegressionStatus.invalidStorage;
         static if (predict) if (!count) return RegressionStatus.success;
         const used = count + scratchSize(fit);
         if (work.length < used) return RegressionStatus.insufficientWorkspace;
@@ -423,7 +444,11 @@ private template Buffers(Measure what, C method = C.classical)
         if (status != RegressionStatus.success) return status;
         auto staged = work[0 .. count];
         status = compute(fit, input, staged, work[count .. used], level);
-        if (status == RegressionStatus.success) output[] = staged[];
+        if (status == RegressionStatus.success)
+        {
+            static if (report) output[0 .. offset] = fit.values.lightScope.field[0 .. offset];
+            output[offset .. $] = staged[];
+        }
         return status;
     }
 
