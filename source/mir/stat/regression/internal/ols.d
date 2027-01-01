@@ -176,7 +176,7 @@ RegressionStatus validateBuffers(X, Y, T)(scope ref X x, scope ref Y y,
 // subtraction is exact. Shifting is valid only for models with an intercept.
 // A power-of-two divisor puts columns in comparable units for rank testing.
 private RegressionStatus prepare(bool intercept, bool response, V, T)(scope V input, scope T[] dest,
-    out T origin, out T unit, scope T[] original = null)
+    out T origin, out T unit, scope T[] original = null, scope T[] extrema = null)
 {
     import std.algorithm.comparison: min, max;
     T lo = T.infinity, hi = -T.infinity;
@@ -191,6 +191,11 @@ private RegressionStatus prepare(bool intercept, bool response, V, T)(scope V in
         static if (response) if (value) smallest = min(smallest, fabs(value));
     }
     if (original.length) original[] = dest[];
+    if (extrema.length)
+    {
+        extrema[0] = lo;
+        extrema[1] = hi;
+    }
     origin = 0;
     static if (intercept)
     {
@@ -298,6 +303,7 @@ RegressionStatus solve(bool intercept, X, Y, T, Capture = typeof(null))(scope au
     auto scratch = tail[3*k .. 5*k];
     auto x = predictors.asView;
     enum fitting = !is(Capture == typeof(null));
+    static if (fitting && intercept) auto bounds = fit.extrema(work, output);
     static if (intercept)
     {
         columns[0][] = 1;
@@ -314,7 +320,10 @@ RegressionStatus solve(bool intercept, X, Y, T, Capture = typeof(null))(scope au
         static if (fitting && Capture.full)
             auto raw = fit.original(work, output, j - intercept);
         else enum raw = null;
-        auto status = prepare!(intercept, false)(row, columns[j].field, origins[j], units[j], raw);
+        static if (fitting && intercept)
+            auto extrema = bounds.length ? bounds[2*(j-1) .. 2*j] : null;
+        else enum extrema = null;
+        auto status = prepare!(intercept, false)(row, columns[j].field, origins[j], units[j], raw, extrema);
         if (status != RegressionStatus.success) return status;
     }
     T yOrigin, yUnit;

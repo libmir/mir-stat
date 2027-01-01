@@ -605,3 +605,95 @@ version(mir_stat_test_regression)
         assert(fabs(z.pValue - 0.73227952719877) < 1e-13);
     }
 }
+
+version(mir_stat_test_regression)
+@safe pure unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    // For b = m*a + 1 the weights must satisfy wb = m*wa + w0.
+    // The unit offset is small compared to either predictor's origin.
+    const h = 0x1p46;
+    double[4] y = [1,2,4,2];
+    foreach (m; [3.0, -3.0, 1.0])
+    foreach (swap; [false, true])
+    {
+        double[8] x;
+        auto rows = x[].sliced(2,4);
+        foreach (i; 0 .. 4)
+        {
+            rows[swap,i] = h + i;
+            rows[!swap,i] = m*(h+i) + 1;
+        }
+        auto fit = ols(rows, y[]);
+        assert(fit.rank == 2);
+        double[3] c = [1,0,0];
+        assert(!fit.linearCombination(c[]).estimable);
+        c[1+!swap] = 1;
+        assert(fit.linearCombination(c[]).estimable);
+        c[0] = 0;
+        c[1+swap] = 1;
+        c[1+!swap] = m;
+        assert(fit.linearCombination(c[]).estimable);
+    }
+
+    // The extrema of an ordinary decimal multiple need not have an
+    // exactly vanishing determinant in binary arithmetic.
+    double[8] decimal = [1,2,3,7, 0.1,0.2,0.3,0.7];
+    auto proportional = ols(decimal[].sliced(2,4), y[]);
+    double[3] intercept = [1,0,0];
+    assert(proportional.rank == 2 && proportional.linearCombination(intercept[]).estimable);
+
+    // A large transformed weight on a third independent predictor
+    // must not conceal unequal weights on the first two slopes.
+    double[12] x = [0,5,6,3, 0,5,6,3, 1e-20,2e-20,3e-20,4e-20];
+    auto rows = x[].sliced(3,4);
+    double[4] c = [0,1,0,1];
+    auto fit = ols(rows, y[]);
+    auto origin = ols!(Intercept.exclude)(rows, y[]);
+    assert(!fit.linearCombination(c[]).estimable);
+    assert(!origin.linearCombination(c[1..$]).estimable);
+    c[2] = 1;
+    assert(fit.linearCombination(c[]).estimable);
+    assert(origin.linearCombination(c[1..$]).estimable);
+}
+
+version(mir_stat_test_regression)
+@safe pure nothrow @nogc unittest
+{
+    import mir.stat.regression;
+    import mir.ndslice.slice: sliced;
+    import std.meta: AliasSeq;
+    static foreach (policy; AliasSeq!(OlsStorage.compact, OlsStorage.standard, OlsStorage.comprehensive))
+    {{
+        enum sizes = olsWorkspaceSize!(double, policy)(2, 4);
+        double[sizes.result] data;
+        double[sizes.work] work;
+        size_t[sizes.order] order;
+        const h = 0x1p46;
+        double[8] x = [h,h+1,h+2,h+3, 3*h+1,3*h+4,3*h+7,3*h+10];
+        double[4] y = [1,2,4,2];
+        auto design = x[].sliced(2,4);
+        auto fit = tryOlsWithWorkspace!policy(design, y[], data[], work[], order[]);
+        assert(fit.status == S.success);
+        const saved = data;
+        x[0] = 0;
+        y[3] = double.nan;
+        auto failed = tryOlsWithWorkspace!policy(design, y[], data[], work[], order[]);
+        assert(failed.status == S.nonfiniteInput);
+        // Omitted coefficients contain NaN.
+        foreach (i, v; saved) assert(data[i] is v);
+        work[] = double.nan;
+        double[3] c = [1,0,1];
+        auto valid = fit.value.tryLinearCombinationWithWorkspace(c[], work[]);
+        assert(valid.status == S.success && valid.value.estimable);
+        c[2] = 0;
+        auto invalid = fit.value.tryLinearCombinationWithWorkspace(c[], work[]);
+        assert(invalid.status == S.success && !invalid.value.estimable);
+        static if (policy == OlsStorage.comprehensive)
+        {
+            assert(fit.value.design[0,0] == h);
+            assert(fit.value.response[3] == 2);
+        }
+    }}
+}

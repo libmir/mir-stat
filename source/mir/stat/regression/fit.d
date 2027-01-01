@@ -167,7 +167,7 @@ struct OlsFit(T, OlsStorage retention = OlsStorage.standard, Allocation allocati
         /// Original responses in observation order.
         @property auto response() const
         {
-            return values.lightConst[state.layout.result - observations .. state.layout.result];
+            return values.lightConst[state.layout.extrema - observations .. state.layout.extrema];
         }
     }
 
@@ -570,7 +570,7 @@ private auto estimateFit(Allocation allocation, alias spec, OlsStorage storage,
     if (status != RegressionStatus.success) return Result(status);
 
     Fit fit;
-    status = layout!(T, Fit.vectors, Fit.full)(dims, constant, fit.state.layout);
+    status = layout!(T, Fit.vectors, Fit.full)(dims, constant, Opt.formula.allowAliased, fit.state.layout);
     if (status != RegressionStatus.success) return Result(status);
     static if (allocation == Allocation.custom) bool transferred;
     fit.values = regressionBuffer!(allocation, T)(allocator, fit.state.layout.result,
@@ -616,6 +616,8 @@ struct OlsWorkspaceSize
 /++
 Size a caller-owned fit. Pass predictor and observation counts before
 adding the intercept. The template arguments after T match `ols`.
+Intercept models allowing aliases with at least two predictors include
+two elements per predictor for extrema in both result and scratch.
 Throws: RegressionException on invalid dimensions or size overflow.
 +/
 OlsWorkspaceSize ordinaryLeastSquaresWorkspaceSize(T, alias spec = Intercept.include,
@@ -646,7 +648,7 @@ RegressionResult!OlsWorkspaceSize tryOrdinaryLeastSquaresWorkspaceSize(T,
     if (status != RegressionStatus.success) return Result(status);
     FitLayout l;
     status = layout!(T, Opt.policy != OlsStorage.compact, Opt.policy == OlsStorage.comprehensive)(
-        dims, Opt.formula.constant, l, true);
+        dims, Opt.formula.constant, Opt.formula.allowAliased, l, true);
     if (status != RegressionStatus.success) return Result(status);
     return Result(status, OlsWorkspaceSize(l.result, l.work, 2*dims.coefficients));
 }
@@ -707,7 +709,7 @@ auto tryOrdinaryLeastSquaresWithWorkspace(alias spec = Intercept.include,
     auto status = validate!(constant, Opt.formula.only)(predictors, response, tolerance, dims, threshold);
     if (status != RegressionStatus.success) return Result(status);
     Fit fit;
-    status = layout!(T, Fit.vectors, Fit.full)(dims, constant, fit.state.layout, true);
+    status = layout!(T, Fit.vectors, Fit.full)(dims, constant, Opt.formula.allowAliased, fit.state.layout, true);
     if (status != RegressionStatus.success) return Result(status);
     const k = dims.coefficients;
     status = validateBuffers(predictors, response, result, work, order,
@@ -1259,6 +1261,12 @@ version(mir_stat_test_regression)
     enum limit = size_t.max / double.sizeof;
     assert(tryOlsWorkspaceSize!double(0, limit/3).status == S.invalidDimensions);
     assert(tryOlsWorkspaceSize!(double, full)(0, limit/4).status == S.invalidDimensions);
+    // For two slopes plus an intercept a comprehensive fit needs
+    // 8*n + 15 elements before the four extrema are included.
+    enum n = (limit - 15) / 8;
+    assert(tryOlsWorkspaceSize!(double, Intercept.include, full, RankPolicy.requireFull)(2, n).status ==
+        S.success);
+    assert(tryOlsWorkspaceSize!(double, full)(2, n).status == S.invalidDimensions);
     static foreach (policy; AliasSeq!(OlsStorage.compact, OlsStorage.standard, full))
     {{
         enum sizes = olsWorkspaceSize!(double, policy)(1, 3);

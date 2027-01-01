@@ -164,19 +164,21 @@ struct PredictionSum(F, bool secondOrder = false)
 
 // Floating storage starts with coefficients, scaled coefficients, offsets
 // and divisors. R (or compact QR) follows, by columns, then optional vectors,
-// reflector weights and original observations. The pivot order is separate.
+// reflector weights, original observations and predictor extrema.
+// The pivot order is separate.
 struct FitLayout
 {
     OlsDimensions dims;
     size_t vectors;
     size_t weights;
     size_t data;
+    size_t extrema;
     size_t result;
     size_t work;
     bool staged;
 }
 
-RegressionStatus layout(T, bool vectors, bool full)(OlsDimensions dims, bool intercept,
+RegressionStatus layout(T, bool vectors, bool full)(OlsDimensions dims, bool intercept, bool allowAliased,
     out FitLayout l, bool stage = false) @safe pure nothrow @nogc
 {
     enum limit = size_t.max / T.sizeof;
@@ -201,7 +203,6 @@ RegressionStatus layout(T, bool vectors, bool full)(OlsDimensions dims, bool int
             return RegressionStatus.invalidDimensions;
         // Fresh allocations can receive the original inputs directly.
         // Stage them only for the caller-owned, commit-on-success path.
-        l.staged = stage;
         if (stage) l.work += raw;
         l.result = l.data + raw;
     }
@@ -213,6 +214,18 @@ RegressionStatus layout(T, bool vectors, bool full)(OlsDimensions dims, bool int
             if (n > limit - l.work) return RegressionStatus.invalidDimensions;
             l.work += n;
         }
+    }
+    // Two points determine an affine dependency in original units.
+    // A rounded QR slope can lose the entire offset at a large origin.
+    l.staged = stage;
+    l.extrema = l.result;
+    if (intercept && allowAliased && k > 2)
+    {
+        const count = 2*(k-1);
+        if (count > limit - l.result || (stage && count > limit - l.work))
+            return RegressionStatus.invalidDimensions;
+        l.result += count;
+        if (stage) l.work += count;
     }
     return RegressionStatus.success;
 }
@@ -231,6 +244,13 @@ struct FitState(T, bool vectors, bool keepData)
     T responseUnit;
     OlsNorm!T residual;
     OlsNorm!T explained;
+
+    T[] extrema(return scope T[] work, return scope T[] result) const scope
+    {
+        const count = layout.result - layout.extrema;
+        if (layout.staged) return work[layout.work - count .. layout.work];
+        return result[layout.extrema .. layout.result];
+    }
 
     static if (full)
     {
@@ -308,14 +328,19 @@ struct FitState(T, bool vectors, bool keepData)
         {
             result[4*k .. layout.vectors] = work[0 .. n*k];
             result[layout.weights .. layout.data] = factor.tau.field[];
-            if (layout.staged)
-                result[layout.data .. layout.result] = work[start + n .. layout.work];
         }
         else foreach (j; 0 .. k)
         {
             auto column = result[4*k + j*k .. 4*k + (j+1)*k];
             column[0 .. j+1] = work[j*n .. j*n + j+1];
             column[j+1 .. $] = 0;
+        }
+        if (layout.staged)
+        {
+            // Original observations (when retained) and extrema share
+            // a contiguous suffix of the caller's work and result buffers.
+            const count = layout.result - layout.data;
+            result[layout.data .. layout.result] = work[layout.work - count .. layout.work];
         }
         static if (vectors)
         {

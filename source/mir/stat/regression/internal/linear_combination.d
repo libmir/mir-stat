@@ -85,11 +85,60 @@ private bool proportional(T)(T w, T v, int base, T ratio, T tolerance)
     return gap >= -1 && gap <= 1 && fabs(lhs - restoreScale(rhs, gap)) <= tolerance;
 }
 
-// Compare proportional predictors before subtracting a common intercept
-// offset. Otherwise a large intercept weight can mask inconsistent slopes.
-// Use the column scale to ignore QR noise below the last significant entry.
-private bool consistentCopies(R, P, T)(scope R rt, scope P order, size_t rank,
-    scope const(T)[] data, scope const(T)[] weights)
+// Return w*(hi-lo) in fraction/exponent form. The difference may
+// overflow, as may the product even when the difference is small.
+private F weightedSpan(F)(F w, F lo, F hi, out int exponent)
+{
+    int a, b, c;
+    frexp(max(fabs(lo), fabs(hi)), a);
+    const span = restoreScale(hi, -a) - restoreScale(lo, -a);
+    const fraction = frexp(frexp(w, b) * span, c);
+    exponent = a + b + c;
+    return fraction;
+}
+
+// The endpoints of two affinely dependent predictors are paired in
+// slope order. Eliminate the slope without dividing by either range:
+// wb*(a1-a0) = wa*(b1-b0) + constant*(a1*b0-a0*b1).
+// Compute the determinant before choosing a tolerance. The original
+// offsets can dwarf all three terms, including a nonzero determinant.
+private bool affine(F)(F a0, F a1, F b0, F b1, F wa, F wb, F constant,
+    int columnScale, F tolerance)
+{
+    int p, q, r;
+    const left = weightedSpan(wb, a0, a1, p);
+    const right = weightedSpan(wa, b0, b1, q);
+    F offset = 0;
+    if (constant)
+    {
+        PredictionSum!(F, true) determinant;
+        addProduct(determinant, a1, b0, 0);
+        addProduct(determinant, -a0, b1, 0);
+        int e, f, g;
+        const value = determinant.scaledValue(1, e);
+        // Decimal multiples can differ by a rounding error at the
+        // endpoints. Permit a zero offset at the scale of the *shifted*
+        // columns, but still require the slope weights to agree locally.
+        if (value && fabs(restoreScale(value, e-columnScale)) <= tolerance)
+        {
+            const common = !right || (left && p > q) ? p : q;
+            if (fabs(restoreScale(left, p-common) - restoreScale(right, q-common)) <= tolerance)
+                return true;
+        }
+        offset = frexp(frexp(constant, f) * value, g);
+        r = e + f + g;
+    }
+    if (!left && !right && !offset) return true;
+    const common = max(left ? p : int.min, right ? q : int.min, offset ? r : int.min);
+    return fabs(restoreScale(left, p-common) - restoreScale(right, q-common)
+        - restoreScale(offset, r-common)) <= tolerance;
+}
+
+// Check dependencies involving a single active slope in original units,
+// before a large unrelated weight can mask a discrepancy in the solve.
+// With an intercept the first row of R contains the constant component.
+private bool consistentPairs(F, R, P, T)(scope R rt, scope P order, size_t rank,
+    scope const(T)[] data, scope const(T)[] weights, size_t first, size_t extrema)
 {
     const k = weights.length;
     const tolerance = T(16) * k * T.epsilon;
@@ -97,29 +146,32 @@ private bool consistentCopies(R, P, T)(scope R rt, scope P order, size_t rank,
     {
         const col = order[j];
         T scale = 0;
-        foreach (b; 0 .. rank) scale = max(scale, fabs(rt[j,b]));
+        foreach (b; first .. rank) scale = max(scale, fabs(rt[j,b]));
         size_t end = rank;
-        while (end && fabs(rt[j, end-1]) <= tolerance * scale) --end;
-        if (end <= 1) continue;
+        while (end > first && fabs(rt[j, end-1]) <= tolerance * scale) --end;
+        if (end <= first) continue;
         const i = end - 1, other = order[i];
-        T ratio = rt[j,i] / rt[i,i];
+        const ratio = rt[j,i] / rt[i,i];
         if (!isFinite(ratio) || !ratio) continue;
         bool copy = true;
-        foreach (b; 0 .. end)
+        foreach (b; first .. end)
             if (fabs(rt[j,b] - ratio * rt[i,b]) > tolerance * scale)
             {
                 copy = false;
                 break;
             }
         if (!copy) continue;
+        if (first)
+        {
+            const a = extrema + 2*(other-1), b = extrema + 2*(col-1);
+            const reverse = size_t(ratio < 0);
+            const scalePower = power(data[3*k+other]) + power(data[3*k+col]);
+            if (!affine!F(data[a], data[a+1], data[b+reverse], data[b+1-reverse],
+                weights[other], weights[col], weights[0], scalePower, tolerance)) return false;
+            continue;
+        }
         const base = power(data[3*k+other]) - power(data[3*k+col]);
-        // Distinguish exact duplicates from equal slopes separated by
-        // a small but representable offset at a large common origin.
-        const binary = fabs(fabs(ratio) - 1) <= tolerance;
-        if (binary) ratio = ratio < 0 ? -1 : 1;
-        const bound = binary ? T(0) : tolerance;
-        if (!proportional(data[2*k+col], data[2*k+other], base, ratio, bound)) continue;
-        if (!proportional(weights[col], weights[other], base, ratio, bound)) return false;
+        if (!proportional(weights[col], weights[other], base, ratio, tolerance)) return false;
     }
     return true;
 }
@@ -167,7 +219,7 @@ S prepareCombination(M, V, T, F)(scope ref const M fit, scope ref V weights,
     if (constant) addProduct(sum, F(fit.state.responseOrigin), constant, -power(fit.state.responseUnit));
     int peak = int.min, least = int.max;
     auto rt = lower(fit);
-    if (constant && r < k && !consistentCopies(rt, order, r, data, row))
+    if (r < k && !consistentPairs!F(rt, order, r, data, row, fit.hasIntercept, fit.state.layout.extrema))
     {
         value.identified = false;
         return S.success;
